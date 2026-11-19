@@ -127,6 +127,9 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ### Fixed
 - An ended explainer always gets a final recap now (#227). Before, one was written only when the model or an agent sent it. When the call ends with no recap, whosaid writes `recap.json` and `recap.html` marked `"derived": true` from the call's own sections, with no model call: open questions, what the user owes, and agreed decisions. This runs after `add`/`correct`, in `serve` (including a watcher when no engine is configured), at the engine's final pass, and when capture ends. A recap from the engine or an agent is never replaced.
+### Fixed
+- `teams calendar` failed with `could not decode the Outlook calendar cache ...: Can't resolve blob if blob dir is not set` once the embedded Outlook stored a large event row as an external blob. The Outlook reader now copies the sibling `indexeddb.blob` dir with the leveldb and passes it to the IndexedDB reader.
+- Diarization naming: a split of a voice already placed in the meeting whose centroid is >= 0.75 to that voice's own in-meeting cluster (`WHOSAID_PLACED_ABSORB_SIBLING_ENTRY`) now enters the placed-absorb gates even when it scores under the 0.70 placed bar against the voiceprint. Short-turn splits (0.51-0.70 vs voiceprint, 0.77-0.87 vs the in-meeting cluster) were left as orphan clusters. Talk-share and sibling-margin gates are unchanged.
 
 ## [1.44.1] - 2026-11-18
 
@@ -145,7 +148,6 @@ All notable changes to whosaid are documented here. This project adheres to
 - `whosaid teams pair-api [--check] [--listen S]` / `unpair-api` (#224, opt-in, experimental): store the Teams "Third-party app API" token (stdin, `~/.config/whosaid/teams-api-token`, 0600) so `record --app` also listens on the Teams local API (`ws://127.0.0.1:8124`). While connected, its pushed `meetingUpdate.meetingState.isMuted` wins over the Accessibility read, except that "not in a meeting" falls back to Accessibility and a pushed "muted" never beats a fresh Accessibility "unmuted". `pair-api` exits 0 only once Teams pushed a mute state (3 = connected, nothing pushed; 4 = no answer). whosaid never sends a command. The protocol is unverified: it follows the open-source teams-monitor client, is tested only against a fake server, and may be gone after Microsoft's 2026-06-30 retirement of a legacy meeting-control integration (MC1266901).
 
 ### Fixed
-- `teams calendar` failed with `could not decode the Outlook calendar cache ...: Can't resolve blob if blob dir is not set` once the embedded Outlook stored a large event row as an external blob. The Outlook reader now copies the sibling `indexeddb.blob` dir with the leveldb and passes it to the IndexedDB reader.
 - `autorecord install` over a running agent could fail with `launchctl bootstrap failed (Bootstrap failed: 5: Input/output error)`: `bootout` returns before launchd drops the job. Install now waits (up to 15 s) until the old job is gone before bootstrapping.
 - `test/record_app_test.sh` and `test/record_browser_cli_test.sh` failed at a random check: `assert_contains` piped the help text into `grep -q` under `pipefail`, and `printf` died of SIGPIPE. They read a here-string now.
 
