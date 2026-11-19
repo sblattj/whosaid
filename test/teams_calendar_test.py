@@ -248,6 +248,28 @@ class Outlook(unittest.TestCase):
             (prof / "WebStorage" / "QuotaManager").unlink()
             self.assertEqual(len(cal.owa_stores(prof / "IndexedDB")), 3)  # no QuotaManager: try every bucket
 
+    def test_read_owa_passes_sibling_blob_dir(self):
+        # Large Outlook rows live in indexeddb.blob; reading without it raised
+        # "Can't resolve blob if blob dir is not set".
+        sys.path.insert(0, str(Path(cal.__file__).parent / "vendor"))
+        from ccl_chromium_reader import ccl_chromium_indexeddb as idb
+        seen = []
+
+        class Fake:
+            def __init__(self, ldb, blob):
+                seen.append((Path(ldb).name, blob and Path(blob).name, blob and (Path(blob) / "x").is_file()))
+            database_ids = []
+
+        with tempfile.TemporaryDirectory() as d:
+            ldb = Path(d) / "indexeddb.leveldb"
+            ldb.mkdir()
+            with patch.object(idb, "WrappedIndexDB", Fake):
+                self.assertEqual(cal.read_owa(ldb), [])
+                (Path(d) / "indexeddb.blob").mkdir()
+                (Path(d) / "indexeddb.blob" / "x").write_text("b")
+                self.assertEqual(cal.read_owa(ldb), [])
+        self.assertEqual(seen, [("indexeddb.leveldb", None, None), ("indexeddb.leveldb", "indexeddb.blob", True)])
+
 
 class ParseWhen(unittest.TestCase):
     def test_forms(self):

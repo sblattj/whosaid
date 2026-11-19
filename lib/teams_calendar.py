@@ -204,6 +204,12 @@ def _fp_dirs(dirs: list[Path]) -> str:
     return h.hexdigest()
 
 
+def _blob_dir(ldb: Path) -> Path | None:
+    """The external-blob dir Chromium keeps next to an IndexedDB leveldb (x.leveldb -> x.blob)."""
+    blob = ldb.with_name(ldb.name.removesuffix(".leveldb") + ".blob")
+    return blob if blob.is_dir() else None
+
+
 def read_owa(ldb: Path) -> list[dict]:
     """Raw Outlook event rows from a copy of one bucket's IndexedDB ([] when it has none)."""
     import shutil
@@ -215,7 +221,12 @@ def read_owa(ldb: Path) -> list[dict]:
         tmp = Path(tempfile.mkdtemp(prefix="whosaid-owa-"))
         try:
             shutil.copytree(ldb, tmp / ldb.name, ignore=shutil.ignore_patterns("LOCK"))
-            w = idb.WrappedIndexDB(str(tmp / ldb.name), None)
+            # Large values live outside leveldb in the sibling <origin>.blob dir; without it the
+            # reader raises "Can't resolve blob if blob dir is not set" on the first such row.
+            blob = _blob_dir(ldb)
+            if blob is not None:
+                shutil.copytree(blob, tmp / blob.name, ignore=shutil.ignore_patterns("LOCK"))
+            w = idb.WrappedIndexDB(str(tmp / ldb.name), str(tmp / blob.name) if blob is not None else None)
             out = []
             for x in w.database_ids:
                 if not (x.name or "").startswith(OWA_DB):
