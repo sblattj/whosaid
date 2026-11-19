@@ -79,6 +79,8 @@ def log(msg: str) -> None:
 # ---------------------------------------------------------------- capture discovery
 
 BROWSER_WEBM = "capture.webm"  # record_browser.py: one stereo webm/opus, L = mic, R = tab audio
+ALIVE_NAME = "alive"           # record_browser.py heartbeat (D120): equals record_browser.ALIVE_NAME
+ALIVE_FRESH = 10.0             # a heartbeat this recent means the recorder still runs
 
 
 def capture_dirs() -> list[Path]:
@@ -800,7 +802,7 @@ def follow_browser(capture: Path, into: Path, transcribe, chunk_seconds: float =
             time.sleep(0.2)
         log(f"browser capture {capture}: decoding {webm.name} live")
         return follow(bridge, into, transcribe, chunk_seconds, poll_seconds, stop, ended_after,
-                      voices, started=started, label=capture)
+                      voices, started=started, label=capture, alive=lambda: recorder_alive(capture))
     finally:
         if proc is not None and proc.poll() is None:
             proc.terminate()
@@ -811,9 +813,19 @@ def follow_browser(capture: Path, into: Path, transcribe, chunk_seconds: float =
         shutil.rmtree(bridge, ignore_errors=True)
 
 
+def recorder_alive(capture: Path, fresh: float = ALIVE_FRESH) -> bool:
+    """record_browser.py touches <capture>/alive every loop, also while it reconnects
+    after a reload or a lad Chrome restart (D120): the call is not over yet."""
+    try:
+        return time.time() - (capture / ALIVE_NAME).stat().st_mtime <= fresh
+    except OSError:
+        return False
+
+
 def follow(capture: Path, into: Path, transcribe, chunk_seconds: float = 20.0,
            poll_seconds: float = 2.0, stop=lambda: False, ended_after: float = ENDED_AFTER,
-           voices=None, started: float | None = None, label: Path | None = None) -> Path | None:
+           voices=None, started: float | None = None, label: Path | None = None,
+           alive=lambda: False) -> Path | None:
     if is_browser_capture(capture):
         return follow_browser(capture, into, transcribe, chunk_seconds, poll_seconds, stop,
                               ended_after, voices)
@@ -836,7 +848,7 @@ def follow(capture: Path, into: Path, transcribe, chunk_seconds: float = 20.0,
     while True:
         grew = sum(leg.poll() for leg in legs)
         quiet_for = time.monotonic() - max(leg.last_growth for leg in legs)
-        final = stop() or (grew == 0 and quiet_for >= ended_after)
+        final = stop() or (grew == 0 and quiet_for >= ended_after and not alive())
         added = 0
         while (chunks := take_chunks(legs, chunk_seconds, final)) is not None:
             for e in transcribe_chunks(chunks, transcribe, entries, voices):

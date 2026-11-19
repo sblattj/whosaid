@@ -107,7 +107,8 @@ check(cmd == ["ffmpeg", "-hide_banner", "-loglevel", "warning", "-y", "-i", "/t/
 cmd = rb.finalize_cmd("/t/c.webm", part, no_mic=True)
 check(cmd == ["ffmpeg", "-hide_banner", "-loglevel", "warning", "-y", "-i", "/t/c.webm",
               "-ac", "1", "-c:a", "aac", "-b:a", "96k", "-f", "mp4", part], "no-mic finalize command")
-check(rb.poll_js('a"b') == 'window.__whosaidRec.poll("a\\"b")', "poll selector is JSON-quoted")
+check('window.__whosaidRec.poll("a\\"b")' in rb.poll_js('a"b') and rb.poll_js('x').endswith(': null)'),
+      "poll selector is JSON-quoted; a missing recorder polls as null (D120 re-inject)")
 cmd = rb.finalize_cmd("/t/c.webm", part, no_mic=True, started="2026-10-29T15:28:00Z")
 check(cmd[-5:] == ["-metadata", "creation_time=2026-10-29T15:28:00Z", "-f", "mp4", part],
       "finalize tags creation_time with the capture start")
@@ -145,10 +146,11 @@ globalThis.document = {
   querySelector(s) { if (s === __SEL__) { this.sel = s; return present ? btn : null; } return null; },
   querySelectorAll() { return []; },
 };
-const node = () => ({connect() {}, gain: {value: 1}});
+const node = () => ({connect() {}, gain: {value: 1}, fftSize: 2048, getFloatTimeDomainData() {}});
 globalThis.AudioContext = class { constructor() { this.state = 'running'; }
   createGain() { return node(); } createMediaStreamDestination() { return {stream: {}}; }
-  createChannelMerger() { return node(); } createMediaStreamSource() { return node(); } };
+  createChannelMerger() { return node(); } createMediaStreamSource() { return node(); }
+  createAnalyser() { return node(); } };
 globalThis.MediaRecorder = class { constructor() { this.state = 'inactive'; } start() { this.state = 'recording'; } };
 globalThis.MediaStream = class {};
 Object.defineProperty(globalThis, 'navigator', {configurable: true,
@@ -157,7 +159,7 @@ globalThis.window = globalThis;
 (async () => {
   const info = await __INSTALL__;
   const R = window.__whosaidRec;
-  const out = {info, timers, sel: document.sel, steps: []};
+  const out = {info, timers: timers.filter((ms) => ms !== 200), sel: document.sel, steps: []};  // 200 = D120 level meter
   const step = (label) => {
     if (label === null) delete btn.attrs['aria-label']; else btn.attrs['aria-label'] = label;
     const st = R.poll(null);
@@ -182,7 +184,7 @@ def gate_run(present: bool, mic_always: bool = False,
 
 
 js = rb.install_js(False)
-check("const micAlways = false;" in js and "__" not in js.replace("__whosaidRec", ""),
+check("const micAlways = false;" in js and "__" not in js.replace("__whosaidRec", "").replace("__whosaidHook", ""),
       "install_js substitutes every placeholder (default respects mute)")
 check("const micAlways = true;" in rb.install_js(False, True), "install_js(mic_always=True)")
 check(rb.MUTE_POLL_MS == 250 and "#microphone-button" in rb.MUTE_SELECTOR
@@ -235,7 +237,13 @@ def fake_cdp(webm_b64, ws_port_box, close_after_drain=False, in_call_forever=Fal
     def handler(ws):
         for raw in ws:
             msg = json.loads(raw)
+            if msg["method"] != "Runtime.evaluate":  # D120: hook registration, queryObjects, release
+                ws.send(json.dumps({"id": msg["id"], "result": {}}))
+                continue
             expr = msg["params"]["expression"]
+            if expr.startswith("typeof ") or "__whosaidHook" in expr and "MediaRecorder" not in expr:
+                ws.send(json.dumps({"id": msg["id"], "result": {"result": {"type": "object", "value": None}}}))
+                continue
             if expr.startswith("!!document.querySelector("):  # --wait-for-call probe
                 value = next(probes)
             elif "MediaRecorder" in expr:  # install (its body also mentions drain/poll)
@@ -334,7 +342,7 @@ if shutil.which("ffmpeg") and shutil.which("ffprobe"):
             check(intr.exists() and sc.is_tagged(str(intr)), "interrupted capture finalized, stereo and tagged")
             closed = Path(d, "rec", "closed.m4a")
             r = subprocess.run([sys.executable, script, "--out", str(closed), "--cdp-port", port,
-                                "--target", "PAGE2", "--no-mic", "--poll-seconds", "0.1",
+                                "--target", "PAGE2", "--no-mic", "--poll-seconds", "0.1", "--reconnect-seconds", "0",
                                 "--drain-seconds", "0.1", "--max-seconds", "30"],
                                capture_output=True, text=True, timeout=60)
             check(r.returncode == 3 and "record-browser: stopped: tab-closed" in r.stderr,
