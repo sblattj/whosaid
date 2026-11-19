@@ -63,6 +63,8 @@ ENDED_AFTER = 20.0       # no growth on any leg for this long = the capture is o
 ACTIVE_WINDOW = 90.0     # a session written within this many seconds counts as live
 LOCAL_MARGIN_DB = 15.0   # same bleed rule as stereo_channels.py (mic this far over the app = you)
 SILENCE_DB = -60.0
+MAX_BEHIND_S = 120.0          # live backlog cap: older audio is skipped (the post-call transcript keeps it)
+FALLBACK_TEMPS = (0.0, 0.4)  # live: one sampled retry at most (default 6 temps stalled a live call)
 
 
 def log(msg: str) -> None:
@@ -101,6 +103,20 @@ def active_capture(fresh: float = 15.0) -> Path | None:
             if now - m <= fresh and m > best_m:
                 best, best_m = d, m
     return best
+
+
+def capture_live(fresh: float = 15.0) -> bool:
+    """A recorder is running right now: a capture grew or touched its alive file within `fresh` s."""
+    if active_capture(fresh) is not None:
+        return True
+    now = time.time()
+    for d in capture_dirs():
+        try:
+            if now - (d / ALIVE_NAME).stat().st_mtime <= fresh:
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def data_offset(head: bytes) -> int | None:
@@ -202,6 +218,21 @@ def take_chunks(legs: list[Leg], chunk_seconds: float, final: bool) -> dict | No
         leg.pending = leg.pending[len(a) * 2:]
         leg.pending_start += len(a)
     return out
+
+
+def catch_up(legs: list[Leg], chunk_seconds: float, max_behind: float = MAX_BEHIND_S) -> float:
+    """When the untranscribed backlog is over max_behind seconds (a decoder slower than
+    real time), drop all but the newest chunk_seconds from every leg at one shared cut
+    (both legs share a timeline). Returns the backlog it found (s), 0 when nothing was cut.
+    The post-call transcript still covers the skipped audio."""
+    behind = max((len(leg.pending) // 2 for leg in legs), default=0) / RATE
+    if behind <= max_behind:
+        return 0.0
+    skip = int((behind - chunk_seconds) * RATE)
+    for leg in legs:
+        n = min(skip, len(leg.pending) // 2)
+        leg.pending, leg.pending_start = leg.pending[n * 2:], leg.pending_start + n
+    return behind
 
 
 def mask_bleed(mic, app):
@@ -569,12 +600,63 @@ def whisper_transcriber(model: str, words: bool = False):
     import mlx_whisper
     path = resolve_model(model)
 
-    def run(samples) -> list[dict]:
+    def once(samples) -> list[dict]:
         r = mlx_whisper.transcribe(samples, path_or_hf_repo=path, language="en", verbose=None,
+                                   temperature=FALLBACK_TEMPS,  # bounded fallback: no long sampling runs live
                                    condition_on_previous_text=False, hallucination_silence_threshold=2.0,
                                    word_timestamps=words)
         return r.get("segments") or []
-    return run
+    return bounded(once, lambda: getattr(getattr(mlx_whisper.transcribe, "__globals__", {}).get("ModelHolder"),
+                                         "model", None))
+
+
+class DecodeBudget(Exception):
+    """A transcribe call used more decoder passes than a chunk can need."""
+
+
+def decode_budget(n_samples: int) -> int:
+    """Decoder passes one transcribe call may make: per 30 s window, every fallback
+    temperature a few seeks over. mlx_whisper 0.4.3 can re-decode the same window
+    forever when its last timestamp token is <|0.00|> (seek += 0); one observed
+    call sat in that loop for 30+ min with no line written."""
+    windows = max(1, -(-n_samples // (30 * RATE)))
+    return windows * len(FALLBACK_TEMPS) * 4 + 4
+
+
+def bounded(run, get_model):
+    """run(samples) with a cap on decoder passes: past decode_budget the call is cut
+    and that chunk yields no lines (logged) instead of stalling the live transcript."""
+    state = {"left": None, "wrapped": None}
+
+    def arm(n_samples: int) -> None:
+        model = get_model()
+        if model is not None and state["wrapped"] is not model:
+            orig = model.decode
+
+            def decode(*a, **k):
+                if state["left"] is not None:
+                    state["left"] -= 1
+                    if state["left"] < 0:
+                        raise DecodeBudget()
+                return orig(*a, **k)
+            model.decode = decode
+            state["wrapped"] = model
+        state["left"] = decode_budget(n_samples)
+
+    def call(samples) -> list[dict]:
+        arm(len(samples))
+        try:
+            out = run(samples)
+            if state["wrapped"] is None:  # the model loads on the first call: wrap it now
+                arm(len(samples))
+            return out
+        except DecodeBudget:
+            log(f"decoder loop cut after {decode_budget(len(samples))} passes on "
+                f"{len(samples) / RATE:.0f}s of audio; chunk skipped")
+            return []
+        finally:
+            state["left"] = None
+    return call
 
 
 # ---------------------------------------------------------------- output
@@ -714,11 +796,17 @@ def follow(capture: Path, into: Path, transcribe, chunk_seconds: float = 20.0,
         final = stop() or (grew == 0 and quiet_for >= ended_after and not alive())
         added = 0
         while (chunks := take_chunks(legs, chunk_seconds, final)) is not None:
+            t0 = time.monotonic()
             for e in transcribe_chunks(chunks, transcribe, entries, voices):
                 e["clock"] = datetime.fromtimestamp(started + e["t"]).strftime("%H:%M:%S")
                 e["n"] = len(entries)  # the order lines were made in: the follow cursor (#187)
                 entries.append(e)
                 added += 1
+            took = time.monotonic() - t0
+            if took > chunk_seconds:
+                log(f"slow chunk: {took:.0f}s to transcribe {chunk_seconds:.0f}s of audio (falling behind)")
+            if not final and (behind := catch_up(legs, chunk_seconds)):
+                log(f"live transcript {behind:.0f}s behind; skipped to the last {chunk_seconds:.0f}s")
         if added and voices is not None:
             voices.annotate(entries)  # a voice named later gets its earlier lines back
         if added or final:
@@ -774,7 +862,10 @@ def latest_session(into: Path, minutes: float | None = None, since: str | float 
     jl = found[-1]
     cur = parse_cursor(since) if since is not None else None
     meta, entries = read_entries(jl)
-    active = not meta.get("ended") and time.time() - float(meta.get("updated") or 0) < ACTIVE_WINDOW
+    fresh = time.time() - float(meta.get("updated") or 0) < ACTIVE_WINDOW
+    # A quiet stretch or a slow decode must not make a live call look over: a recorder
+    # whose capture still grows (or whose alive heartbeat is fresh) keeps it active.
+    active = not meta.get("ended") and (fresh or capture_live())
     new, cursor, reset = turns_after(entries, jl.stem, cur)
     picked = [e for e, _ in new] if cur is not None else entries
     if minutes and picked:

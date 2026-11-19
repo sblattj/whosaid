@@ -1039,13 +1039,18 @@ class WebAudioState:
         self.mode, self.scan_s, self.silent_s = mode, scan_s, silent_s
         self.reset()
 
-    def reset(self) -> None:
+    def reset(self, force: bool = False) -> None:
         self.last_scan: float | None = None
         self.silent_since: float | None = None
+        self.force = force  # after a reconnect: scan at the first poll, the new tab's graph is unknown
 
     def due(self, now: float, element_audio: bool, db: float | None, taps: int = 0) -> bool:
         if self.mode == "off":
             return False
+        if getattr(self, "force", False):
+            self.force = False
+            self.last_scan = now
+            return True
         if db is not None and db < SILENT_DB:
             if self.silent_since is None:
                 self.silent_since = now
@@ -1367,7 +1372,7 @@ def main(argv: list[str] | None = None) -> int:
                         log(f"re-injection failed after reconnect: {e2}")
                         reason = "tab-closed"
                         break
-                    wa.reset()
+                    wa.reset(force=True)
                     sel2 = a.leave_selector or provider_selector(sess["page"].get("url", ""))
                     selector = sel2 or selector
                     grace_until = time.monotonic() + RELOAD_GRACE_S
