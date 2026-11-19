@@ -233,6 +233,50 @@ def test_record_carries_placed_runner_up():
     assert rec["runner_up_placed_share"] == 0.25 and rec["runner_up_placed_sim"] is None, rec
 
 
+def sibling_to(c2, target):
+    """P's own cluster centroid (e0 + x*e9) whose cosine to centroid c2 is `target`."""
+    lo, hi = 0.0, 3.0
+    for _ in range(60):
+        x = (lo + hi) / 2
+        if float(np.dot(unit(E[0] + x * E[9]), c2)) < target:
+            lo = x
+        else:
+            hi = x
+    return unit(E[0] + hi * E[9])
+
+
+def vp_at(sim):
+    """A cluster centroid with cosine `sim` to P's voiceprint (e0), 0 to Q."""
+    return unit(sim * E[0] + np.sqrt(1 - sim * sim) * E[9])
+
+
+def test_sibling_entry_absorbs_split_under_voiceprint_bar():
+    # D98 case: a short-turn split, 0.671 vs the speaker's voiceprint (under
+    # the 0.70 placed bar) but 0.834 vs the speaker's own cluster in the meeting -> absorbed.
+    c2 = vp_at(0.671)
+    out, rec = run([turn(0.6)] * 6, durs=[2.0] * 6, c1=sibling_to(c2, 0.834), c2=c2)
+    assert abs(rec["similarity"] - 0.671) < 1e-3, rec
+    assert abs(rec["sibling_sim"] - 0.834) < 1e-3, rec
+    assert rec["talk_share"] == 1.0 and rec["matched"], rec
+    assert out["SPEAKER_02"] == "P", out
+
+
+def test_sibling_entry_refuses_different_person():
+    # two genuinely different people: same 0.671 voiceprint score, but the cluster is
+    # not close to P's own cluster here (0.70 < 0.75) -> never enters, stays separate.
+    c2 = vp_at(0.671)
+    out, rec = run([turn(0.6)] * 6, durs=[2.0] * 6, c1=sibling_to(c2, 0.70), c2=c2)
+    assert not rec["matched"] and "sibling_sim" not in rec, rec
+    assert out["SPEAKER_02"] == "SPEAKER_02", out
+
+
+def test_sibling_entry_boundary():
+    c2 = vp_at(0.671)
+    for sib, want in ((0.745, False), (0.755, True)):
+        out, _ = run([turn(0.6)] * 4, durs=[3.0] * 4, c1=sibling_to(c2, sib), c2=c2)
+        assert (out["SPEAKER_02"] == "P") is want, (sib, out)
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

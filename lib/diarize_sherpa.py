@@ -1488,6 +1488,12 @@ PLACED_ABSORB_TURN_FLOOR = 0.40
 # Placed absorb: the cluster must sit at least this much closer to the candidate's own
 # cluster in this recording than to the candidate's voiceprint (sibling margin).
 PLACED_ABSORB_SIBLING_MARGIN = 0.035
+# Placed absorb entry by in-meeting sibling (D98): a cluster whose centroid is this
+# close to a cluster the candidate already owns HERE may enter the placed-absorb
+# gates even when its score vs the candidate's out-of-session voiceprint is under
+# placed_absorb_threshold. 10 real short-turn splits had sibling
+# 0.766-0.871 but voiceprint 0.511-0.696; non-splits had sibling <= 0.676.
+PLACED_ABSORB_SIBLING_ENTRY = float(os.environ.get("WHOSAID_PLACED_ABSORB_SIBLING_ENTRY", "0.75"))
 
 
 def name_clusters(cluster_emb: dict, ref_threshold: float, absorb_threshold: float,
@@ -1877,7 +1883,13 @@ def name_clusters(cluster_emb: dict, ref_threshold: float, absorb_threshold: flo
         # the cluster at the lower bar, and only if most of its turns agree.
         pc = {n: v for n, v in cands.items() if n in placed_now}
         pb = max(pc, key=pc.get) if pc else None
-        if pb is not None and pc[pb] >= placed_absorb_threshold:
+        sib_entry = None
+        if pb is not None:
+            sib_entry = max((float(np.dot(ce, unit(cluster_emb[o])))
+                             for o in owner_clusters.get(pb, ()) if o != sp), default=None)
+        if pb is not None and (pc[pb] >= placed_absorb_threshold
+                               or (pb == bn and sib_entry is not None
+                                   and sib_entry >= PLACED_ABSORB_SIBLING_ENTRY)):
             purity = purity_of(sp, pb)
             share = talk_share(sp, pb)
             if purity is not None and share is not None:
