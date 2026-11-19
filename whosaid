@@ -107,7 +107,7 @@ REPO_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
 
 # Single source of truth for the released version. Bump this alongside the
 # CHANGELOG.md entry and git tag at release time.
-WHOSAID_VERSION="1.44.1"
+WHOSAID_VERSION="1.44.2"
 
 HELPER="$REPO_DIR/lib/transcribe_mlx.py"
 DIARIZER="$REPO_DIR/lib/diarize_sherpa.py"
@@ -843,6 +843,8 @@ LIVE
   whosaid live [run] [--into DIR] [--chunk-seconds N] [--once] [--capture DIR] [--model M] [--split-words]
   whosaid live show  [--into DIR] [--minutes N]
   whosaid live status [--into DIR] [--json]
+  whosaid live tabs [--json] [--cdp-port P]   lad Chrome tabs that show call UI (hang-up / call stage;
+                      the account-wide "In a call" presence does not count). Read-only.
   whosaid live follow [--into DIR] [--speaker REGEX ...] [--exclude-self] [--named-only]
                       [--poll S] [--format text|jsonl] [--once] [--stale-seconds N] [--max-hours N]
                       [--cursor-file F] [--heartbeat S]
@@ -3119,6 +3121,11 @@ cmd_live() {
     require_module "$REPO_DIR/lib/live_insights.py" "live $1"
     [[ "$1" == insights ]] && shift
     exec "$WHOSAID_PY" "$REPO_DIR/lib/live_insights.py" "$@"
+  fi
+  # tabs (D120): which lad Chrome tabs show call UI. Read-only; never joins or clicks.
+  if [[ "${1:-}" == tabs ]]; then
+    require_module "$REPO_DIR/lib/record_browser.py" "live tabs"
+    exec uv run --quiet --with websockets python "$REPO_DIR/lib/record_browser.py" --call-tabs "${@:2}"
   fi
   if [[ "${1:-}" == show || "${1:-}" == status || "${1:-}" == follow ]]; then
     exec "$WHOSAID_PY" "$REPO_DIR/lib/live.py" "$@"

@@ -10,6 +10,17 @@ All notable changes to whosaid are documented here. This project adheres to
 - `teams calendar` failed with `could not decode the Outlook calendar cache ...: Can't resolve blob if blob dir is not set` once the embedded Outlook stored a large event row as an external blob. The Outlook reader now copies the sibling `indexeddb.blob` dir with the leveldb and passes it to the IndexedDB reader.
 - Diarization naming: a split of a voice already placed in the meeting whose centroid is >= 0.75 to that voice's own in-meeting cluster (`WHOSAID_PLACED_ABSORB_SIBLING_ENTRY`) now enters the placed-absorb gates even when it scores under the 0.70 placed bar against the voiceprint. Short-turn splits (0.51-0.70 vs voiceprint, 0.77-0.87 vs the in-meeting cluster) were left as orphan clusters. Talk-share and sibling-margin gates are unchanged.
 
+## [1.44.2] - 2026-11-19
+
+### Fixed
+- `record --browser` recorded silence for Teams web calls: Teams plays call audio through WebAudio, not a media element. The recorder now taps the page's remote call mix (never the mic, echo-canceller or outgoing graphs) when no element carries audio or the right channel stays silent, and re-scans for rebuilt graphs.
+- `record --browser` stopped for good when the tab reloaded or the lad Chrome restarted. It re-injects after a reload and reconnects (`--reconnect-seconds`, default 180) to the same tab, else the tab that shows call UI; segments are joined into one file. `live` keeps following while the recorder reconnects.
+
+### Added
+- Silence alert: right channel below -80 dB for 60 s during a call (`--silence-alert-seconds`) alerts once per stretch via `WHOSAID_ALERT_HOOKS` (default: desks urgent-notify + desk-send DECISIONS when present).
+- No-join guard: the recorder refuses navigation, new-tab and input CDP calls, Join/Call selectors and meeting-join URLs.
+- `whosaid live tabs [--json]`: lad Chrome tabs that show call UI (hang-up / call stage). The account-wide "In a call" presence does not count.
+
 ## [1.44.1] - 2026-11-18
 
 ### Fixed

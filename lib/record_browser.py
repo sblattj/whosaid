@@ -16,7 +16,36 @@ connects to the tab's CDP websocket and injects a small recorder into the page.
             button records the mic (fail-safe). --mic-always skips the gate.
   - right = every <audio>/<video> element whose srcObject is a MediaStream,
             mixed into one bus and re-scanned on each poll (meeting apps swap
-            elements mid-call)
+            elements mid-call), plus (D120) the page's WebAudio call mix:
+            Teams web plays call audio through a WebAudio graph with no live
+            element, so with --webaudio auto (default) the right channel also
+            taps the page's MediaStreamAudioDestinationNode that carries the
+            remote mix once no element carries audio or the right channel stays
+            below SILENT_DB for WEBAUDIO_SILENT_S. Nodes are found with
+            Runtime.queryObjects and with a creation hook (this document and,
+            via Page.addScriptToEvaluateOnNewDocument, every reload). The pick
+            (pickWebAudio) never takes the mic: a destination whose context has
+            a getUserMedia source (or is fed from one, transitively) or whose
+            track is sent on an RTCPeerConnection is excluded, and of the rest
+            only the most downstream mixes are tapped (no double audio).
+
+D120 durability: a reload / SPA navigation that drops window.__whosaidRec is
+seen on the next poll and the recorder is re-injected (the webm gets a new
+segment; ffmpeg reads the concatenation). A dropped CDP websocket (tab closed,
+lad Chrome restarted) is retried for --reconnect-seconds: the same target if it
+still exists, else any meeting tab that shows call UI (the hang-up control, never
+the account-wide "In a call" presence). While recording, <tmpdir>/alive is
+touched every loop so `whosaid live` keeps following through a reconnect.
+
+D120 silence guard: while the call UI shows, a right channel below SILENT_DB for
+--silence-alert-seconds logs one warning and runs the alert hooks once (urgent-
+notify + desk-send DECISIONS by default, WHOSAID_ALERT_HOOKS overrides, "off"
+disables); it re-arms after the level recovers.
+
+D117 no-join guard: whosaid never joins a call. CDPSession refuses navigation,
+tab creation and synthetic input; the only click is --leave on a hang-up
+selector, and a selector or URL that looks like Join/Call is refused.
+`--call-tabs [--json]` (`whosaid live tabs`) lists the tabs that show call UI.
 
 A MediaRecorder writes webm/opus in 1 s slices. Chunks are drained over
 Runtime.evaluate as base64 every --drain-seconds and appended to a temp .webm,
@@ -97,6 +126,56 @@ MUTE_POLL_MS = 250
 MISSES_TO_END = 2
 # Per-message CDP reply deadline; a wedged page then takes the tab-closed path.
 CDP_TIMEOUT = 30.0
+
+# D120: call UI that is NOT the hang-up button (Teams web v2 call stage). Used by
+# --call-tabs only. The account presence "In a call" is NOT call UI: it shows in
+# every Teams tab of the profile while any of them is in a call.
+STAGE_SELECTOR = '[data-tid="calling-stream"],[data-tid="modern-stage-wrapper"],[data-tid="call-duration"]'
+PRESENCE_SELECTOR = '[data-tid="me-control-avatar-trigger"]'
+
+# D120 WebAudio tap (Teams web plays call audio through a WebAudio graph, not an
+# <audio> element). --webaudio auto engages it when no element carries live audio
+# or the remote channel stays below SILENT_DB for WEBAUDIO_SILENT_S seconds.
+SILENT_DB = -80.0
+WEBAUDIO_SILENT_S = 8.0
+WEBAUDIO_SCAN_S = 10.0
+QO_GROUP = "whosaid-webaudio"
+
+# D120 durability: after a reload / reconnect, call-UI misses are ignored this long.
+RELOAD_GRACE_S = 90.0
+
+# D120 silence guard: remote below SILENT_DB this long while the call UI shows.
+SILENCE_ALERT_S = 60.0
+SILENCE_TITLE = "whosaid: call capture silent"
+
+# D117/D120 no-join guard. whosaid never joins a call: it never navigates, never
+# opens a URL or a tab, and the only element it may click is a hang-up control.
+FORBIDDEN_CLICK = ("join", "rejoin", "call-button", "meetup", "dial", "start-call", "answer", "accept")
+FORBIDDEN_URL = ("/l/meetup-join/", "meetingjoin=", "/l/call/", "launchagent=join")
+FORBIDDEN_METHODS = frozenset({
+    "Page.navigate", "Page.reload", "Page.navigateToHistoryEntry", "Target.createTarget",
+    "Input.dispatchMouseEvent", "Input.dispatchTouchEvent", "Input.dispatchKeyEvent", "Input.insertText",
+})
+
+
+class JoinGuardError(ValueError):
+    """A click or URL that could join a call (D117)."""
+
+
+def assert_no_join_selector(selector: str) -> str:
+    s = (selector or "").lower()
+    bad = [w for w in FORBIDDEN_CLICK if w in s]
+    if bad:
+        raise JoinGuardError(f"refusing selector {selector!r}: looks like a join/call control ({bad[0]})")
+    return selector
+
+
+def assert_no_join_url(url: str) -> str:
+    u = (url or "").lower()
+    bad = [w for w in FORBIDDEN_URL if w in u]
+    if bad:
+        raise JoinGuardError(f"refusing URL {url!r}: a meeting-join link ({bad[0]})")
+    return url
 
 
 def log(msg: str) -> None:
@@ -255,6 +334,8 @@ class CDPSession:
         self.ids = itertools.count(1)
 
     def send(self, method: str, params: dict | None = None, timeout: float = CDP_TIMEOUT) -> dict:
+        if method in FORBIDDEN_METHODS:  # D117: never navigate, open a tab or synthesize input
+            raise JoinGuardError(f"refusing CDP {method}: whosaid never navigates, opens tabs or clicks")
         msg_id = next(self.ids)
         deadline = time.monotonic() + timeout
         try:
@@ -312,11 +393,112 @@ const muteState = (btn) => {
 const micGain = (state, micAlways) => (!micAlways && state === true) ? 0 : 1;
 """
 
+# D120: which of the page's WebAudio MediaStreamAudioDestinationNodes carry the
+# remote call mix. Standalone so a test runs it under node with stub nodes.
+#   nodes: the page's AudioNodes; sent: track ids sent on an RTCPeerConnection;
+#   ownCtx: our recorder's context (skipped); ownMic: our getUserMedia stream.
+# A context is "mic" when one of its MediaStreamAudioSourceNodes plays a capture
+# track (getUserMedia settings carry echoCancellation/groupId) or a track made by
+# a mic context (transitively). A context is "outgoing" when one of its
+# destination tracks is sent on a peer connection, or it feeds an outgoing one.
+# Candidates: live destination streams of contexts that are neither; of those,
+# only the most downstream (a candidate feeding another candidate's context is
+# dropped, so the same audio is never tapped twice).
+PICK_JS = r"""
+const pickWebAudio = (nodes, sent, ownCtx, ownMic) => {
+  const has = (n) => typeof globalThis[n] === 'function';
+  const isDest = (x) => has('MediaStreamAudioDestinationNode') && x instanceof MediaStreamAudioDestinationNode;
+  const isSrc = (x) => has('MediaStreamAudioSourceNode') && x instanceof MediaStreamAudioSourceNode;
+  const sentIds = new Set(sent || []);
+  const ownMicIds = new Set(ownMic ? ownMic.getAudioTracks().map((t) => t.id) : []);
+  const isMicTrack = (t) => {
+    if (ownMicIds.has(t.id)) return true;
+    try { const s = t.getSettings ? t.getSettings() : {}; return ('echoCancellation' in s) || !!s.groupId; }
+    catch (e) { return false; }
+  };
+  const ctxs = new Map();
+  for (const n of nodes) {
+    let c; try { c = n.context; } catch (e) { continue; }  // prototype objects throw
+    if (!c || c === ownCtx) continue;
+    if (!ctxs.has(c)) ctxs.set(c, {srcs: [], dests: []});
+    const g = ctxs.get(c);
+    try {
+      if (isSrc(n)) { for (const t of n.mediaStream.getAudioTracks()) if (!g.srcs.includes(t)) g.srcs.push(t); }
+      else if (isDest(n) && !g.dests.includes(n)) g.dests.push(n);
+    } catch (e) {}
+  }
+  const destCtx = new Map();  // track id -> the context that made it
+  for (const [c, g] of ctxs) for (const d of g.dests) for (const t of d.stream.getAudioTracks()) destCtx.set(t.id, c);
+  const mic = new Set(), out = new Set();
+  for (const [c, g] of ctxs) if (g.dests.some((d) => d.stream.getAudioTracks().some((t) => sentIds.has(t.id)))) out.add(c);
+  for (let changed = true; changed;) {
+    changed = false;
+    for (const [c, g] of ctxs) {
+      if (!mic.has(c) && g.srcs.some((t) => isMicTrack(t) || mic.has(destCtx.get(t.id)))) { mic.add(c); changed = true; }
+      if (out.has(c)) for (const t of g.srcs) { const up = destCtx.get(t.id); if (up && !out.has(up)) { out.add(up); changed = true; } }
+    }
+  }
+  const cands = [];
+  for (const [c, g] of ctxs) {
+    if (mic.has(c) || out.has(c) || c.state === 'closed') continue;
+    for (const d of g.dests) {
+      const tr = d.stream.getAudioTracks().filter((t) => t.readyState === 'live');
+      if (!tr.length || tr.some((t) => sentIds.has(t.id))) continue;
+      cands.push({id: d.stream.id, stream: d.stream, ctx: c, tracks: tr.map((t) => t.id)});
+    }
+  }
+  const candCtx = new Set(cands.map((x) => x.ctx));
+  return cands.filter((x) => ![...ctxs].some(([c, g]) => c !== x.ctx && candCtx.has(c)
+                                                && g.srcs.some((t) => x.tracks.includes(t.id))));
+};
+"""
+
+# D120: creation hook. Runs in this document and (Page.addScriptToEvaluateOnNewDocument)
+# in every later one, so nodes a reloaded Teams makes are seen without a heap walk.
+# Wraps only factory methods and returns the very objects they made.
+HOOK_JS = r"""
+(() => {
+  if (window.__whosaidHook) return true;
+  const H = {nodes: [], sent: new Set()};
+  const alive = (x) => { try { return x.context.state !== 'closed'; } catch (e) { return false; } };
+  const keep = (n) => { H.nodes.push(n); if (H.nodes.length > 400) H.nodes = H.nodes.filter(alive).slice(-400); return n; };
+  H.list = () => H.nodes.filter(alive);
+  const wrap = (P, m, after) => {
+    const orig = P && P[m];
+    if (typeof orig !== 'function') return;
+    P[m] = function (...a) { const r = orig.apply(this, a); try { after(r, a); } catch (e) {} return r; };
+  };
+  const AC = window.AudioContext && window.AudioContext.prototype;
+  wrap(AC, 'createMediaStreamDestination', (r) => keep(r));
+  wrap(AC, 'createMediaStreamSource', (r) => keep(r));
+  const PC = window.RTCPeerConnection && window.RTCPeerConnection.prototype;
+  wrap(PC, 'addTrack', (r, a) => { if (a[0] && a[0].id) H.sent.add(a[0].id); });
+  wrap(PC, 'addTransceiver', (r, a) => { if (a[0] && a[0].id) H.sent.add(a[0].id); });
+  const SN = window.RTCRtpSender && window.RTCRtpSender.prototype;
+  wrap(SN, 'replaceTrack', (r, a) => { if (a[0] && a[0].id) H.sent.add(a[0].id); });
+  Object.defineProperty(window, '__whosaidHook', {value: H, configurable: true});
+  return true;
+})()
+"""
+
+# Runtime.callFunctionOn body; `this` = the AudioNode heap array, arg = the RTCPeerConnection array.
+TAP_FN = r"""function (pcs) {
+  const R = window.__whosaidRec;
+  if (!R || !R.tapWebAudio) return null;
+  const sent = new Set();
+  for (const pc of pcs || []) { try { for (const s of pc.getSenders()) if (s.track) sent.add(s.track.id); } catch (e) {} }
+  const H = window.__whosaidHook;
+  if (H) for (const id of H.sent) sent.add(id);
+  const nodes = [...this, ...(H ? H.list() : [])];
+  return R.tapWebAudio(nodes, [...sent]);
+}"""
+
 INSTALL_JS = r"""
 (async () => {
   const noMic = __NO_MIC__;
   const micAlways = __MIC_ALWAYS__;
   __MUTE_GATE__
+  __PICK_JS__
   if (window.__whosaidRec) return {installed: false, micOk: window.__whosaidRec.micOk,
                                    micError: window.__whosaidRec.micError};
   const R = {chunks: [], streams: new Set(), micOk: false, micError: null, micStream: null,
@@ -382,6 +564,47 @@ INSTALL_JS = r"""
     return R.streams.size;
   };
   R.scan();
+  // D120: right-channel level meter (dBFS of the remote bus) for the silence logic.
+  R.meter = ctx.createAnalyser();
+  R.meter.fftSize = 2048;
+  R.remote.connect(R.meter);
+  R.meterBuf = new Float32Array(R.meter.fftSize);
+  R.peak = 0;
+  R.meterTimer = setInterval(() => {
+    R.meter.getFloatTimeDomainData(R.meterBuf);
+    let s = 0; for (const x of R.meterBuf) s += x * x;
+    R.peak = Math.max(R.peak, Math.sqrt(s / R.meterBuf.length));
+  }, 200);
+  R.level = () => {  // RMS since the last call, in dBFS (-120 floor); resets the peak
+    const p = R.peak; R.peak = 0;
+    return p > 1e-6 ? Math.max(-120, 20 * Math.log10(p)) : -120;
+  };
+  // D120: WebAudio tap. Element streams with a live, unmuted audio track count as "has element audio".
+  R.webTaps = new Map();  // dest stream id -> source node into R.remote
+  R.webMode = 'off';
+  R.elementAudio = () => {
+    for (const el of document.querySelectorAll('audio, video')) {
+      const s = el.srcObject;
+      if (s instanceof MediaStream && s.getAudioTracks().some((t) => t.readyState === 'live')) return true;
+    }
+    return false;
+  };
+  // nodes: an array of the page's AudioNodes (from queryObjects and/or the creation hook).
+  R.tapWebAudio = (nodes, pcs) => {
+    const picks = pickWebAudio(nodes || [], pcs || [], ctx, R.micStream);
+    const added = [];
+    for (const p of picks) {
+      if (R.webTaps.has(p.id)) continue;
+      try { const src = ctx.createMediaStreamSource(p.stream); src.connect(R.remote); R.webTaps.set(p.id, src); added.push(p.id); } catch (e) {}
+    }
+    // Drop taps whose track ended (Teams rebuilds its graph on device change).
+    for (const [id, src] of R.webTaps) {
+      const live = src.mediaStream.getAudioTracks().some((t) => t.readyState === 'live');
+      if (!live) { try { src.disconnect(); } catch (e) {} R.webTaps.delete(id); }
+    }
+    return {added, taps: [...R.webTaps.keys()], candidates: picks.length};
+  };
+  R.hooked = () => (window.__whosaidHook ? window.__whosaidHook.list() : []);
   const mr = new MediaRecorder(dest.stream, {mimeType: 'audio/webm;codecs=opus'});
   mr.ondataavailable = (ev) => { if (ev.data && ev.data.size) R.chunks.push(ev.data); };
   R.mr = mr;
@@ -403,10 +626,14 @@ INSTALL_JS = r"""
     muteEvents: R.muteEvents.splice(0),
     inCall: sel ? !!document.querySelector(sel) : null,
     remoteStreams: R.scan(),
+    elementAudio: R.elementAudio(),
+    webTaps: R.webTaps.size,
+    remoteDb: R.level(),
     micOk: R.micOk,
     micError: R.micError,
     recorder: R.mr.state,
   });
+  // The only click whosaid makes: --leave on a hang-up control (never Join; D117).
   R.click = (sel) => { const el = sel && document.querySelector(sel); if (el) el.click(); return !!el; };
   // Stop after the final dataavailable (onstop follows it), release the mic,
   // close the context, and hand back whatever is still queued.
@@ -415,6 +642,7 @@ INSTALL_JS = r"""
       await new Promise((ok) => { R.mr.onstop = ok; R.mr.stop(); });
     }
     if (R.muteTimer) clearInterval(R.muteTimer);
+    if (R.meterTimer) clearInterval(R.meterTimer);
     if (R.muteObs) R.muteObs.disconnect();
     if (R.micStream) R.micStream.getTracks().forEach((t) => t.stop());
     try { await R.ctx.close(); } catch (e) {}
@@ -429,6 +657,7 @@ INSTALL_JS = r"""
 
 def install_js(no_mic: bool, mic_always: bool = False) -> str:
     return (INSTALL_JS.replace("__MUTE_GATE__", MUTE_GATE_JS.strip())
+            .replace("__PICK_JS__", PICK_JS.strip())
             .replace("__NO_MIC__", "true" if no_mic else "false")
             .replace("__MIC_ALWAYS__", "true" if mic_always else "false")
             .replace("__MUTE_SELECTOR__", MUTE_SELECTOR)
@@ -459,15 +688,150 @@ def in_call_js(selector: str) -> str:
 
 
 def poll_js(selector: str | None) -> str:
-    return f"window.__whosaidRec.poll({json.dumps(selector)})"
+    # null when the recorder is gone (reload / SPA navigation): the caller re-injects.
+    return f"(window.__whosaidRec ? window.__whosaidRec.poll({json.dumps(selector)}) : null)"
 
 
-DRAIN_JS = "window.__whosaidRec.drain()"
-STOP_JS = "window.__whosaidRec.stop()"
+DRAIN_JS = "(window.__whosaidRec ? window.__whosaidRec.drain() : '')"
+STOP_JS = "(window.__whosaidRec ? window.__whosaidRec.stop() : '')"
 
 
 def click_js(selector: str) -> str:
+    assert_no_join_selector(selector)
     return f"window.__whosaidRec.click({json.dumps(selector)})"
+
+
+def call_probe_js(hangup: str | None) -> str:
+    """Read-only call-UI probe for --call-tabs: hang-up control, call stage, presence text."""
+    return ("(() => { const q = (s) => !!(s && document.querySelector(s));"
+            f" const p = document.querySelector({json.dumps(PRESENCE_SELECTOR)});"
+            f" return {{hangup: q({json.dumps(hangup)}), stage: q({json.dumps(STAGE_SELECTOR)}),"
+            " presence: p ? (p.getAttribute('aria-label') || '') : null}; })()")
+
+
+def is_call_tab(probe: dict | None) -> bool:
+    """A tab is in a call only when it shows call UI (hang-up control or call stage).
+    The profile presence "In a call" is account-wide and never counts (D117/D120)."""
+    return bool(probe and (probe.get("hangup") or probe.get("stage")))
+
+
+def webaudio_scan(cdp: "CDPSession") -> dict | None:
+    """Heap-walk the page's AudioNodes (+ peer connections) and tap the remote mixes.
+    None when the page has no recorder or the walk is unsupported."""
+    def proto(expr: str) -> str | None:
+        r = cdp.send("Runtime.evaluate", {"expression": f"typeof {expr.split('.')[0]} === 'function' ? {expr} : null",
+                                          "objectGroup": QO_GROUP})
+        return ((r or {}).get("result") or {}).get("objectId")
+
+    try:
+        an = proto("AudioNode.prototype")
+        if not an:
+            return None
+        nodes = ((cdp.send("Runtime.queryObjects", {"prototypeObjectId": an, "objectGroup": QO_GROUP})
+                  or {}).get("objects") or {}).get("objectId")
+        if not nodes:
+            return None
+        args = []
+        pp = proto("RTCPeerConnection.prototype")
+        if pp:
+            pcs = ((cdp.send("Runtime.queryObjects", {"prototypeObjectId": pp, "objectGroup": QO_GROUP})
+                    or {}).get("objects") or {}).get("objectId")
+            if pcs:
+                args = [{"objectId": pcs}]
+        res = cdp.send("Runtime.callFunctionOn", {"objectId": nodes, "functionDeclaration": TAP_FN,
+                                                  "arguments": args, "returnByValue": True,
+                                                  "awaitPromise": True}) or {}
+        if "exceptionDetails" in res:
+            raise CDPError(f"page exception: {res['exceptionDetails'].get('text', 'exception')}")
+        return (res.get("result") or {}).get("value")
+    finally:
+        try:
+            cdp.send("Runtime.releaseObjectGroup", {"objectGroup": QO_GROUP}, timeout=5)
+        except CDPError:
+            pass
+
+
+# ------------------------------------------------------------ silence guard
+
+class SilenceGuard:
+    """One alert when the right channel stays below SILENT_DB for alert_s while
+    the call UI shows. Re-arms after recover_s of signal. Unknown levels (None)
+    and polls outside a call reset the silent stretch without alerting."""
+
+    def __init__(self, alert_s: float = SILENCE_ALERT_S, floor_db: float = SILENT_DB, recover_s: float = 10.0):
+        self.alert_s, self.floor_db, self.recover_s = alert_s, floor_db, recover_s
+        self.silent_since: float | None = None
+        self.loud_since: float | None = None
+        self.fired = False
+        self.alerts = 0
+
+    def update(self, now: float, in_call: bool, db: float | None) -> str | None:
+        """'alert' once per silent stretch, 'recovered' when re-armed, else None."""
+        if db is None or not in_call:
+            self.silent_since = None
+            return None
+        if db < self.floor_db:
+            self.loud_since = None
+            if self.silent_since is None:
+                self.silent_since = now
+            if not self.fired and now - self.silent_since >= self.alert_s:
+                self.fired = True
+                self.alerts += 1
+                return "alert"
+            return None
+        self.silent_since = None
+        if self.fired:
+            if self.loud_since is None:
+                self.loud_since = now
+            if now - self.loud_since >= self.recover_s:
+                self.fired = False
+                self.loud_since = None
+                return "recovered"
+        return None
+
+
+def alert_hooks() -> list[list[str]]:
+    """argv templates run on a silence alert ({title}, {msg} substituted).
+    WHOSAID_ALERT_HOOKS: a JSON list of argv lists, or "off". Default: the desk
+    harness notifier and a DECISIONS desk message, when those tools exist."""
+    env = os.environ.get("WHOSAID_ALERT_HOOKS")
+    if env is not None:
+        if env.strip().lower() in ("", "off", "none", "0"):
+            return []
+        try:
+            hooks = json.loads(env)
+            return [list(map(str, h)) for h in hooks if isinstance(h, list) and h]
+        except ValueError:
+            log(f"warning: WHOSAID_ALERT_HOOKS is not JSON; no alert hooks")
+            return []
+    home = os.path.expanduser("~")
+    out = []
+    un = os.path.join(home, "dev/desks/jobs/urgent-notify")
+    if os.access(un, os.X_OK):
+        out.append([un, "--title", "{title}", "--msg", "{msg}", "--key", "{key}"])
+    ds = os.path.join(home, "dev/desks/bin/desk-send")
+    if os.access(ds, os.X_OK):
+        out.append([ds, "DECISIONS", "{title}: {msg}"])
+    return out
+
+
+def run_alert_hooks(title: str, msg: str, key: str) -> int:
+    """Start every hook detached (never blocks the recorder); returns how many started."""
+    home = os.path.expanduser("~")
+    env = dict(os.environ)
+    env["PATH"] = os.pathsep.join([os.path.join(home, ".bun/bin"), os.path.join(home, "homebrew/bin"),
+                                   "/opt/homebrew/bin", env.get("PATH", "/usr/bin:/bin")])
+    env.setdefault("DESK_NAME", "whosaid")
+    n = 0
+    for h in alert_hooks():
+        argv = [a.replace("{title}", title).replace("{msg}", msg).replace("{key}", key) for a in h]
+        try:
+            subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, env=env, start_new_session=True)
+            n += 1
+        except OSError as e:
+            log(f"warning: alert hook {argv[0]} failed: {e}")
+    return n
 
 
 # ---------------------------------------------------------------- main
@@ -492,9 +856,29 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--arm-seconds", type=float, default=60.0)
     p.add_argument("--wait-for-call", action="store_true")
     p.add_argument("--wait-poll-seconds", type=float, default=4.0)
+    p.add_argument("--webaudio", choices=("auto", "on", "off"), default="auto",
+                   help="tap the page's WebAudio call mix (auto: when no element carries audio or R is silent)")
+    p.add_argument("--reconnect-seconds", type=float, default=180.0,
+                   help="after a dropped CDP connection, retry this long (0 = stop at once, the old behavior)")
+    p.add_argument("--silence-alert-seconds", type=float, default=SILENCE_ALERT_S,
+                   help=f"alert once when R stays below {SILENT_DB:.0f} dB this long in a call")
+    p.add_argument("--call-tabs", action="store_true", help="list tabs that show call UI, then exit (read-only)")
+    p.add_argument("--json", action="store_true", help="--call-tabs: JSON output")
     a = p.parse_args(argv)
-    if not a.list_targets and not a.out:
-        p.error("--out is required (or --list-targets)")
+    if not a.list_targets and not a.call_tabs and not a.out:
+        p.error("--out is required (or --list-targets / --call-tabs)")
+    if a.reconnect_seconds < 0 or a.silence_alert_seconds <= 0:
+        p.error("--reconnect-seconds must be >= 0 and --silence-alert-seconds > 0")
+    if a.leave_selector:
+        try:
+            assert_no_join_selector(a.leave_selector)
+        except JoinGuardError as e:
+            p.error(str(e))
+    if a.target:
+        try:
+            assert_no_join_url(a.target)
+        except JoinGuardError as e:
+            p.error(str(e))
     if min(a.poll_seconds, a.drain_seconds, a.max_seconds, a.wait_poll_seconds) <= 0:
         p.error("--poll-seconds, --drain-seconds, --max-seconds and --wait-poll-seconds must be > 0")
     if a.no_mic and a.mic_always:
@@ -504,14 +888,75 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     return a
 
 
-def finalize(webm: str, out: str, no_mic: bool, elapsed: float, started: str | None = None) -> int:
+EBML_MAGIC = b"\x1a\x45\xdf\xa3"
+
+
+def split_segments(webm: str) -> list[str]:
+    """A capture.webm that holds several recorder segments (D120 re-inject after a
+    reload/reconnect starts a new EBML document) -> one file per segment. ffmpeg reads
+    only part of concatenated EBML documents, so each is decoded on its own."""
+    data = open(webm, "rb").read()
+    cuts, i = [], data.find(EBML_MAGIC)
+    while i >= 0:
+        if b"webm" in data[i:i + 64]:  # a real header carries DocType "webm"; skip look-alike audio bytes
+            cuts.append(i)
+        i = data.find(EBML_MAGIC, i + 1)
+    if len(cuts) <= 1:
+        return [webm]
+    if cuts[0] != 0:
+        cuts.insert(0, 0)
+    paths = []
+    for n, (a, b) in enumerate(zip(cuts, cuts[1:] + [len(data)])):
+        p = f"{webm}.seg{n}.webm"
+        with open(p, "wb") as f:
+            f.write(data[a:b])
+        paths.append(p)
+    return paths
+
+
+def flatten(webm: str, wav: str) -> int:
+    """Decode every segment to 48 kHz stereo WAV and concatenate them -> wav. Returns segments joined (0 = failed)."""
+    segs = split_segments(webm)
+    wavs = []
+    for p in segs:
+        w = p + ".wav"
+        rc = subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", p, "-ar", "48000",
+                             "-ac", "2", "-c:a", "pcm_s16le", "-f", "wav", w], stdin=subprocess.DEVNULL).returncode
+        if rc == 0 and os.path.exists(w) and os.path.getsize(w) > 44:
+            wavs.append(w)
+    if not wavs:
+        return 0
+    lst = wav + ".txt"
+    with open(lst, "w") as f:
+        f.writelines(f"file '{w}'\n" for w in wavs)
+    rc = subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0",
+                         "-i", lst, "-c", "copy", wav], stdin=subprocess.DEVNULL).returncode
+    for p in [lst] + wavs + [p for p in segs if p != webm]:
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+    return len(wavs) if rc == 0 else 0
+
+
+def finalize(webm: str, out: str, no_mic: bool, elapsed: float, started: str | None = None,
+             segments: int = 1) -> int:
     """webm -> --out via a .part sibling. Returns the exit code for "no file"."""
     if not os.path.exists(webm) or os.path.getsize(webm) == 0:
         log("nothing captured; no file written")
         return EXIT_EMPTY
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
     part = part_path(out)
-    rc = subprocess.run(finalize_cmd(webm, part, no_mic, started), stdin=subprocess.DEVNULL).returncode
+    src = webm
+    if segments > 1:
+        flat = webm + ".flat.wav"
+        n = flatten(webm, flat)
+        if n:
+            src = flat
+            log(f"joined {n} recorder segments")
+        else:
+            log("warning: could not join recorder segments; converting as is")
+    rc = subprocess.run(finalize_cmd(src, part, no_mic, started), stdin=subprocess.DEVNULL).returncode
     if rc != 0 or not os.path.exists(part) or os.path.getsize(part) == 0:
         if os.path.exists(part):
             os.remove(part)
@@ -554,6 +999,154 @@ def page_in_call(page: dict, selector: str) -> bool:
         cdp.close()
 
 
+# ------------------------------------------------------- D120 durability
+
+ALIVE_NAME = "alive"  # touched every loop: `whosaid live` keeps following through a reconnect
+
+
+def touch(path: str) -> None:
+    try:
+        with open(path, "a"):
+            pass
+        os.utime(path, None)
+    except OSError:
+        pass
+
+
+def inject(cdp: "CDPSession", a: argparse.Namespace) -> dict:
+    """Creation hook (this document + every new one), then the recorder. Idempotent."""
+    if a.webaudio != "off":
+        try:
+            cdp.send("Page.addScriptToEvaluateOnNewDocument", {"source": HOOK_JS})
+        except CDPError as e:
+            log(f"warning: cannot register the WebAudio hook for reloads ({e})")
+        try:
+            cdp.evaluate(HOOK_JS)
+        except CDPError as e:
+            log(f"warning: WebAudio hook failed ({e})")
+    return cdp.evaluate(install_js(a.no_mic, a.mic_always)) or {}
+
+
+class WebAudioState:
+    """When to heap-walk for the page's WebAudio call mix.
+
+    auto: once no <audio>/<video> carries live audio, or the right channel has
+    been below SILENT_DB for WEBAUDIO_SILENT_S; then every WEBAUDIO_SCAN_S while
+    either holds (new nodes, rebuilt graphs). on: every WEBAUDIO_SCAN_S. off: never.
+    """
+
+    def __init__(self, mode: str = "auto", scan_s: float = WEBAUDIO_SCAN_S, silent_s: float = WEBAUDIO_SILENT_S):
+        self.mode, self.scan_s, self.silent_s = mode, scan_s, silent_s
+        self.reset()
+
+    def reset(self) -> None:
+        self.last_scan: float | None = None
+        self.silent_since: float | None = None
+
+    def due(self, now: float, element_audio: bool, db: float | None, taps: int = 0) -> bool:
+        if self.mode == "off":
+            return False
+        if db is not None and db < SILENT_DB:
+            if self.silent_since is None:
+                self.silent_since = now
+        else:
+            self.silent_since = None
+        silent = self.silent_since is not None and now - self.silent_since >= self.silent_s
+        want = self.mode == "on" or not element_audio or silent or taps > 0
+        if not want:
+            return False
+        if self.last_scan is not None and now - self.last_scan < self.scan_s:
+            return False
+        self.last_scan = now
+        return True
+
+
+def find_call_tab(targets: list[dict], probe, leave_selector: str | None = None) -> dict | None:
+    """The meeting page that shows call UI. probe(page, hangup_sel) -> call_probe_js dict."""
+    for p in pages_only(targets):
+        sel = leave_selector or provider_selector(p.get("url", ""))
+        if not sel or not p.get("webSocketDebuggerUrl"):
+            continue
+        if is_call_tab(probe(p, sel)):
+            return p
+    return None
+
+
+def probe_page(page: dict, hangup: str | None) -> dict | None:
+    try:
+        cdp = CDPSession(page["webSocketDebuggerUrl"])
+    except (CDPError, KeyError):
+        return None
+    try:
+        return cdp.evaluate(call_probe_js(hangup))
+    except CDPError:
+        return None
+    finally:
+        cdp.close()
+
+
+def reconnect(a: argparse.Namespace, page: dict, stop: dict, alive: str | None = None,
+              fetch=None, probe=None, connect=None) -> tuple["CDPSession", dict] | None:
+    """After a dropped websocket: the same target if it is back, else the meeting tab
+    that shows call UI (a restarted lad Chrome has new target ids). Never opens a tab.
+    None after --reconnect-seconds or a signal."""
+    fetch = fetch or (lambda: fetch_targets(a.cdp_host, a.cdp_port))
+    probe = probe or probe_page
+    connect = connect or CDPSession
+    deadline = time.monotonic() + a.reconnect_seconds
+    log(f"reconnecting for up to {a.reconnect_seconds:.0f}s (same tab, else the tab in a call)")
+    while stop["sig"] is None and time.monotonic() < deadline:
+        if alive:
+            touch(alive)
+        try:
+            targets = fetch()
+        except (OSError, ValueError):
+            targets = []
+        same = [p for p in pages_only(targets) if p.get("id") == page.get("id") and p.get("webSocketDebuggerUrl")]
+        cand = same[0] if same else find_call_tab(targets, probe, a.leave_selector)
+        if cand:
+            try:
+                c = connect(cand["webSocketDebuggerUrl"])
+                log(f"reconnected to {cand.get('id')}: {cand.get('title', '')}")
+                return c, cand
+            except CDPError as e:
+                log(f"reconnect to {cand.get('id')} failed: {e}")
+        end = time.monotonic() + min(2.0, a.wait_poll_seconds)
+        while stop["sig"] is None and time.monotonic() < end:
+            time.sleep(0.1)
+    log("gave up reconnecting")
+    return None
+
+
+def cmd_call_tabs(a: argparse.Namespace) -> int:
+    """`whosaid live tabs`: every page with its call-UI probe. Read-only."""
+    try:
+        targets = fetch_targets(a.cdp_host, a.cdp_port)
+    except (OSError, ValueError) as e:
+        out = {"ok": False, "error": f"CDP at {a.cdp_host}:{a.cdp_port} not reachable ({e})", "tabs": [], "in_call": []}
+        print(json.dumps(out, indent=1) if a.json else f"live tabs: {out['error']}")
+        return EXIT_NO_CDP
+    tabs = []
+    for p in pages_only(targets):
+        sel = provider_selector(p.get("url", ""))
+        pr = probe_page(p, sel) if sel else None
+        tabs.append({"id": p.get("id"), "title": p.get("title", ""), "url": p.get("url", ""),
+                     "meeting_host": bool(sel), "hangup": bool(pr and pr.get("hangup")),
+                     "stage": bool(pr and pr.get("stage")), "presence": (pr or {}).get("presence"),
+                     "in_call": is_call_tab(pr)})
+    out = {"ok": True, "tabs": tabs, "in_call": [t["id"] for t in tabs if t["in_call"]],
+           "note": "in_call = the tab shows call UI (hang-up control or call stage); the profile "
+                   "presence 'In a call' is account-wide and does not count"}
+    if a.json:
+        print(json.dumps(out, indent=1))
+    else:
+        for t in tabs:
+            mark = "IN CALL" if t["in_call"] else ("-" if t["meeting_host"] else " ")
+            print(f"{mark:7}\t{t['id']}\t{t['title'][:60]}\t{t['url'][:80]}")
+        print(f"{len(out['in_call'])} tab(s) in a call")
+    return EXIT_OK
+
+
 def wait_for_call(a: argparse.Namespace, stop: dict) -> dict | None:
     """Block until a meeting page is in a call; None if a signal arrived first."""
     log(f"waiting for a meeting tab to join a call (CDP port {a.cdp_port}); Ctrl-C to give up.")
@@ -589,6 +1182,9 @@ def main(argv: list[str] | None = None) -> int:
 
     def on_signal(signum, _frame):
         stop["sig"] = signum  # checked by the loops; never raise mid-I/O
+
+    if a.call_tabs:
+        return cmd_call_tabs(a)
 
     if a.wait_for_call:
         signal.signal(signal.SIGINT, on_signal)
@@ -641,13 +1237,15 @@ def main(argv: list[str] | None = None) -> int:
 
     tmpdir = tempfile.mkdtemp(prefix="whosaid-browser-")
     webm = os.path.join(tmpdir, "capture.webm")
+    alive = os.path.join(tmpdir, ALIVE_NAME)
     start = time.monotonic()
     started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     reason = None
+    sess = {"cdp": cdp, "page": page}
     try:
         start_ms = time.time() * 1000
         try:
-            info = cdp.evaluate(install_js(a.no_mic, a.mic_always)) or {}
+            info = inject(cdp, a)
         except CDPError as e:
             log(f"recorder injection failed: {e}")
             return EXIT_NO_CDP
@@ -661,65 +1259,127 @@ def main(argv: list[str] | None = None) -> int:
         tracker = CallTracker(a.arm_seconds, start)
         if a.wait_for_call:
             tracker.armed = True  # the wait already saw the in-call element
+        guard = SilenceGuard(a.silence_alert_seconds)
+        wa = WebAudioState(a.webaudio)
+        grace_until = 0.0
+        segments = 1
         streams_seen = 0
         stream_warned = False
         next_poll = next_drain = start
         with open(webm, "ab") as fh:
             def drain(js: str) -> None:
-                data = cdp.evaluate(js)
+                data = sess["cdp"].evaluate(js)
                 if data:
                     fh.write(base64.b64decode(data))
                     fh.flush()
 
-            try:
-                while True:
-                    now = time.monotonic()
-                    if stop["sig"] is not None:
-                        reason = "interrupted"
-                        break
-                    if now - start >= a.max_seconds:
-                        reason = "max-seconds"
-                        if a.leave and selector:
-                            clicked = cdp.evaluate(click_js(selector))
-                            log("left the call" if clicked else "warning: --leave: in-call element not found")
-                        break
-                    if now >= next_poll:
-                        next_poll = now + a.poll_seconds
-                        st = cdp.evaluate(poll_js(selector)) or {}
-                        for ev in st.get("muteEvents") or []:
-                            log(mute_event_line(ev, start_ms))
-                        streams_seen = max(streams_seen, int(st.get("remoteStreams") or 0))
-                        if selector and tracker.update(bool(st.get("inCall"))):
-                            reason = "call-ended"
-                            break
-                        if selector and tracker.arm_warning_due(now):
-                            log(f"warning: in-call element not seen in {a.arm_seconds:.0f}s; "
-                                "auto-stop is off, stop with Ctrl-C or --max-seconds")
-                        if not stream_warned and not streams_seen and now - start >= a.arm_seconds:
-                            stream_warned = True
-                            log("warning: no <audio>/<video> MediaStream found in the tab yet; "
-                                "the right channel may be silent")
-                    if now >= next_drain:
-                        next_drain = now + a.drain_seconds
-                        drain(DRAIN_JS)
-                    time.sleep(max(0.05, min(next_poll, next_drain) - time.monotonic()))
-                # Normal stop: flush the recorder. A failure here keeps the reason's
-                # exit code; everything drained so far is still finalized.
+            while True:
                 try:
-                    drain(STOP_JS)
+                    while True:
+                        now = time.monotonic()
+                        touch(alive)
+                        if stop["sig"] is not None:
+                            reason = "interrupted"
+                            break
+                        if now - start >= a.max_seconds:
+                            reason = "max-seconds"
+                            if a.leave and selector:
+                                clicked = sess["cdp"].evaluate(click_js(selector))
+                                log("left the call" if clicked else "warning: --leave: in-call element not found")
+                            break
+                        if now >= next_poll:
+                            next_poll = now + a.poll_seconds
+                            st = sess["cdp"].evaluate(poll_js(selector))
+                            if st is None:  # reload / SPA navigation dropped the recorder
+                                log("recorder gone from the page (reload or navigation); re-injecting")
+                                inject(sess["cdp"], a)
+                                segments += 1
+                                wa.reset()
+                                grace_until = now + RELOAD_GRACE_S
+                                continue
+                            for ev in st.get("muteEvents") or []:
+                                log(mute_event_line(ev, start_ms))
+                            streams_seen = max(streams_seen, int(st.get("remoteStreams") or 0))
+                            in_call = bool(st.get("inCall"))
+                            if in_call:
+                                grace_until = 0.0  # call UI is back: a later hang-up ends the call as usual
+                            if selector and (in_call or now >= grace_until) and tracker.update(in_call):
+                                reason = "call-ended"
+                                break
+                            if selector and tracker.arm_warning_due(now):
+                                log(f"warning: in-call element not seen in {a.arm_seconds:.0f}s; "
+                                    "auto-stop is off, stop with Ctrl-C or --max-seconds")
+                            db = st.get("remoteDb")
+                            db = float(db) if isinstance(db, (int, float)) else None
+                            if wa.due(now, bool(st.get("elementAudio")), db, int(st.get("webTaps") or 0)):
+                                try:
+                                    res = webaudio_scan(sess["cdp"])
+                                except JoinGuardError:
+                                    raise
+                                except CDPError as e:
+                                    if "page exception" not in str(e):
+                                        raise
+                                    res = None
+                                    log(f"warning: WebAudio scan failed: {e}")
+                                if res and res.get("added"):
+                                    log(f"WebAudio tap: right channel now also records the page's call mix "
+                                        f"({', '.join(x[:8] for x in res['added'])}; {len(res.get('taps') or [])} tap(s))")
+                                    streams_seen += len(res["added"])
+                            ev = guard.update(now, bool(selector) and in_call, db)
+                            if ev == "alert":
+                                msg = (f"remote channel below {SILENT_DB:.0f} dB for {a.silence_alert_seconds:.0f}s "
+                                       f"while in a call (tab {sess['page'].get('id', '')[:8]}, "
+                                       f"{int(st.get('webTaps') or 0)} WebAudio tap(s), "
+                                       f"element audio {'yes' if st.get('elementAudio') else 'no'})")
+                                log(f"warning: {SILENCE_TITLE}: {msg}")
+                                n = run_alert_hooks(SILENCE_TITLE, msg, f"whosaid-silent-{started}")
+                                log(f"silence alert sent to {n} hook(s); next alert only after the level recovers")
+                            elif ev == "recovered":
+                                log("remote channel has audio again; silence alert re-armed")
+                            if not stream_warned and not streams_seen and now - start >= a.arm_seconds:
+                                stream_warned = True
+                                log("warning: no <audio>/<video> MediaStream or WebAudio call mix found in "
+                                    "the tab yet; the right channel may be silent")
+                        if now >= next_drain:
+                            next_drain = now + a.drain_seconds
+                            drain(DRAIN_JS)
+                        time.sleep(max(0.05, min(next_poll, next_drain) - time.monotonic()))
+                    # Normal stop: flush the recorder. A failure here keeps the reason's
+                    # exit code; everything drained so far is still finalized.
+                    try:
+                        drain(STOP_JS)
+                    except CDPError as e:
+                        log(f"warning: final flush failed ({e}); keeping drained audio")
+                    break
                 except CDPError as e:
-                    log(f"warning: final flush failed ({e}); keeping drained audio")
-            except CDPError as e:
-                log(f"tab closed or CDP failed: {e}")
-                reason = "tab-closed"
-        cdp.close()
+                    log(f"tab closed or CDP failed: {e}")
+                    sess["cdp"].close()
+                    got = reconnect(a, sess["page"], stop, alive) if a.reconnect_seconds > 0 else None
+                    if got is None:
+                        reason = "interrupted" if stop["sig"] is not None else "tab-closed"
+                        break
+                    sess["cdp"], sess["page"] = got
+                    try:
+                        info2 = inject(sess["cdp"], a)
+                        if info2.get("installed", True):
+                            segments += 1
+                    except CDPError as e2:
+                        log(f"re-injection failed after reconnect: {e2}")
+                        reason = "tab-closed"
+                        break
+                    wa.reset()
+                    sel2 = a.leave_selector or provider_selector(sess["page"].get("url", ""))
+                    selector = sel2 or selector
+                    grace_until = time.monotonic() + RELOAD_GRACE_S
+                    next_poll = next_drain = time.monotonic()
+        sess["cdp"].close()
         log(f"stopped: {reason}")
-        rc = finalize(webm, a.out, a.no_mic, time.monotonic() - start, started)
+        rc = finalize(webm, a.out, a.no_mic, time.monotonic() - start, started, segments)
         if rc != EXIT_OK:
             return rc
         return EXIT_TAB_CLOSED if reason == "tab-closed" else EXIT_OK
     finally:
-        cdp.close()
+        sess["cdp"].close()
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
