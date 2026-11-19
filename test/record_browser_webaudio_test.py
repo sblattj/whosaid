@@ -137,6 +137,12 @@ w = rb.WebAudioState("auto", scan_s=10)
 check(not w.due(0, True, -10.0) and w.due(1, True, -10.0, taps=1), "once tapped, keep re-scanning for rebuilt graphs")
 w.reset()
 check(w.last_scan is None, "reset() clears the scan clock (after a reload)")
+# Observed call: tap died with the closed tab; the new tab had element audio with signal,
+# so auto mode never re-walked and the remote channel stayed silent. A reconnect forces a walk.
+w = rb.WebAudioState("auto", scan_s=10, silent_s=8)
+w.reset(force=True)
+check(w.due(0, True, -10.0), "after a reconnect: walk at the first poll even with element audio")
+check(not w.due(1, True, -10.0), "forced walk is one-shot")
 
 # ---- SilenceGuard ----
 g = rb.SilenceGuard(alert_s=60, floor_db=-80, recover_s=10)

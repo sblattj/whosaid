@@ -246,6 +246,72 @@ with tempfile.TemporaryDirectory() as d:
     check(rc == 0 and r["ok"] and r["active"] and r["lines"] == 1 and "transcript" not in r
           and r["jsonl"].endswith(".jsonl") and r["updated"], f"status --json, live session: {r}")
 
+# ---- live status: a quiet transcript stays active while the recorder still runs (observed stall) ----
+with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as tmp:
+    import os  # noqa: E402
+    old_tmp = os.environ.get("TMPDIR")
+    os.environ["TMPDIR"] = tmp
+    try:
+        jl = Path(d) / live.LIVE_DIR / "20261119T110454.jsonl"
+        jl.parent.mkdir()
+        old = time.time() - 600
+        jl.write_text(json.dumps({"meta": {"started": old - 60, "ended": False, "updated": old}}) + "\n")
+        check(not live.latest_session(Path(d))["active"], "stale transcript, no recorder: not active")
+        cap = Path(tmp) / "whosaid-browser-abc"
+        cap.mkdir()
+        (cap / live.ALIVE_NAME).touch()
+        check(live.latest_session(Path(d))["active"], "stale transcript but recorder heartbeat fresh: active")
+        os.utime(cap / live.ALIVE_NAME, (old, old))
+        check(not live.latest_session(Path(d))["active"], "old heartbeat: not active")
+    finally:
+        if old_tmp is None:
+            os.environ.pop("TMPDIR", None)
+        else:
+            os.environ["TMPDIR"] = old_tmp
+
+# ---- follow: a transcriber slower than real time never falls more than MAX_BEHIND_S behind ----
+legs = [live.Leg(Path("/x/mic.wav"), "me"), live.Leg(Path("/x/app.wav"), "them")]
+for leg, secs in zip(legs, (300, 290)):
+    leg.offset, leg.pending_start = 44, 1000
+    leg.pending = b"\x01\x00" * int(secs * live.RATE)
+check(live.catch_up(legs, 20.0) == 300.0, "backlog over the cap is reported")
+check(len(legs[0].pending) // 2 == 20 * live.RATE and legs[0].pending_start == 1000 + 280 * live.RATE,
+      f"longest leg keeps the newest 20 s: {len(legs[0].pending) // 2}")
+check(legs[1].pending_start == legs[0].pending_start and len(legs[1].pending) // 2 == 10 * live.RATE,
+      "both legs cut at one shared point")
+check(live.catch_up(legs, 20.0) == 0.0, "under the cap: nothing cut")
+# ---- decoder loop guard: a model whose decode never advances is cut, the chunk yields nothing ----
+class LoopModel:
+    passes = 0
+
+    def decode(self, *a, **k):
+        LoopModel.passes += 1
+        return "seg"
+
+
+lm = LoopModel()
+
+
+def looping(samples):
+    while True:  # mlx_whisper's seek += 0 case: the same window decoded forever
+        lm.decode()
+
+
+def fine(samples):
+    lm.decode()
+    return [{"text": "ok"}]
+
+
+guard = live.bounded(fine, lambda: lm)
+check(guard(np.zeros(20 * live.RATE, dtype=np.float32)) == [{"text": "ok"}], "guard passes a normal call through")
+guard = live.bounded(looping, lambda: lm)
+LoopModel.passes = 0
+check(guard(np.zeros(20 * live.RATE, dtype=np.float32)) == [], "endless decode loop is cut: chunk yields no lines")
+check(LoopModel.passes == live.decode_budget(20 * live.RATE), f"cut right after the budget: {LoopModel.passes}")
+check(guard(np.zeros(20 * live.RATE, dtype=np.float32)) == [], "the guard re-arms for the next chunk")
+check(live.decode_budget(20 * live.RATE) < live.decode_budget(70 * live.RATE), "budget grows with windows")
+check(live.FALLBACK_TEMPS[0] == 0.0 and len(live.FALLBACK_TEMPS) <= 2, f"live Whisper fallback bounded: {live.FALLBACK_TEMPS}")
+
 # ---- model: cached repo loads with no network; a flaky fetch is retried ----
 calls = []
 
