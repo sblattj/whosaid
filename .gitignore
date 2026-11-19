@@ -16,3 +16,4 @@ test/diarize_eval/results/
 .cbm-atlas/
 dist/
 app/.build/
+BUILD_TAG

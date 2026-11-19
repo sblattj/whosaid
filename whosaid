@@ -1058,13 +1058,15 @@ EOF
 
 # ---- version -----------------------------------------------------------------
 cmd_version() {
-  local git_suffix=""
+  local git_suffix="" build_tag=""
+  # Local builds (a git-archive copy, no .git) stamp a BUILD_TAG file, e.g. "d100".
+  [[ -f "$REPO_DIR/BUILD_TAG" ]] && build_tag="-$(tr -cd 'A-Za-z0-9._' < "$REPO_DIR/BUILD_TAG")"
   if command -v git >/dev/null 2>&1; then
     local described=""
     described="$(git -C "$REPO_DIR" describe --tags --always --dirty 2>/dev/null || true)"
     [[ -n "$described" ]] && git_suffix=" (git $described)"
   fi
-  echo "whosaid ${WHOSAID_VERSION}${git_suffix}"
+  echo "whosaid ${WHOSAID_VERSION}${build_tag}${git_suffix}"
 }
 
 # ---- install -----------------------------------------------------------------
