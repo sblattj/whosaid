@@ -129,6 +129,10 @@ echo "synthetic user-local uv: invalid peer certificate: UnknownIssuer" >&2
 exit 7
 EOF
 chmod +x "$TMP/no-tools-home/.local/bin/uv"
+# Stub ffmpeg/ffprobe in the fake HOME so the launcher reaches uv on hosts whose
+# real ffmpeg lives only under a user prefix ($HOME/homebrew, ~/.local/bin).
+for t in ffmpeg ffprobe; do printf '#!/bin/bash\nexit 0\n' > "$TMP/no-tools-home/.local/bin/$t"; done
+chmod +x "$TMP/no-tools-home/.local/bin/ffmpeg" "$TMP/no-tools-home/.local/bin/ffprobe"
 set +e
 OUT="$(HOME="$TMP/no-tools-home" PATH="/usr/bin:/bin" "$WHOSAID" "$TMP/no-tools.wav" 2>&1)"
 RC=$?
