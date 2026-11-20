@@ -862,6 +862,13 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
                    help="after a dropped CDP connection, retry this long (0 = stop at once, the old behavior)")
     p.add_argument("--silence-alert-seconds", type=float, default=SILENCE_ALERT_S,
                    help=f"alert once when R stays below {SILENT_DB:.0f} dB this long in a call")
+    p.add_argument("--record-policy", choices=RECORD_POLICIES, default="all",
+                   help="with --wait-for-call: group-only records only calls with 3+ participants "
+                        "(a 1:1 or an unreadable count is skipped)")
+    p.add_argument("--allow-once-file",
+                   help="group-only: a pending grant here lets the next 1:1 be recorded once (consumed)")
+    p.add_argument("--participants", action="store_true",
+                   help="--call-tabs: also read each call tab's participant count (read-only)")
     p.add_argument("--call-tabs", action="store_true", help="list tabs that show call UI, then exit (read-only)")
     p.add_argument("--json", action="store_true", help="--call-tabs: JSON output")
     a = p.parse_args(argv)
@@ -885,6 +892,10 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         p.error("--no-mic and --mic-always conflict")
     if a.wait_for_call and a.list_targets:
         p.error("--wait-for-call does not apply to --list-targets")
+    if a.record_policy != "all" and not a.wait_for_call:
+        p.error("--record-policy group-only needs --wait-for-call")
+    if a.allow_once_file and a.record_policy == "all":
+        p.error("--allow-once-file only applies with --record-policy group-only")
     return a
 
 
@@ -1135,10 +1146,13 @@ def cmd_call_tabs(a: argparse.Namespace) -> int:
     for p in pages_only(targets):
         sel = provider_selector(p.get("url", ""))
         pr = probe_page(p, sel) if sel else None
-        tabs.append({"id": p.get("id"), "title": p.get("title", ""), "url": p.get("url", ""),
-                     "meeting_host": bool(sel), "hangup": bool(pr and pr.get("hangup")),
-                     "stage": bool(pr and pr.get("stage")), "presence": (pr or {}).get("presence"),
-                     "in_call": is_call_tab(pr)})
+        row = {"id": p.get("id"), "title": p.get("title", ""), "url": p.get("url", ""),
+               "meeting_host": bool(sel), "hangup": bool(pr and pr.get("hangup")),
+               "stage": bool(pr and pr.get("stage")), "presence": (pr or {}).get("presence"),
+               "in_call": is_call_tab(pr)}
+        if getattr(a, "participants", False) and row["in_call"]:
+            row["participants"] = page_call_info(p, sel)[1]  # read-only; None = unknown
+        tabs.append(row)
     out = {"ok": True, "tabs": tabs, "in_call": [t["id"] for t in tabs if t["in_call"]],
            "note": "in_call = the tab shows call UI (hang-up control or call stage); the profile "
                    "presence 'In a call' is account-wide and does not count"}
@@ -1147,14 +1161,116 @@ def cmd_call_tabs(a: argparse.Namespace) -> int:
     else:
         for t in tabs:
             mark = "IN CALL" if t["in_call"] else ("-" if t["meeting_host"] else " ")
-            print(f"{mark:7}\t{t['id']}\t{t['title'][:60]}\t{t['url'][:80]}")
+            extra = f"\tparticipants={t['participants']}" if "participants" in t else ""
+            print(f"{mark:7}\t{t['id']}\t{t['title'][:60]}\t{t['url'][:80]}{extra}")
         print(f"{len(out['in_call'])} tab(s) in a call")
     return EXIT_OK
+
+
+# ------------------------------------------------------- D155 record policy
+#
+# --record-policy all (default): any call the tab shows is recorded (unchanged).
+# --record-policy group-only: record only a call with 3+ participants. 2 is a 1:1 and
+# is skipped whatever the tab/meeting title says; an unreadable count is skipped too.
+# --allow-once-file F (written by `whosaid autorecord allow-once`): the next 1:1 is
+# recorded once; the file is consumed (removed) at that moment.
+
+RECORD_POLICIES = ("all", "group-only")
+GROUP_MIN = 3
+
+# Participant count, read only from the call's own People/roster control and the open
+# roster panel (never the chat list, whose "N people" labels would miscount a 1:1).
+# The number includes the user. null = unknown (-> not recorded under group-only).
+PARTICIPANTS_JS = r"""(() => {
+  const re = /(\d+)\s*(participants?|people|attendees?)/i;
+  const nums = [];
+  const btns = document.querySelectorAll('#roster-button,[data-tid="roster-button"],[data-tid="calling-roster-button"],[data-tid="call-roster-button"]');
+  for (const el of btns) {
+    const t = (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '') + ' ' + (el.textContent || '');
+    const m = t.match(re) || (el.textContent || '').match(/\b(\d{1,4})\b/);
+    if (m) nums.push(parseInt(m[1], 10));
+  }
+  const items = document.querySelectorAll('[data-tid^="participantsInCall-"] [role="treeitem"][data-cid="roster-participant"],[data-cid="roster-participant"]');
+  if (items.length) nums.push(items.length);
+  const ok = nums.filter((n) => Number.isFinite(n) && n > 0);
+  return ok.length ? Math.max(...ok) : null;
+})()"""
+
+
+def call_info_js(selector: str) -> str:
+    """In-call probe plus participant count for --record-policy group-only."""
+    return (f"(() => ({{in_call: !!document.querySelector({json.dumps(selector)}),"
+            f" participants: {PARTICIPANTS_JS}}}))()")
+
+
+def page_call_info(page: dict, selector: str) -> tuple[bool, int | None]:
+    """One short CDP session: (in call?, participant count or None)."""
+    try:
+        cdp = CDPSession(page["webSocketDebuggerUrl"])
+    except CDPError:
+        return False, None
+    try:
+        r = cdp.evaluate(call_info_js(selector)) or {}
+    except CDPError:
+        return False, None
+    finally:
+        cdp.close()
+    n = r.get("participants") if isinstance(r, dict) else None
+    n = int(n) if isinstance(n, (int, float)) and not isinstance(n, bool) and n > 0 else None
+    return bool(isinstance(r, dict) and r.get("in_call")), n
+
+
+def allow_once_pending(path: str | None, now: float | None = None) -> bool:
+    """True while an unexpired allow-once file exists (no side effects)."""
+    if not path:
+        return False
+    try:
+        data = json.loads(open(path).read())
+    except (OSError, ValueError):
+        return False
+    until = data.get("until") if isinstance(data, dict) else None
+    return isinstance(until, (int, float)) and until > (time.time() if now is None else now)
+
+
+def consume_allow_once(path: str | None, now: float | None = None) -> bool:
+    """Use the allow-once grant: True (and the file is gone) if one was pending.
+    An expired file is removed and counts as no grant. Atomic: one taker wins."""
+    if not path or not os.path.exists(path):
+        return False
+    pending = allow_once_pending(path, now)
+    taken = f"{path}.{os.getpid()}.taken"
+    try:
+        os.replace(path, taken)
+    except OSError:
+        return False  # someone else took it
+    try:
+        os.unlink(taken)
+    except OSError:
+        pass
+    return pending
+
+
+def policy_decision(policy: str, participants: int | None, allow_once: str | None = None,
+                    now: float | None = None) -> tuple[bool, str]:
+    """(record?, reason). group-only consumes the allow-once grant only for a 1:1."""
+    if policy != "group-only":
+        return True, "policy all"
+    if participants is None:
+        return False, "participant count unknown"
+    if participants >= GROUP_MIN:
+        return True, f"{participants} participants"
+    if consume_allow_once(allow_once, now):
+        return True, f"{participants} participants (1:1), allowed once by `whosaid autorecord allow-once`"
+    return False, f"{participants} participants (1:1)"
 
 
 def wait_for_call(a: argparse.Namespace, stop: dict) -> dict | None:
     """Block until a meeting page is in a call; None if a signal arrived first."""
     log(f"waiting for a meeting tab to join a call (CDP port {a.cdp_port}); Ctrl-C to give up.")
+    policy = getattr(a, "record_policy", "all") or "all"
+    if policy != "all":
+        log(f"record policy {policy}: only calls with {GROUP_MIN}+ participants are captured.")
+    skipped: dict[str, str] = {}  # page id -> last skip reason logged (one line per change)
     cdp_down = False
     while stop["sig"] is None:
         try:
@@ -1171,9 +1287,24 @@ def wait_for_call(a: argparse.Namespace, stop: dict) -> dict | None:
         for page, sel in wait_candidates(targets, a.target, a.leave_selector):
             if stop["sig"] is not None:
                 break
-            if page_in_call(page, sel):
-                log(f"{page.get('title', '') or page.get('url', '')} is in a call; starting.")
+            if policy == "all":
+                if page_in_call(page, sel):
+                    log(f"{page.get('title', '') or page.get('url', '')} is in a call; starting.")
+                    return page
+                continue
+            in_call, n = page_call_info(page, sel)
+            pid = page.get("id") or page.get("url", "")
+            if not in_call:
+                skipped.pop(pid, None)
+                continue
+            ok, why = policy_decision(policy, n, getattr(a, "allow_once_file", None))
+            name = page.get('title', '') or page.get('url', '')
+            if ok:
+                log(f"{name} is in a call ({why}); starting.")
                 return page
+            if skipped.get(pid) != why:
+                skipped[pid] = why
+                log(f"{name} is in a call; not capturing it: {why} (record policy {policy}).")
         deadline = time.monotonic() + a.wait_poll_seconds
         while stop["sig"] is None and time.monotonic() < deadline:
             time.sleep(0.1)

@@ -28,6 +28,9 @@ autorecord.py: record every call unattended (`whosaid autorecord`, GitHub issue 
   resume     Undo pause.
   stop-now   End the call being recorded now and save it; the loop keeps
              running and waits for the next call.
+  allow-once With --record-policy group-only (D155): let the NEXT 1:1 call be
+             recorded, once. The grant is used up when that call starts (or
+             expires after --hours, default 12); --cancel withdraws it.
   setup      A new Mac in one command (#127): `whosaid setup --yes` (deps, models),
              `install`, then `whosaid watch install --into <workspace> --source <into>`
              so each saved call is transcribed. --owner starts a whosaid.toml naming
@@ -75,6 +78,8 @@ CONTROL_DIR = ".autorecord"
 STATE_NAME = f"{CONTROL_DIR}/state.json"
 PAUSE_NAME = f"{CONTROL_DIR}/pause"
 STOP_NOW_NAME = f"{CONTROL_DIR}/stop-now"
+ALLOW_ONCE_NAME = f"{CONTROL_DIR}/allow-once"  # D155: read and consumed by record_browser.py
+RECORD_POLICIES = ("all", "group-only")
 STALE_STATE_SECONDS = 600  # an older state file is cross-checked against the lock (pid reuse)
 CONTROL_POLL = 0.5
 # A record child's stderr line that means the capture (not the wait) started.
@@ -126,6 +131,9 @@ def record_argv(a: argparse.Namespace) -> list[str]:
         argv += ["--browser", "--wait-for-call", "--cdp-port", str(a.cdp_port)]
         if a.target:
             argv += ["--target", a.target]
+        if getattr(a, "record_policy", "all") == "group-only":
+            argv += ["--record-policy", "group-only",
+                     "--allow-once-file", str(Path(a.into).expanduser() / ALLOW_ONCE_NAME)]
     if a.no_mic:
         argv.append("--no-mic")
     if getattr(a, "mic_always", False):
@@ -195,6 +203,8 @@ class State:
                      "paused_until": None, "last_saved": None, "last_error": None,
                      "live": bool(getattr(a, "live", False)), "live_pid": None,
                      "live_state": None, "live_exit": None, "live_restarts": 0}
+        if getattr(a, "record_policy", "all") != "all":  # D155; absent = all (unchanged file shape)
+            self.data["record_policy"] = a.record_policy
 
     def set(self, **kw) -> None:
         with self.lock:
@@ -244,6 +254,9 @@ def cmd_run(a: argparse.Namespace) -> int:
     argv = record_argv(a)
     tee.line(f"autorecord: {'app ' + a.app if a.app else 'browser on CDP port ' + str(a.cdp_port)}"
              f" -> {into}; Ctrl-C to quit")
+    if getattr(a, "record_policy", "all") != "all":
+        tee.line(f"autorecord: record policy {a.record_policy}: calls with 3+ participants only; "
+                 "1:1 and unknown-count calls are not recorded (`whosaid autorecord allow-once` for the next 1:1)")
 
     # phase: waiting (for a call) -> recording -> saving (muxing; never signalled)
     state = {"stop": False, "child": None, "phase": "waiting", "signalled": False}
@@ -550,6 +563,8 @@ def run_args(a: argparse.Namespace) -> list[str]:
         args += ["--browser", "--cdp-port", str(a.cdp_port)]
         if a.target:
             args += ["--target", a.target]
+        if getattr(a, "record_policy", "all") == "group-only":
+            args += ["--record-policy", "group-only"]
     if a.no_mic:
         args.append("--no-mic")
     if getattr(a, "mic_always", False):
@@ -923,7 +938,8 @@ def installed_config() -> dict | None:
             "app": args[args.index("--app") + 1] if "--app" in args else None,
             "label": args[args.index("--label") + 1] if "--label" in args else None,
             "live": "--live" in args,
-            "mic_always": "--mic-always" in args}
+            "mic_always": "--mic-always" in args,
+            "record_policy": args[args.index("--record-policy") + 1] if "--record-policy" in args else "all"}
 
 
 def status(into_arg: str | None = None) -> dict:
@@ -965,11 +981,18 @@ def status(into_arg: str | None = None) -> dict:
     stale = []
     if cfg is not None and sys.platform == "darwin":
         stale = stale_launchers(installed_program(), running_launchers())
-    return {"installed": cfg is not None, "loaded": loaded, "running": running, "stale_launchers": stale,
-            "controls": live_file, "mode": (cfg or data or {}).get("mode"), "app": (cfg or data or {}).get("app"),
-            "live": bool((cfg or data or {}).get("live")), "label": (cfg or data or {}).get("label"),
-            "into": str(into), **src, "paused_until": iso(until) if until else src.get("paused_until"),
-            "elapsed": elapsed, "source": "state-file" if live_file else "log"}
+    out = {"installed": cfg is not None, "loaded": loaded, "running": running, "stale_launchers": stale,
+           "controls": live_file, "mode": (cfg or data or {}).get("mode"), "app": (cfg or data or {}).get("app"),
+           "live": bool((cfg or data or {}).get("live")), "label": (cfg or data or {}).get("label"),
+           "into": str(into), **src, "paused_until": iso(until) if until else src.get("paused_until"),
+           "elapsed": elapsed, "source": "state-file" if live_file else "log"}
+    policy = (cfg or {}).get("record_policy") or (data or {}).get("record_policy") or "all"
+    if policy != "all":  # D155: keys only appear with a policy, so policy-all output is unchanged
+        ao = read_json(into / ALLOW_ONCE_NAME) or {}
+        until_ao = ao.get("until")
+        out["record_policy"] = policy
+        out["allow_once_until"] = iso(until_ao) if isinstance(until_ao, (int, float)) and until_ao > time.time() else None
+    return out
 
 
 NO_CONTROLS = ("the running autorecord predates pause/stop-now (no live {name}); "
@@ -1020,6 +1043,31 @@ def cmd_stop_now(a: argparse.Namespace) -> int:
     return 0
 
 
+def allow_once_into(into_arg: str | None) -> Path:
+    """The recordings folder allow-once writes into: --into, else the installed one, else ~/Recordings."""
+    return Path(into_arg or (installed_config() or {}).get("into") or DEFAULT_INTO).expanduser()
+
+
+def cmd_allow_once(a: argparse.Namespace) -> int:
+    """D155: let the next 1:1 call be recorded once under --record-policy group-only."""
+    into = allow_once_into(a.into)
+    f = into / ALLOW_ONCE_NAME
+    if a.cancel:
+        existed = f.exists()
+        f.unlink(missing_ok=True)
+        log("autorecord allow-once: withdrawn" if existed else "autorecord allow-once: none pending")
+        return 0
+    until = time.time() + a.hours * 3600
+    write_json_atomic(f, {"until": until, "set_at": iso()})
+    log(f"autorecord allow-once: the next 1:1 call is recorded once (grant expires {iso(until)}); "
+        f"--cancel withdraws it")
+    cfg = installed_config()
+    if cfg is not None and cfg.get("record_policy", "all") != "group-only":
+        log("autorecord allow-once: note: the installed autorecord records every call "
+            "(record policy all); the grant only matters with --record-policy group-only")
+    return 0
+
+
 def cmd_status(a: argparse.Namespace) -> int:
     if a.json:
         print(json.dumps(status(a.into), indent=1))
@@ -1066,6 +1114,9 @@ def add_mode_args(p: argparse.ArgumentParser) -> None:
                         "Teams' mic button through Accessibility)")
     p.add_argument("--live", action="store_true",
                    help="also run `whosaid live` during each capture (a live me/them transcript)")
+    p.add_argument("--record-policy", choices=RECORD_POLICIES, default="all",
+                   help="--browser only. group-only: record a call only with 3+ participants; "
+                        "a 1:1 or an unreadable count is not recorded (see allow-once)")
     p.add_argument("--whosaid", default=default_whosaid())
 
 
@@ -1106,7 +1157,10 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     rs = sub.add_parser("resume")
     sn = sub.add_parser("stop-now")
     sn.add_argument("--wait", type=float, default=0.0, help="wait up to N s and print the saved file")
-    for q in (pz, rs, sn):
+    ao = sub.add_parser("allow-once")
+    ao.add_argument("--hours", type=float, default=12.0, help="the grant expires after N hours unused")
+    ao.add_argument("--cancel", action="store_true", help="withdraw a pending grant")
+    for q in (pz, rs, sn, ao):
         q.add_argument("--into", help="recordings folder (default: the installed one, else ~/Recordings)")
     a = p.parse_args(argv)
     if a.cmd == "pause" and not 0 < a.minutes <= 24 * 60:
@@ -1117,13 +1171,18 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         p.error("--target only applies with --browser")
     if a.cmd in ("run", "install", "setup") and a.mic_always and a.no_mic:
         p.error("--no-mic and --mic-always conflict")
+    if a.cmd in ("run", "install", "setup") and a.record_policy != "all" and not a.browser:
+        p.error("--record-policy group-only only applies with --browser (the count is read from the meeting tab)")
+    if a.cmd == "allow-once" and not 0 < a.hours <= 7 * 24:
+        p.error("--hours must be > 0 and at most 168")
     return a
 
 
 def main(argv: list[str] | None = None) -> int:
     a = parse_args(argv)
     return {"run": cmd_run, "install": cmd_install, "uninstall": cmd_uninstall, "status": cmd_status,
-            "setup": cmd_setup, "pause": cmd_pause, "resume": cmd_resume, "stop-now": cmd_stop_now}[a.cmd](a)
+            "setup": cmd_setup, "pause": cmd_pause, "resume": cmd_resume, "stop-now": cmd_stop_now,
+            "allow-once": cmd_allow_once}[a.cmd](a)
 
 
 if __name__ == "__main__":
