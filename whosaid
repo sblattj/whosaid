@@ -799,12 +799,14 @@ WATCH
 AUTORECORD
   whosaid autorecord run       --app A | --browser [--into DIR] [--idle-seconds N]
                                [--cdp-port P] [--target T] [--label L] [--no-mic | --mic-always] [--live]
+                               [--record-policy all|group-only]
   whosaid autorecord install   (same flags) [--no-open] [--dry-run]
   whosaid autorecord uninstall [--purge]
   whosaid autorecord status    [--lines N] [--json] [--into DIR]
   whosaid autorecord pause     [--minutes N] [--into DIR]
   whosaid autorecord resume    [--into DIR]
   whosaid autorecord stop-now  [--wait N] [--into DIR]
+  whosaid autorecord allow-once [--cancel] [--hours N] [--into DIR]
   whosaid autorecord setup     --app A | --browser --workspace WS [--owner NAME]
                                [--into DIR] [--label L] [--live] [--skip-deps] [--no-open] [--dry-run]
   run loops: wait for a call, record it into --into (default ~/Recordings), repeat.
@@ -827,6 +829,12 @@ AUTORECORD
   reconfigure keeps the grant, and opens the Settings pane to turn it on. --browser
   needs no grant (no admin rights needed) and never launches or changes the browser.
   uninstall stops it (a call in progress is saved); --purge also removes the app.
+  --record-policy group-only (--browser only; default all) records a call only when the
+  meeting tab shows 3 or more participants. A 1:1 (2) is not recorded, even when it has
+  a scheduled-meeting title; an unreadable count is not recorded either. allow-once lets
+  the NEXT 1:1 be recorded, once (the grant is used up when that call starts; it expires
+  after --hours, default 12; --cancel withdraws it). `whosaid live tabs --participants`
+  shows the count the policy sees.
   Pair it with: whosaid watch install --into <ws> --source <into> --no-fda
   setup does a new Mac in one go: whosaid setup --yes (deps, models), install, then
   that watch install; --owner NAME starts <ws>/whosaid.toml (an existing one is left
@@ -1877,10 +1885,13 @@ record_app_audio() {
 
 # Record one browser tab's meeting audio over CDP into OUT, an .m4a.
 # lib/record_browser.py writes OUT atomically (temp name, then rename).
-# Args: out no_mic cdp_port target leave_selector max_seconds leave wait_call mic_always
+# Args: out no_mic cdp_port target leave_selector max_seconds leave wait_call mic_always [record_policy allow_once_file]
 record_browser_audio() {
   local out="$1" no_mic="$2" cdp_port="$3" target="$4" sel="$5" maxs="$6" leave="$7" wait_call="${8:-0}" mic_always="${9:-0}"
+  local policy="${10:-}" allow_once="${11:-}"
   local rb=(--out "$out" --cdp-port "$cdp_port")
+  [[ -n "$policy" ]] && rb+=(--record-policy "$policy")
+  [[ -n "$allow_once" ]] && rb+=(--allow-once-file "$allow_once")
   [[ "$wait_call" == 1 ]] && rb+=(--wait-for-call)
   [[ -n "$target" ]] && rb+=(--target "$target")
   [[ -n "$sel" ]] && rb+=(--leave-selector "$sel")
@@ -1910,6 +1921,7 @@ cmd_record() {
   local label="" app="" no_mic=0 mic_always=0 wait_call=0 until_end=0 idle_secs=""
   local watch_call=0 interval=""
   local browser=0 cdp_port="" target="" leave_sel="" max_secs="" leave=0 into=""
+  local record_policy="" allow_once_file=""
   local extra_args=()
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -1930,9 +1942,11 @@ cmd_record() {
           || { log "--interval needs a number of seconds > 0."; exit 2; }
         interval="$2"; shift 2 ;;
       --browser) browser=1; shift ;;
-      --cdp-port|--target|--leave-selector|--max-seconds|--into)
+      --cdp-port|--target|--leave-selector|--max-seconds|--into|--record-policy|--allow-once-file)
         [[ $# -ge 2 && -n "$2" ]] || { log "$1 needs a value."; exit 2; }
         case "$1" in
+          --record-policy) record_policy="$2" ;;
+          --allow-once-file) allow_once_file="$2" ;;
           --cdp-port) cdp_port="$2" ;;
           --target) target="$2" ;;
           --leave-selector) leave_sel="$2" ;;
@@ -2014,6 +2028,17 @@ cmd_record() {
       exit 2
     fi
   fi
+  if [[ -n "$record_policy$allow_once_file" ]]; then
+    # D155: the participant count is read from the meeting tab, so only --browser has it.
+    if [[ "$browser" != 1 || "$wait_call" != 1 ]]; then
+      log "--record-policy and --allow-once-file only apply with --browser --wait-for-call."
+      exit 2
+    fi
+    case "$record_policy" in
+      ""|all|group-only) ;;
+      *) log "--record-policy must be all or group-only."; exit 2 ;;
+    esac
+  fi
   cdp_port="${cdp_port:-${WHOSAID_CDP_PORT:-9222}}"
 
   local outdir="$RECORDINGS_DIR"
@@ -2031,7 +2056,7 @@ cmd_record() {
 
   rc=0
   if [[ "$browser" == 1 ]]; then
-    record_browser_audio "$out" "$no_mic" "$cdp_port" "$target" "$leave_sel" "$max_secs" "$leave" "$wait_call" "$mic_always"
+    record_browser_audio "$out" "$no_mic" "$cdp_port" "$target" "$leave_sel" "$max_secs" "$leave" "$wait_call" "$mic_always" "$record_policy" "$allow_once_file"
     trap - INT
     if [[ "$wait_call" == 1 && ! -e "$out" ]]; then
       # record_browser exits 0 with no file when the wait was interrupted.
@@ -3084,10 +3109,10 @@ cmd_wiki() {
 # a launchd job started from an installed symlink still finds the checkout.
 cmd_autorecord() {
   if want_help "$@"; then help_section "AUTORECORD"; exit 0; fi
-  local usage="usage: whosaid autorecord run|install|setup|uninstall|status|pause|resume|stop-now [flags]"
+  local usage="usage: whosaid autorecord run|install|setup|uninstall|status|pause|resume|stop-now|allow-once [flags]"
   [[ $# -eq 0 ]] && { log "autorecord: need a subcommand. $usage"; exit 1; }
   case "$1" in
-    run|install|setup|uninstall|status|pause|resume|stop-now) ;;
+    run|install|setup|uninstall|status|pause|resume|stop-now|allow-once) ;;
     *) log "autorecord: unknown subcommand '$1'. $usage"; exit 1 ;;
   esac
   require_module "$REPO_DIR/lib/autorecord.py" autorecord

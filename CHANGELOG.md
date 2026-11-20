@@ -6,6 +6,11 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Added
+- `--record-policy group-only` for `whosaid autorecord run|install|setup --browser` and `whosaid record --browser --wait-for-call` (D155). A call is captured only when the meeting tab shows 3 or more participants (read from the call's People/roster control). A 1:1 (2 participants) is not recorded, even with a scheduled-meeting title, and an unreadable count is not recorded either. The default (`all`) is unchanged: every call is recorded and no participant count is read.
+- `whosaid autorecord allow-once [--hours N] [--cancel] [--into DIR]`: under group-only, the next 1:1 call is recorded once. The grant (`<into>/.autorecord/allow-once`) is used up when that call starts and expires after 12 h by default.
+- `whosaid live tabs --participants` (read-only) shows the participant count the policy sees.
+
 ### Fixed
 - `teams calendar` failed with `could not decode the Outlook calendar cache ...: Can't resolve blob if blob dir is not set` once the embedded Outlook stored a large event row as an external blob. The Outlook reader now copies the sibling `indexeddb.blob` dir with the leveldb and passes it to the IndexedDB reader.
 - Diarization naming: a split of a voice already placed in the meeting whose centroid is >= 0.75 to that voice's own in-meeting cluster (`WHOSAID_PLACED_ABSORB_SIBLING_ENTRY`) now enters the placed-absorb gates even when it scores under the 0.70 placed bar against the voiceprint. Short-turn splits (0.51-0.70 vs voiceprint, 0.77-0.87 vs the in-meeting cluster) were left as orphan clusters. Talk-share and sibling-margin gates are unchanged.
