@@ -1,0 +1,59 @@
+# Fails when a NEW commit (PR range or pushed range) carries an AI
+# attribution trailer. Published history is never rewritten, so only
+# the commits introduced by this PR or push are checked.
+name: no-ai-trailers
+
+on:
+  pull_request:
+  push:
+    branches: ['**']
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Check new commits for AI trailers
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.event.after }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          zero=0000000000000000000000000000000000000000
+          if [ "$EVENT" = "pull_request" ]; then
+            range="$PR_BASE..$PR_HEAD"
+          elif [ -n "$BEFORE" ] && [ "$BEFORE" != "$zero" ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            range="$BEFORE..$AFTER"
+          else
+            # New branch (or unreachable before): commits not on the default branch.
+            range="$AFTER --not origin/$DEFAULT_BRANCH"
+          fi
+          echo "Checking range: $range"
+          # shellcheck disable=SC2086
+          shas=$(git rev-list $range)
+          echo "Commits in range: $(printf '%s\n' "$shas" | grep -c . || true)"
+          pattern='^[[:space:]]*(co-authored-by|claude-session-id)[[:space:]]*:'
+          bad=0
+          for sha in $shas; do
+            msg=$(git log -1 --format=%B "$sha")
+            if grep -iqE "$pattern" <<<"$msg"; then
+              echo "::error::commit $sha carries an AI attribution trailer:"
+              grep -iE "$pattern" <<<"$msg" | sed 's/^/    /'
+              bad=$((bad + 1))
+            fi
+          done
+          if [ "$bad" -gt 0 ]; then
+            echo "$bad new commit(s) carry Co-Authored-By or Claude-Session-Id trailers."
+            exit 1
+          fi
+          echo "OK: no AI attribution trailers in new commits."
