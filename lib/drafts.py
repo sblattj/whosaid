@@ -3062,10 +3062,13 @@ def stage(ids: list[str] | None = None, all_ready: bool = False, dry_run: bool =
                                       f"is in {m['to']} as your message"
                                       + ("" if dry_run else f"; marked {gone['id']} sent")})
                 continue
-            if st == "staged":
-                res["skipped"].append({"id": draft_id, "why": "already staged with this content"})
+            if st == "staged" and not (replace or force):
+                # bookkeeping only: Teams may no longer hold it (cleared, or another chat open); replace or force
+                # opens the chat and puts it back
+                res["skipped"].append({"id": draft_id, "why": "already staged with this content; stage it with "
+                                       "--replace (MCP replace=true) to open its chat and put it back"})
                 continue
-            if not st.startswith("verified"):
+            if not (st.startswith("verified") or st == "staged"):
                 res["failed"].append({"id": draft_id, "why": f"{st}; owner {owner_line(m['owner'])} must re-verify"})
                 continue
             if errs:

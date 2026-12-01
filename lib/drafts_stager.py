@@ -1114,12 +1114,14 @@ def is_preview(thread_id: str | None) -> bool:
     return bool(thread_id) and str(thread_id).lower().startswith(PREVIEW_PREFIX)
 
 
-async def new_chat(c: CDP, name: str, group_name: str | None = None) -> str:
+async def new_chat(c: CDP, name: str, group_name: str | None = None) -> tuple[str, str | None]:
     """New message to NAME, or to every person in "First Last, Other Person" or "A, B and C" (split_members,
     #223: "B and C" was once typed into the To picker as one person). Teams itself then shows the chat these
     people already have, or a new one (Q896; resolve_picked tells which). GROUP_NAME: "Add group name", so
-    Teams starts a new group even when one with these members exists."""
+    Teams starts a new group even when one with these members exists. Returns (NAME, the thread id shown just
+    before the last change: resolve_picked must see the pane move off it)."""
     people = split_members(name)
+    stale = None
     btn = await chat_view(c)
     if not btn:
         raise StagerError("no New chat control found (signed in?)")
@@ -1137,6 +1139,7 @@ async def new_chat(c: CDP, name: str, group_name: str | None = None) -> str:
         await type_into(c, PEOPLE_PICKER_SEL, person, "To field")
         m = await pick_person(c, person)
         full = m.get("name") or person
+        stale = await open_thread_id(c)  # live: after the first chip Teams shows that person's 1:1 for a moment
         await c.click(m["x"], m["y"])
         for _ in range(20):
             if await c.ev(op("to_chip", JS_TO_CHIP, name=full)):
@@ -1145,8 +1148,9 @@ async def new_chat(c: CDP, name: str, group_name: str | None = None) -> str:
         else:
             raise StagerError(f"the To field doesn't show {full}; stopping")
     if group_name:
+        stale = await open_thread_id(c)
         await set_group_name(c, group_name)
-    return name
+    return name, stale
 
 
 async def pick_person(c: CDP, person: str) -> dict:
@@ -1192,17 +1196,33 @@ async def set_group_name(c: CDP, group_name: str):
     raise StagerError(f"the Group name box doesn't show {group_name}; stopping")
 
 
-async def resolve_picked(c: CDP) -> str | None:
+def is_one_on_one(thread_id: str | None) -> bool:
+    """A 1:1 chat's thread id (19:<a>_<b>@unq.gbl.spaces), never a group's."""
+    return bool(thread_id) and thread_id.endswith("@unq.gbl.spaces")
+
+
+async def resolve_picked(c: CDP, people: int, stale: str | None) -> str | None:
     """After the To chips: the thread id of the chat Teams shows for them, once two reads agree (max ~10s).
-    A real id is the chat these people already have; a 19:preview- id is a new one (Q896, checked live)."""
-    last = None
+    A real id is the chat these people already have; a 19:preview- id is a new one (Q896, checked live).
+    Checked live 2026-12-01: after the first chip Teams shows that person's 1:1 for a moment before the group,
+    so STALE (the id from before the last chip or the group name) and, for two or more people, a 1:1 id are
+    never accepted; a pane that keeps one of them stops the stage. None: the page shows no id at all."""
+    last, bad = None, None
     for _ in range(20):
         got = await open_thread_id(c)
-        if got and got == last:
+        # a preview is never someone's chat: Teams may keep one preview id while chips are added, so it is never stale
+        if got and ((stale and got == stale and not is_preview(got)) or (people >= 2 and is_one_on_one(got))):
+            bad, got = got, None
+        elif got and got == last:
             return got
         last = got
         await nap(0.5)
-    return last
+    if last:
+        return last
+    if bad:
+        raise StagerError("after the To picks Teams still shows another chat (a 1:1 or the chat from before); "
+                          "stopping before typing")
+    return None
 
 
 async def check_picked(c: CDP, chat: str, picked: str | None):
@@ -1439,8 +1459,8 @@ async def stage(a) -> dict:
                 # else a new one; --group-name makes it a new group even when one exists
                 step("opening the chat with New message")
                 try:
-                    title = await new_chat(c, a.chat, gname)
-                    picked = await resolve_picked(c) or ""
+                    title, stale = await new_chat(c, a.chat, gname)
+                    picked = await resolve_picked(c, len(members), stale) or ""
                 except NoSuchPerson as exc:
                     if a.new_chat or gname:
                         raise
@@ -1462,10 +1482,10 @@ async def stage(a) -> dict:
                     print(f"drafts_stager: {exc}; starting it with New message", file=sys.stderr)
                     step("opening the chat with New message")
                     try:
-                        title = await new_chat(c, a.chat)
+                        title, stale = await new_chat(c, a.chat)
                     except StagerError as exc2:
                         raise StagerError(f"{exc}; New message: {exc2}") from None
-                    picked = await resolve_picked(c) or ""
+                    picked = await resolve_picked(c, 1, stale) or ""
             if picked is not None:
                 reused = bool(picked) and not is_preview(picked)
                 if gname and reused:

@@ -1463,13 +1463,33 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(self.out(r)["thread_id"], "19:ab@thread.v2")
         f.never_sent(self)
 
+    def test_the_first_persons_1to1_shown_between_chips_is_not_taken_for_the_group(self):
+        # live 2026-12-01: after the first chip Teams shows that person's 1:1 for a moment, then the group
+        f = self.fake(rail=["Zed"], people=["Alice Adams", "Bob Brown"],
+                      thread_ids={"Alice Adams": "19:a_me@unq.gbl.spaces"},
+                      picker_chats={"Alice Adams|Bob Brown": "19:ab@thread.v2"})
+        r = self.run_stager(f, chat="Alice Adams, Bob Brown")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.out(r)["thread_id"], "19:ab@thread.v2")
+        f.never_sent(self)
+
+    def test_a_pane_that_stays_on_a_1to1_after_every_chip_stops_before_typing(self):
+        f = self.fake(rail=["Zed"], people=["Alice Adams", "Bob Brown"])
+        f.picked_id = lambda: "19:a_me@unq.gbl.spaces"
+        r = self.run_stager(f, chat="Alice Adams, Bob Brown")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("still shows another chat", r.stderr)
+        self.assertNotIn("paste", f.ops)
+        self.assertEqual(f.compose, "")
+        f.never_sent(self)
+
     def test_picked_chat_that_changes_before_the_paste_is_refused(self):
         f = self.fake(rail=["Zed"], people=["Alice Adams", "Bob Brown"],
                       picker_chats={"Alice Adams|Bob Brown": "19:ab@thread.v2"})
         orig = f.evaluate
 
         def drift(e):
-            if "op:open_thread_id" in e and f.ops.count("open_thread_id") >= 2:
+            if "op:open_thread_id" in e and f.ops.count("open_thread_id") >= 4:  # 2 stale reads, 2 resolve reads
                 f.picker_chats = {frozenset(["Alice Adams", "Bob Brown"]): "19:other@thread.v2"}
             return orig(e)
         f.evaluate = drift
@@ -1498,7 +1518,7 @@ class EndToEnd(unittest.TestCase):
         f.picked_id = lambda: "19:ab@thread.v2"
         r = self.run_stager(f, "--group-name", "Launch crew", chat="Alice Adams, Bob Brown")
         self.assertEqual(r.returncode, 1, r.stderr)
-        self.assertIn("existing chat", r.stderr)
+        self.assertIn("still shows another chat", r.stderr)
         self.assertNotIn("paste", f.ops)
         f.never_sent(self)
 

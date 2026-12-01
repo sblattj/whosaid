@@ -279,6 +279,21 @@ class OutboxTest(DraftsBase):
         drafts.close(other["id"], "dropped", "dup")
         self.assertEqual(len(drafts.stage([did], dry_run=True)["would_run"]), 1)
 
+    def test_a_staged_draft_restages_into_its_chat_with_replace_or_force(self):
+        # the record says staged, but Teams may no longer hold it (cleared, or another chat open): a plain stage
+        # skips and says how, replace or force reopens the chat and puts it back
+        did = self.ready()
+        drafts.stage([did])
+        n = len(self.stager_calls())
+        skip = drafts.stage([did])["skipped"][0]
+        self.assertIn("--replace", skip["why"])
+        self.assertEqual(len(self.stager_calls()), n)
+        for kw in ({"replace": True}, {"force": True}):
+            r = drafts.stage([did], **kw)
+            self.assertEqual([x["id"] for x in r["staged"]], [did], (kw, r))
+            self.assertIn("--replace", self.stager_calls()[-1]["argv"])
+        self.assertEqual(len(self.stager_calls()), n + 2)
+
     def test_stage_runs_stager_with_lock_then_restage_replaces(self):
         did = self.ready()
         r = drafts.stage([did])
