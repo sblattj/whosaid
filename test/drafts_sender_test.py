@@ -343,6 +343,22 @@ class Refusals(SendBase):
         self.assertEqual(f.calls, [])
         self.assertEqual(self.log(), [])
 
+    def test_approval_words_must_plainly_say_send(self):
+        did = self.staged()
+        for i, (words, want) in enumerate((("A", "don't say send"), ("901a", "don't say send"), ("yes", "don't say send"),
+                                           ("sending later", "don't say send"), ("don't send", "hedge or negate"),
+                                           ("send if it looks fine", "hedge or negate"), ("wait, then send", "hedge or negate"),
+                                           ("do not send it", "hedge or negate"), ("no, send nothing", "hedge or negate"))):
+            f = self.fake()
+            r = self.send(f, did, words=words, decision=f"D-w{i}")
+            self.assertEqual(r["exit"], 1, (words, r))
+            self.assertIn(want, r["error"], words)
+            self.assertEqual(f.calls, [], words)
+        self.assertEqual(self.log(), [])
+        f = self.fake()
+        r = self.send(f, did, words="Send 20261201 to my notes", decision="D-w-ok", dry_run=True)
+        self.assertEqual(r["exit"], 0, r)
+
     def test_not_staged_with_current_content(self):
         did = self.staged()
         (drafts.ddir(did) / "draft.md").write_text(MD + "\nmore\n")
@@ -423,7 +439,7 @@ class Refusals(SendBase):
                  "async def boom(self, x, y): os._exit(9)\n"
                  "s.SenderCDP.press = boom\n"
                  "sys.exit(s.main(sys.argv[2:]))",
-                 str(ROOT / "lib"), did, "--approved-by", "a", "--approval-words", "b", "--decision-id", "D-9",
+                 str(ROOT / "lib"), did, "--approved-by", "a", "--approval-words", "send it", "--decision-id", "D-9",
                  "--cdp-port", str(f.port)],
                 capture_output=True, text=True, timeout=30,
                 env={**os.environ, "TEAMS_OUTBOX_LOCK": str(self.root)})
@@ -536,7 +552,7 @@ class Sends(SendBase):
         did = self.staged()
         f = self.fake()
         r = subprocess.run([sys.executable, str(ROOT / "lib" / "drafts.py"), "send", did, "--approved-by", "S",
-                            "--approval-words", "go", "--decision-id", "D-11", "--cdp-port", str(f.port),
+                            "--approval-words", "send it", "--decision-id", "D-11", "--cdp-port", str(f.port),
                             "--dry-run"], capture_output=True, text=True, timeout=60, env=dict(os.environ))
         self.assertEqual(r.returncode, 0, r.stderr)
         out = json.loads(r.stdout.strip().splitlines()[-1])

@@ -70,6 +70,10 @@ import drafts_stager as ds  # noqa: E402
 
 SWITCH = "WHOSAID_DRAFTS_SEND"
 # Real chat ids only (fail closed): group/meeting chats, 1:1 chats, the self-chat.
+# The approver's quoted words must say send, plainly: a bare option letter ("A", "901a"), a yes, or a
+# hedged or negated phrase ("don't send", "send if it looks fine", "wait, then send") is not a send.
+SEND_WORD = re.compile(r"\bsend\b", re.I)
+NOT_PLAIN = re.compile(r"\b(?:don'?t|do\s+not|never|not|no|stop|wait|hold|later|unless|if|maybe)\b|n't\b", re.I)
 REAL_THREAD = re.compile(r"^(?:19:[^\s@]+@(?:thread\.(?:v2|skype|tacv2)|unq\.gbl\.spaces)|48:notes)$")
 EXIT_UNCONFIRMED = 3
 
@@ -153,6 +157,12 @@ def preflight(draft_id: str, appr: dict, ws, log: list[dict]) -> tuple[dict, lis
         v = appr.get(k)
         if not isinstance(v, str) or not v.strip():
             why.append(f"the approval record needs {label}, non-blank")
+    w = appr.get("words")
+    if isinstance(w, str) and w.strip():
+        if not SEND_WORD.search(w):
+            why.append(f"the approver's words {w!r} don't say send; only an explicit send for this draft counts")
+        elif NOT_PLAIN.search(w):
+            why.append(f"the approver's words {w!r} hedge or negate; only a plain, explicit send counts")
     if appr.get("id") not in (None, "") and appr["id"] != draft_id:
         why.append(f"the approval is for draft {appr['id']}, not {draft_id}")
     st = drafts.state(m)

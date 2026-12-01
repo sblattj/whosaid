@@ -501,7 +501,9 @@ whosaid drafts html                             # review page of every open draf
   on, `drafts send ID --approved-by NAME --approval-words "..." --decision-id DID` (or
   `--approval-file F`, JSON `{id, hash, words, by, decision_id}`) presses Send once, and refuses,
   with nothing pressed, unless all of these hold: the draft is staged with its current verified
-  content and passes the gate; the approval record is complete (all three fields non-blank) and its
+  content and passes the gate; the approval record is complete (all three fields non-blank), its words
+  plainly say send (a bare option letter, a yes, or a hedged or negated phrase like "don't send" or
+  "send if it looks fine" is refused), and its
   decision id hasn't approved another draft; the draft never had a send attempt; its recorded thread
   id is a real chat (`19:...@thread.v2`, `19:...@unq.gbl.spaces`, `48:notes`, so a chat not created
   yet is refused); exactly one visible Teams page has that chat's compose box open (proven by the

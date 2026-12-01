@@ -3638,7 +3638,8 @@ _DESC_DRAFT_STAGE = (
 _DESC_DRAFT_SEND = (
     "OFF unless the server runs with WHOSAID_DRAFTS_SEND=1 (refused otherwise, dry runs too). Presses Send ONCE "
     "on a staged outbox draft (id) in its Teams chat, with the user's approval record: approved_by (who), "
-    "approval_words (their words, quoted) and decision_id, all required and non-blank; a decision id that already "
+    "approval_words (their words, quoted, never padded; they must plainly say send: an option letter, a yes, or a "
+    "negated or hedged phrase is refused) and decision_id, all required and non-blank; a decision id that already "
     "approved another draft is refused. Call it only when the user has approved this exact send in words; never "
     "on your own judgment. Refused (nothing pressed) unless the draft is staged with its current, verified "
     "content (expect_hash, when given, must be that content hash), the gate passes, the draft has never had a "
