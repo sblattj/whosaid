@@ -6,6 +6,8 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.58.0] - 2026-12-01
+
 ### Added
 - Drafts: an explicit, opt-in send of one staged draft with an approval record (#250). `whosaid drafts send ID --approved-by NAME --approval-words "..." --decision-id DID` (or `--approval-file F`) and the MCP tool `whosaid_draft_send` are off unless `WHOSAID_DRAFTS_SEND=1`. A new module, `lib/drafts_sender.py`, does it; the stager is unchanged and still never sends. The send refuses, with nothing pressed, unless the draft is staged with its current verified content and passes the gate, the approval record is complete and its decision id is unused, the draft never had a send attempt, its recorded thread id is a real chat (a chat not created yet, or any other id shape, is refused), exactly one visible Teams page has that chat's compose box open (the thread id on its Send button), and the box holds exactly the staged text (whitespace aside), links, mentions and chips. Its CDP wrapper refuses every key event, inserted text, tab open, activation and navigation, and allows one armed mouse press. Under the outbox lock it fsyncs an `attempt` line to `<drafts dir>/.send-log.jsonl`, clicks Send once, waits for the box to empty and the message to show up, logs `sent` or `unconfirmed` (exit 3) and marks the draft sent. A draft with an attempt line is never sent again, even after a crash. `--dry-run` runs every check and dispatches no input. `drafts list --json` and `show --json` now carry `content_hash`, `staged_hash`, `staged_at` and `thread_id`, and `list` rows carry `replied_since_staged` (true when someone else posted in the chat since staging, null when not staged or with no workspace).
 
