@@ -2214,6 +2214,37 @@ class ThreadIdTest(DraftsBase):
         argv = drafts.stage([did], dry_run=True)["would_run"][0]["argv"]
         self.assertEqual(argv[argv.index("--thread-id") + 1], "19:grp@thread.v2")
 
+    # ---- Q896: group_name (a new group even when one exists) and 19:preview- ids ----
+    def test_group_name_is_stored_and_passed_to_the_stager(self):
+        did = self.ready(to="Alice Adams, Bob Brown", group_name="Launch crew")
+        self.assertEqual(drafts.load(did)["group_name"], "Launch crew")
+        argv = drafts.stage([did], dry_run=True)["would_run"][0]["argv"]
+        self.assertEqual(argv[argv.index("--group-name") + 1], "Launch crew")
+        self.assertNotIn("--thread-id", argv, "a new group has no thread id yet")
+
+    def test_group_name_needs_two_or_more_people(self):
+        with self.assertRaises(drafts.DraftsError):
+            drafts.new("Ann Lee", "dns records", [str(self.page)], group_name="Launch crew")
+
+    def test_group_name_skips_a_thread_id_other_drafts_learned(self):
+        old = self.ready(to="Alice Adams, Bob Brown", topic="older")
+        m = drafts.load(old)
+        m["thread_id"], m["thread_id_source"] = "19:ab@thread.v2", "staged"
+        drafts.save(m)
+        did = self.ready(to="Alice Adams, Bob Brown", topic="new group", group_name="Launch crew")  # joins the open draft
+        argv = drafts.stage([did], dry_run=True)["would_run"][0]["argv"]
+        self.assertNotIn("--thread-id", argv)
+
+    def test_preview_thread_id_is_refused_given_and_never_reused(self):
+        with self.assertRaises(drafts.DraftsError):
+            drafts.new("Alice Adams, Bob Brown", "dns records", [str(self.page)], thread_id="19:preview-1234")
+        old = self.ready(to="Alice Adams, Bob Brown", topic="older")
+        m = drafts.load(old)
+        m["thread_id"], m["thread_id_source"] = "19:preview-1234", "staged"  # what an older stage stored
+        drafts.save(m)
+        self.assertNotIn("--thread-id", drafts.stage([old], dry_run=True)["would_run"][0]["argv"])
+        self.assertIsNone(drafts._thread_id_from_other_drafts({"id": "x", "to": "Alice Adams, Bob Brown"}))
+
     def cache(self, names, rosters):
         import teams_cache
         return [patch.dict(os.environ, {"WHOSAID_TEAMS_CACHE": ""}),

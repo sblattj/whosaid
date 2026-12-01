@@ -275,7 +275,8 @@ class FakeTeams:
                  fail_set_files=False, root_flicker=0, hidden=False, own=(), no_edit_item=False, titles=None, mention_lazy=False, targets=None, browser=None,
                  search_groups=None, search_stale="", app_toolbar=False,
                  thread_ids=None, empty_on_query=0, empty_after_mention=0, edit_lag=None, empty_on_key=0,
-                 more_rows=None, more_delay=0, page_pages=None, page_mode="grow"):
+                 more_rows=None, more_delay=0, page_pages=None, page_mode="grow", picker_chats=None,
+                 no_group_toggle=False):
         from websockets.sync.server import serve
         # #221: the user sends a stub mid-stage. empty_on_query=k: the box empties (sent) as the k-th @query is
         # typed, and the @ picker opens no more; empty_after_mention=k: it empties right after the k-th mention's
@@ -322,6 +323,12 @@ class FakeTeams:
         # like Teams right after a clear: the first real key after "@..." opens no list (a retype does)
         self.mention_lazy, self.mention_keys = mention_lazy, 0
         self.to_chips: list[str] = []
+        # Q896: what Teams shows after New message + the To chips: the chat these people already have (members
+        # in any order -> its thread id), else a 19:preview- chat; a typed group name always makes a preview
+        self.picker_chats = {frozenset(k.split("|")): v for k, v in (picker_chats or {}).items()}
+        self.no_group_toggle = no_group_toggle
+        self.group_name_open = self.group_name_focus = False
+        self.group_name = ""
         self.mentions: list[str] = []
         # elements with attributes, for the hit test: (x, y) -> attrs
         self.elements = {SEND_XY: {"data-tid": "sendMessageCommands-send", "aria-label": "Send"},
@@ -395,6 +402,7 @@ class FakeTeams:
     def hidden_more_xy(self, i):
         return (610, 100 + 40 * i)
     NEWCHAT_XY, PICKER_XY, CHAT_APP_XY = (30, 20), (250, 60), (10, 200)
+    GROUP_TOGGLE_XY, GROUP_BOX_XY = (500, 60), (500, 30)
     view = "chat"  # the Teams app shown: "New message" exists only in the Chat view
 
     def person_xy(self, i):
@@ -415,6 +423,15 @@ class FakeTeams:
 
     def people_options(self):
         return [n for n in self.people_dir if self.newchat_open and self.picker_typed and self.picker_typed in n]
+
+    def picked_id(self):
+        """The thread id Teams shows for the To chips (Q896)."""
+        if self.group_name:
+            return "19:preview-named-group"
+        got = self.picker_chats.get(frozenset(self.to_chips))
+        if not got and len(self.to_chips) == 1:
+            got = self.thread_ids.get(self.to_chips[0])
+        return got or "19:preview-0000"
 
     def stub_sent(self):
         """The user pressed Enter mid-stage: what was in the box is sent, the box is empty."""
@@ -445,10 +462,15 @@ class FakeTeams:
             self.view = "chat"
         if near(self.NEWCHAT_XY) and self.view == "chat":
             self.newchat_open = True
-        if near(self.PICKER_XY) and self.newchat_open:
-            self.picker_focus = True
+        was_picker = self.picker_focus
+        self.picker_focus = bool(near(self.PICKER_XY) and self.newchat_open)  # a click elsewhere moves the focus
+        self.group_name_focus = False
+        if near(self.GROUP_TOGGLE_XY) and self.newchat_open and not self.no_group_toggle:
+            self.group_name_open = True
+        if near(self.GROUP_BOX_XY) and self.group_name_open:
+            self.group_name_focus = True
         for i, n in enumerate(self.people_options()):
-            if self.picker_focus and near(self.person_xy(i)):
+            if was_picker and near(self.person_xy(i)):
                 self.to_chips.append(n)
                 self.chat, self.picker_focus = n, False  # title stays "Chat | Microsoft Teams"
                 self.picker_typed = ""  # Teams clears the To input after a pick
@@ -503,6 +525,8 @@ class FakeTeams:
         name, args = m.group(1), json.loads(m.group(2))
         self.ops.append(name)
         if name == "open_thread_id":
+            if self.newchat_open and self.to_chips:
+                return self.picked_id()
             return self.thread_ids.get(self.chat) if self.chat else None
         if name == "rail_find":
             want_id = args.get("id")
@@ -601,6 +625,8 @@ class FakeTeams:
         if name == "focus_is":
             if self.focus_miss:
                 return False
+            if args["sel"] == ds.GROUP_NAME_SEL:
+                return self.group_name_focus
             return self.search_open if args["sel"] == ds.SEARCH_SEL else self.picker_focus
         if name == "new_chat_btn":
             return {"x": self.NEWCHAT_XY[0], "y": self.NEWCHAT_XY[1]} if self.view == "chat" else None
@@ -609,12 +635,23 @@ class FakeTeams:
         if name == "people_picker":
             return {"x": self.PICKER_XY[0], "y": self.PICKER_XY[1]} if self.newchat_open else None
         if name == "people_find":
-            opts = self.people_options()
-            return {"total": len(opts), "matches": [{"x": self.person_xy(i)[0], "y": self.person_xy(i)[1]}
-                                                    for i, n in enumerate(opts)
-                                                    if n.lower() in {a.lower() for a in args.get("alts") or [args["name"]]}]}
+            # mirrors JS_PEOPLE_FIND: exact first line, or a first name alone matching a first line's first word
+            opts, want = self.people_options(), " ".join(args["name"].split()).lower()
+            out = []
+            for i, n in enumerate(opts):
+                exact = n.lower() == want
+                if exact or (" " not in want and n.lower().split()[0] == want):
+                    out.append({"x": self.person_xy(i)[0], "y": self.person_xy(i)[1], "name": n, "exact": exact})
+            return {"total": len(opts), "matches": out}
         if name == "to_chip":
             return args["name"] in self.to_chips
+        if name == "group_name_toggle":
+            ok = self.newchat_open and not self.no_group_toggle
+            return {"x": self.GROUP_TOGGLE_XY[0], "y": self.GROUP_TOGGLE_XY[1]} if ok else None
+        if name == "group_name_box":
+            return {"x": self.GROUP_BOX_XY[0], "y": self.GROUP_BOX_XY[1]} if self.group_name_open else None
+        if name == "group_name_value":
+            return self.group_name if self.group_name_open else None
         if name == "mention_count":
             return len(self.mentions)
         if name == "mention_find":
@@ -727,6 +764,8 @@ class FakeTeams:
                 t = params["text"]
                 if self.picker_focus:
                     self.picker_typed += t
+                elif self.group_name_focus:
+                    self.group_name += t
                 elif self.compose_focused:
                     if t.startswith("@"):
                         self.queries += 1
@@ -1338,97 +1377,177 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(f.to_chips, ["Ann Lee", "Bob Ray"])
         f.never_sent(self)
 
-    # ---- #223: a new-chat draft to a group opens the existing chat with the same members ----
-    def group_title(self, f, row, title):
-        """Clicking ROW opens a window titled TITLE (Teams lists the members there, not the rail name)."""
-        orig = f.click
+    # ---- Q896 (was #223): people go through New message + the To picker; Teams finds their chat ----
+    def out(self, r):
+        return json.loads(r.stdout.strip().splitlines()[-1])
 
-        def click(x, y):
-            orig(x, y)
-            if f.chat == row:
-                f.title = title
-        f.click = click
-
-    def assert_no_new_message(self, f):
-        self.assertNotIn(f.NEWCHAT_XY, f.clicks, "pressed New message although the chat exists")
-        self.assertNotIn("people_picker", f.ops)
-        self.assertEqual(f.to_chips, [])
-
-    def test_new_chat_group_in_the_rail_opens_it(self):
+    def test_group_draft_uses_new_message_and_teams_opens_the_chat_they_have(self):
+        # the rail has the chat too, but the To picker is what finds it: no rail or top-search lookup
         f = self.fake(rail=["Zed", "Alice and Bob Brown"], people=["Alice Adams", "Bob Brown"],
-                      titles={"Alice and Bob Brown": "Chat | Alice Adams, Bob Brown"})
-        r = self.run_stager(f, "--new-chat", chat="Alice Adams, Bob Brown")
+                      picker_chats={"Alice Adams|Bob Brown": "19:ab@thread.v2"})
+        r = self.run_stager(f, chat="Alice Adams, Bob Brown")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(f.chat, "Alice and Bob Brown")
-        self.assert_no_new_message(f)
+        self.assertIn(f.NEWCHAT_XY, f.clicks)
+        self.assertEqual(f.to_chips, ["Alice Adams", "Bob Brown"])
+        self.assertNotIn("rail_find", f.ops)
+        self.assertNotIn("search_find", f.ops)
         self.assertTrue(f.compose.startswith("Hi **Ann**"))
-        out = json.loads(r.stdout.strip().splitlines()[-1])
-        self.assertEqual(out["chat"], "Chat | Alice Adams, Bob Brown")
+        out = self.out(r)
         self.assertIs(out.get("existing_chat"), True)
+        self.assertEqual(out["thread_id"], "19:ab@thread.v2")
         f.never_sent(self)
 
-    def test_new_chat_group_off_the_rail_found_by_member_search_opens_it(self):
-        f = self.fake(rail=["Zed"], people=["Alice Adams", "Bob Brown"], search=["Alice Adams", "Bob Brown"],
-                      search_groups={"Alice and Bob Brown": ["Alice Adams", "Bob Brown"]})
-        self.group_title(f, "Alice and Bob Brown", "Chat | Alice Adams, Bob Brown")
-        r = self.run_stager(f, "--new-chat", chat="Alice Adams, Bob Brown")
+    def test_four_people_with_no_chat_start_one_instead_of_giving_up(self):
+        # the Q896 give-up: a group draft not in the rail or search used to stop with "no chat named ..."
+        people = ["Alice Adams", "Bob Brown", "Carol Cole", "Dan Dee"]
+        f = self.fake(rail=["Zed"], people=people)
+        r = self.run_stager(f, chat="Alice Adams, Bob Brown, Carol Cole and Dan Dee")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(f.chat, "Alice and Bob Brown")
-        self.assert_no_new_message(f)
-        self.assertIn("search_find", f.ops)
+        self.assertIn(f.NEWCHAT_XY, f.clicks)
+        self.assertEqual(f.to_chips, people)
+        out = self.out(r)
+        self.assertNotIn("existing_chat", out)
+        self.assertNotIn("thread_id", out, "a 19:preview- id is never reported")
         self.assertTrue(f.compose.startswith("Hi **Ann**"))
         f.never_sent(self)
 
-    def test_new_chat_three_people_with_and_found_by_member_search(self):
-        # the issue's own form: "A, B and C"
+    def test_new_chat_three_people_with_and_resolves_to_their_chat(self):
         f = self.fake(rail=["Zed"], people=["Alice Adams", "Bob Brown", "Carol Cole"],
-                      search_groups={"Alice, Bob and Carol": ["Alice Adams", "Bob Brown", "Carol Cole"]})
-        self.group_title(f, "Alice, Bob and Carol", "Chat | Alice Adams, Bob Brown, Carol Cole")
+                      picker_chats={"Alice Adams|Bob Brown|Carol Cole": "19:abc@thread.v2"})
         r = self.run_stager(f, "--new-chat", chat="Alice Adams, Bob Brown and Carol Cole")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(f.chat, "Alice, Bob and Carol")
-        self.assert_no_new_message(f)
+        self.assertEqual(f.to_chips, ["Alice Adams", "Bob Brown", "Carol Cole"])
+        self.assertIs(self.out(r).get("existing_chat"), True)
         f.never_sent(self)
 
-    def test_new_chat_two_chats_with_the_same_members_is_ambiguous(self):
-        f = self.fake(rail=["Alice and Bob Brown", "Zed", "Bob Brown and Alice"], people=["Alice Adams", "Bob Brown"])
-        r = self.run_stager(f, "--new-chat", chat="Alice Adams, Bob Brown")
-        self.assertEqual(r.returncode, 1, r.stderr)
-        self.assertIn("ambiguous: 2 chats", r.stderr)
-        self.assert_no_new_message(f)
-        self.assertNotIn("paste", f.ops)
-        self.assertEqual(f.compose, "")
-        f.never_sent(self)
-
-    def test_new_chat_exact_name_does_not_beat_another_chat_with_the_same_members(self):
-        # open_chat prefers the row named exactly; a new-chat lookup counts every same-member chat
-        f = self.fake(rail=["Alice Adams, Bob Brown", "Alice and Bob Brown"], people=["Alice Adams", "Bob Brown"])
-        r = self.run_stager(f, "--new-chat", chat="Alice Adams, Bob Brown")
-        self.assertEqual(r.returncode, 1, r.stderr)
-        self.assertIn("ambiguous: 2 chats", r.stderr)
-        self.assert_no_new_message(f)
-        f.never_sent(self)
-
-    def test_new_chat_two_chats_with_the_same_members_in_search_is_ambiguous(self):
-        f = self.fake(rail=["Zed"], people=["Alice Adams", "Bob Brown"],
-                      search_groups={"Alice and Bob Brown": ["Alice Adams", "Bob Brown"],
-                                     "Bob Brown and Alice": ["Alice Adams", "Bob Brown"]})
-        r = self.run_stager(f, "--new-chat", chat="Alice Adams, Bob Brown")
-        self.assertEqual(r.returncode, 1, r.stderr)
-        self.assertIn("ambiguous: 2 chats", r.stderr)
-        self.assert_no_new_message(f)
-        self.assertNotIn("paste", f.ops)
-        f.never_sent(self)
-
-    def test_new_chat_group_under_a_see_more_that_renders_late_is_still_opened(self):
-        # the rail shows rows before its "See more" control: one look at the first rendered poll missed it
-        f = self.fake(rail=["Zed"], more_rows=["Alice and Bob Brown"], more_delay=3, people=["Alice Adams", "Bob Brown"],
-                      titles={"Alice and Bob Brown": "Chat | Alice Adams, Bob Brown"})
-        r = self.run_stager(f, "--new-chat", chat="Alice Adams, Bob Brown")
+    def test_group_label_with_first_names_picks_each_full_person(self):
+        # a rail label lists people by first name ("Ann and Bo Chen"); the picker has the full names
+        f = self.fake(rail=["Zed"], people=["Ann Lee", "Bo Chen"], picker_chats={"Ann Lee|Bo Chen": "19:x@thread.v2"})
+        r = self.run_stager(f, chat="Ann and Bo Chen")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(f.chat, "Alice and Bob Brown")
-        self.assert_no_new_message(f)
-        self.assertNotIn("search_find", f.ops, "found in the rail, no search needed")
+        self.assertEqual(f.to_chips, ["Ann Lee", "Bo Chen"])
+        self.assertIs(self.out(r).get("existing_chat"), True)
+        f.never_sent(self)
+
+    def test_first_name_two_people_share_is_ambiguous(self):
+        f = self.fake(rail=["Zed"], people=["Ann Lee", "Ann Ray", "Bo Chen"])
+        r = self.run_stager(f, chat="Ann and Bo Chen")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("ambiguous: 2 people named Ann", r.stderr)
+        self.assertNotIn("paste", f.ops)
+        f.never_sent(self)
+
+    def test_titled_chat_that_reads_like_people_falls_back_to_the_rail(self):
+        f = self.fake(rail=["Zed", "Sales and Marketing"])
+        r = self.run_stager(f, chat="Sales and Marketing")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(f.chat, "Sales and Marketing")
+        self.assertIn("looking for a chat titled", r.stderr)
+        self.assertEqual(f.to_chips, [])
+        f.never_sent(self)
+
+    def test_cut_label_with_plus_n_skips_the_picker(self):
+        f = self.fake(rail=["Zed", "Ann, Bo, +3"])
+        r = self.run_stager(f, chat="Ann, Bo, +3")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn(f.NEWCHAT_XY, f.clicks)
+        f.never_sent(self)
+
+    def test_group_thread_id_that_differs_is_a_note_not_a_stop(self):
+        # the To chips prove the people; a cached id for another chat of theirs doesn't stop the stage
+        f = self.fake(rail=["Zed"], people=["Alice Adams", "Bob Brown"],
+                      picker_chats={"Alice Adams|Bob Brown": "19:ab@thread.v2"})
+        r = self.run_stager(f, "--thread-id", "19:old@thread.v2", chat="Alice Adams, Bob Brown")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("19:old@thread.v2", r.stderr)
+        self.assertEqual(self.out(r)["thread_id"], "19:ab@thread.v2")
+        f.never_sent(self)
+
+    def test_picked_chat_that_changes_before_the_paste_is_refused(self):
+        f = self.fake(rail=["Zed"], people=["Alice Adams", "Bob Brown"],
+                      picker_chats={"Alice Adams|Bob Brown": "19:ab@thread.v2"})
+        orig = f.evaluate
+
+        def drift(e):
+            if "op:open_thread_id" in e and f.ops.count("open_thread_id") >= 2:
+                f.picker_chats = {frozenset(["Alice Adams", "Bob Brown"]): "19:other@thread.v2"}
+            return orig(e)
+        f.evaluate = drift
+        r = self.run_stager(f, chat="Alice Adams, Bob Brown")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertNotIn("paste", f.ops)
+        f.never_sent(self)
+
+    def test_group_name_starts_a_new_group_even_when_one_exists(self):
+        f = self.fake(rail=["Zed"], people=["Alice Adams", "Bob Brown"],
+                      picker_chats={"Alice Adams|Bob Brown": "19:ab@thread.v2"})
+        r = self.run_stager(f, "--group-name", "Launch crew", chat="Alice Adams, Bob Brown")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(f.to_chips, ["Alice Adams", "Bob Brown"])
+        self.assertEqual(f.group_name, "Launch crew")
+        self.assertIn(f.GROUP_TOGGLE_XY, f.clicks)
+        out = self.out(r)
+        self.assertEqual(out.get("group_name"), "Launch crew")
+        self.assertNotIn("existing_chat", out)
+        self.assertNotIn("thread_id", out)
+        self.assertTrue(f.compose.startswith("Hi **Ann**"))
+        f.never_sent(self)
+
+    def test_group_name_where_teams_still_shows_the_old_chat_is_refused(self):
+        f = self.fake(rail=["Zed"], people=["Alice Adams", "Bob Brown"])
+        f.picked_id = lambda: "19:ab@thread.v2"
+        r = self.run_stager(f, "--group-name", "Launch crew", chat="Alice Adams, Bob Brown")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("existing chat", r.stderr)
+        self.assertNotIn("paste", f.ops)
+        f.never_sent(self)
+
+    def test_group_name_without_the_add_group_name_control_is_refused(self):
+        f = self.fake(rail=["Zed"], people=["Alice Adams", "Bob Brown"], no_group_toggle=True)
+        r = self.run_stager(f, "--group-name", "Launch crew", chat="Alice Adams, Bob Brown")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("Add group name", r.stderr)
+        self.assertNotIn("paste", f.ops)
+        f.never_sent(self)
+
+    def test_group_name_needs_two_people(self):
+        f = self.fake(rail=["Ann Lee"])
+        r = self.run_stager(f, "--group-name", "Launch crew")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertEqual(f.calls, [])
+
+    def test_blank_group_name_is_a_usage_error(self):
+        f = self.fake(rail=["Zed"])
+        r = self.run_stager(f, "--group-name", "  ", chat="Alice Adams, Bob Brown")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertEqual(f.calls, [])
+
+    def test_one_person_not_in_rail_or_search_falls_back_to_new_message(self):
+        f = self.fake(rail=["Zed"], search=["Someone Else"], people=["Ann Lee"])
+        r = self.run_stager(f)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(f.to_chips, ["Ann Lee"])
+        self.assertIn("search_find", f.ops, "the rail and search come first for one name")
+        self.assertLess(f.ops.index("search_find"), len(f.ops) - f.ops[::-1].index("people_find"))
+        self.assertTrue(f.compose.startswith("Hi **Ann**"))
+        f.never_sent(self)
+
+    def test_page_control_pages_are_never_collapsed(self):
+        f = self.fake(rail=["Zed"], page_pages=[["Row Two"]], people=["Ann Lee"])
+        r = self.run_stager(f)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(f.page_clicks, 1, "one page loaded, then the control went; nothing to put back")
+        self.assertEqual(f.clicks.count(f.MORE_XY), 1)
+        self.assertIn("Row Two", f.rail)
+        f.never_sent(self)
+
+    def test_see_more_is_clicked_once_and_closed_again_when_the_chat_is_not_under_it(self):
+        f = self.fake(rail=["Zed"], more_rows=["Cy Dee"], people=["Ann Lee"])
+        r = self.run_stager(f)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(f.clicks.count(f.MORE_XY), 2)
+        self.assertFalse(f.more_open)
+        self.assertLess(f.clicks.index(f.MORE_XY), f.clicks.index(f.NEWCHAT_XY))
         f.never_sent(self)
 
     # #226: the rail's "See more" is load-next-page pagination, not a section that opens and closes
@@ -1465,15 +1584,6 @@ class EndToEnd(unittest.TestCase):
         self.assertIn("search_find", f.ops)
         f.never_sent(self)
 
-    def test_page_control_pages_are_never_collapsed(self):
-        f = self.fake(rail=["Zed"], page_pages=[["Row Two"]], people=["Alice Adams", "Bob Brown"])
-        r = self.run_stager(f, "--new-chat", chat="Alice Adams, Bob Brown")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(f.page_clicks, 1, "one page loaded, then the control went; nothing to put back")
-        self.assertEqual(f.clicks.count(f.MORE_XY), 1)
-        self.assertIn("Row Two", f.rail)
-        f.never_sent(self)
-
     def test_collapse_more_never_clicks_a_page_control(self):
         import asyncio
 
@@ -1499,15 +1609,6 @@ class EndToEnd(unittest.TestCase):
         asyncio.run(ds.collapse_more(d, [0]))
         self.assertEqual(d.clicks, [(50, 60)])
 
-    def test_see_more_is_clicked_once_and_closed_again_when_the_chat_is_not_under_it(self):
-        f = self.fake(rail=["Zed"], more_rows=["Cy Dee"], people=["Alice Adams", "Bob Brown"])
-        r = self.run_stager(f, "--new-chat", chat="Alice Adams, Bob Brown")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(f.clicks.count(f.MORE_XY), 2)
-        self.assertFalse(f.more_open)
-        self.assertLess(f.clicks.index(f.MORE_XY), f.clicks.index(f.NEWCHAT_XY))
-        f.never_sent(self)
-
     def test_new_chat_with_no_existing_chat_starts_one_as_before(self):
         # control: nothing in the rail or search has these members, so New message and the To picker
         f = self.fake(rail=["Zed", "Alice Adams", "Alice and Cy Dee"], people=["Alice Adams", "Bob Brown"],
@@ -1527,17 +1628,6 @@ class EndToEnd(unittest.TestCase):
         r = self.run_stager(f, "--new-chat", chat="Alice Adams, Bob Brown and Carol Cole")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(f.to_chips, ["Alice Adams", "Bob Brown", "Carol Cole"])
-        f.never_sent(self)
-
-    def test_new_chat_group_found_by_its_thread_id_under_a_custom_title(self):
-        f = self.fake(rail=["Zed", "Launch crew"], people=["Alice Adams", "Bob Brown"],
-                      thread_ids={"Launch crew": "19:crew@thread.v2"})
-        r = self.run_stager(f, "--new-chat", "--thread-id", "19:crew@thread.v2", chat="Alice Adams, Bob Brown")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(f.chat, "Launch crew")
-        self.assert_no_new_message(f)
-        out = json.loads(r.stdout.strip().splitlines()[-1])
-        self.assertEqual(out["thread_id"], "19:crew@thread.v2")
         f.never_sent(self)
 
     def test_new_chat_with_a_thread_id_not_found_starts_one_without_claiming_the_id(self):

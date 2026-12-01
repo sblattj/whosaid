@@ -25,19 +25,22 @@ button; history attachments outside it are never touched. If the root can't be f
 existing chips stay. After an upload the chips inside the root must have grown by the number of files
 and each file name must show inside the root; "attachments" in the output is the measured chip count.
 A global deadline (270s, $WHOSAID_STAGER_DEADLINE) turns a hang into exit 1 "timed out during <step>".
---new-chat: for a group NAME ("A, B" / "A, B and C") it first looks for the chat those members already have
-(#223), read-only until it picks one: the left rail (the "See more" control, which on the real app loads the
-next page of recent chats, is clicked up to 3 times until the chat shows (#226); an aria-expanded section would
-be opened to render its rows, and closed again when the chat isn't there), then Teams search for NAME and each member (search_queries),
-keeping rows whose tree value / data-tid ends in --thread-id when given (`drafts stage` passes the id the
-Teams cache resolves for the member set), else whose label is the same member set (label_alts: any order,
-full or first names, self not listed, case and spacing aside; "+N" labels never). One chat: opened and proven
-like a plain stage (title or id), the output adds "existing_chat": true. Several: exit 1 ambiguous, New message
-never pressed. None: presses "New message" (formerly "New chat"), types each person in the To picker, picks the
-suggestion whose first line is that name exactly (none: exit 1 "no person named"; several: exit 1 ambiguous)
-and checks the To field now shows a chip with it (a new chat's title need not contain it), then continues to the
-compose box. A one-person NAME skips the lookup (Teams reuses the 1:1 itself).
-Without --new-chat the rail lookup pages (or opens) "See more" the same way when the visible rows don't match.
+PEOPLE GO THROUGH NEW MESSAGE (Q896): a group NAME ("A, B" / "A, B and C", split_members), or any NAME with
+--new-chat, is opened with "New message" (formerly "New chat"): each person is typed in the To picker, the
+suggestion whose first line is that name exactly is picked (none: exit 1 "no person named"; several: exit 1
+ambiguous) and the To field must then show a chip with it. Teams itself then shows the chat these people
+already have (an unnamed group with exactly these members, or the 1:1), else a new one; the stager reads the
+open thread id until two reads agree: a real id means the existing chat (the output adds "existing_chat": true
+and that "thread_id"), a "19:preview-" id a new one (no thread id reported). The top search box and the rail
+are not used for people, so a group with no chat yet is started instead of "no chat named". A --thread-id the
+picked chat doesn't carry is a stderr note, not a stop: the To chips name the people. Before clearing and before
+pasting, the open thread id must still be the one Teams showed (else exit 1).
+--group-name NAME (needs two or more people): after the chips, presses "Add group name and create a new group
+chat" and types NAME into the Group name box, so Teams starts a NEW group even when these people already have
+one; an existing (non-preview) chat showing after that is exit 1. The output adds "group_name".
+A single NAME without --new-chat (a 1:1 or a titled chat) is looked up in the left rail ("See more" paged
+(#226) or a collapsed section opened, #223), then Teams search; when neither has it, it falls back to New
+message to NAME as a person instead of giving up (exit 1 only when that fails too).
 --mention NAME (repeatable) makes REAL @mentions. PLACEMENT RULE: mentions go at the START of the
 message, in the given order, each followed by one space, before the pasted body. A literal `@NAME` in
 the draft text is stripped from the pasted text (html and plain, plus one blank after it) so it isn't
@@ -113,6 +116,9 @@ Wave 2 ops:
   people_picker {}                {x,y} of the To input, or null
   people_find  {name}             {"total": n, "matches": [{x,y}]} suggestion rows, first line == name
   to_chip      {name}             bool, the To field shows a recipient chip with that name
+  group_name_toggle {}            {x,y} of the "Add group name" control in a new message, or null (Q896)
+  group_name_box {}               {x,y} of the Group name input, or null
+  group_name_value {}             the Group name input's value, or null
   mention_count {}                int, mention elements in the compose box
   mention_find {name}             {"total": n, "matches": [{x,y}]} like people_find, for the @ list
 Wave 3 ops (--edit-sent):
@@ -200,6 +206,14 @@ PEOPLE_PICKER_SEL = ('input[data-tid="people-picker-search"],input[aria-label^="
 # The To label's aria-label lists the picked people: "To: Ann Lee, Bo Ray" (verified live 2026-11-10).
 TO_LABEL_SEL = '[data-tid="people-picker-label-id"]'
 TO_CHIP_SEL = '[data-tid*="people-picker" i] [data-tid*="pill" i],[data-tid*="people-picker" i] [data-tid*="persona" i]'
+# A new message's "Add group name and create a new group chat" toggle and the Group name input it reveals.
+# CHECKED live 2026-12-01 (Q896): with a name typed, Teams shows a blank 19:preview- chat even when an unnamed
+# group with the same members exists; without one it opens that group.
+GROUP_NAME_TOGGLE_SEL = '[data-tid="toggle-group-name"],button[aria-label^="Add group name" i]'
+GROUP_NAME_SEL = 'input[aria-label="Group name" i]'
+# The thread id Teams gives a chat that does not exist yet (New message to people with no chat in common, or a
+# named new group). CHECKED live 2026-12-01: "19:preview-<guid>"; it becomes a real chat only when sent.
+PREVIEW_PREFIX = "19:preview-"
 # Suggestion rows of any open suggestion list (people picker and @mention). Verified live 2026-11-10: the
 # @ list is ul#autocomplete-picker-list[role=listbox] > li[role=option], first line the name.
 SUGGEST_SEL = "[role=listbox] [role=option]"
@@ -214,6 +228,14 @@ class StagerError(Exception):
 
 
 EMPTIED = "compose box emptied mid-stage; check the chat, it may have been sent"
+
+
+class ChatNotFound(StagerError):
+    """open_chat found no chat by that name in the rail or Teams search."""
+
+
+class NoSuchPerson(StagerError):
+    """The To picker lists nobody (or several) by that name: NAME may be a titled chat, not people."""
 
 
 class ComposeEmptied(StagerError):
@@ -575,7 +597,16 @@ JS_NEW_CHAT_BTN = _XY + f"const b=document.querySelector({json.dumps(NEW_CHAT_SE
 JS_CHAT_APP_BTN = _XY + ("const b=[...document.querySelectorAll('button,[role=button]')]"
                          ".find(b=>/^chat(,|$)/i.test((b.getAttribute('aria-label')||'').trim()));return b?xy(b):null")
 JS_PEOPLE_PICKER = _XY + f"const b=document.querySelector({json.dumps(PEOPLE_PICKER_SEL)});return b?xy(b):null"
-JS_PEOPLE_FIND = _XY + _OPTS
+# People picker suggestions: first line == name, or for a first name alone ("Ann", as a group's rail label lists
+# it) a first line whose first word is it; exact ones flagged, each with its full first line (Q896)
+JS_PEOPLE_FIND = _XY + ("const o=[...document.querySelectorAll(" + json.dumps(SUGGEST_SEL) + ")];"
+                        "const nm=t=>(t||'').replace(/\\s+/g,' ').trim();const want=nm(A.name).toLowerCase();"
+                        "const one=!want.includes(' ');const m=[];for(const e of o){const n=nm(e.innerText.trim().split('\\n')[0]);"
+                        "const exact=n.toLowerCase()===want;if(!exact&&!(one&&n.toLowerCase().split(' ')[0]===want))continue;"
+                        "const p=xy(e);if(p)m.push({...p,name:n,exact})}return {total:o.length,matches:m}")
+JS_GROUP_NAME_TOGGLE = _XY + f"const b=document.querySelector({json.dumps(GROUP_NAME_TOGGLE_SEL)});return b?xy(b):null"
+JS_GROUP_NAME_BOX = _XY + f"const b=document.querySelector({json.dumps(GROUP_NAME_SEL)});return b?xy(b):null"
+JS_GROUP_NAME_VALUE = f"const b=document.querySelector({json.dumps(GROUP_NAME_SEL)});return b?b.value:null"
 JS_TO_CHIP = (f"const l=document.querySelector({json.dumps(TO_LABEL_SEL)})?.getAttribute('aria-label')||'';"
               "if(l.replace(/^To:\\s*/i,'').split(',').map(x=>x.trim()).includes(A.name))return true;"
               f"return [...document.querySelectorAll({json.dumps(TO_CHIP_SEL)})]"
@@ -987,42 +1018,10 @@ async def open_chat(c: CDP, chat: str, thread_id: str | None = None) -> str:
         matches, queries = await search_lookup(c, chat, thread_id, every=False)
         if not matches:
             tried = ", ".join(f'"{q}"' for q in queries)
-            raise StagerError(f"no chat named {chat} (rail or search; searched {tried})")
+            raise ChatNotFound(f"no chat named {chat} (rail or search; searched {tried})")
     if len(matches) > 1:
         raise StagerError(f"ambiguous: {len(matches)} chats named {chat}")
     return await open_match(c, chat, thread_id, matches, source, every=False)
-
-
-async def existing_chat(c: CDP, chat: str, thread_id: str | None = None) -> str | None:
-    """--new-chat to a group (#223): before New message, the one chat that already has these members. Looks,
-    read-only (no keystroke outside the search box, no compose box), in the left rail ("See more" paged, or a
-    collapsed section opened for it and closed again when the chat isn't under it), then Teams search by the chat and by each
-    member, matching rows by the thread id when one is known, else by the MEMBER SET (label_alts: the same
-    people in any order, full or first names; a "+N" label never), never by an exact title alone. One chat:
-    opened and proven like open_chat (the title must list these members, or the id must match), its title
-    returned. Several: exit 1 ambiguous, nothing pressed. None: None, and the caller starts a new chat.
-    A one-person new chat is not looked up: Teams' New message to someone reuses the 1:1 itself."""
-    if len(split_members(chat)) < 2:
-        return None
-    await chat_view(c)
-    matches, opened = await rail_lookup(c, chat, thread_id, settle=5, every=True, wait=10)
-    source = "left rail"
-    if not matches:
-        await collapse_more(c, opened)
-        source = "search"
-        if await c.ev(op("search_box", JS_SEARCH_BOX)):
-            matches, _ = await search_lookup(c, chat, thread_id, every=True)
-        else:
-            print("drafts_stager: no search box; looked for an existing chat in the left rail only", file=sys.stderr)
-    if not matches:
-        return None
-    if len(matches) > 1:
-        raise StagerError(f"ambiguous: {len(matches)} chats with the members {chat} ({source}: "
-                          + ", ".join(f'"{m.get("name")}"' for m in matches)
-                          + "); open the right one and stage without --new-chat, or give its --thread-id")
-    print(f'drafts_stager: {chat} already have a chat ("{matches[0].get("name")}", {source}); opening it '
-          "instead of starting a new one", file=sys.stderr)
-    return await open_match(c, chat, thread_id, matches, source, every=True)
 
 
 async def open_match(c: CDP, chat: str, thread_id: str | None, matches: list[dict], source: str,
@@ -1110,9 +1109,16 @@ async def chat_view(c: CDP) -> dict | None:
     return btn
 
 
-async def new_chat(c: CDP, name: str) -> str:
-    """New message to NAME, or to every person in "First Last, Other Person" or "A, B and C" (a new group
-    chat; split_members, #223: "B and C" was once typed into the To picker as one person)."""
+def is_preview(thread_id: str | None) -> bool:
+    """A chat Teams only shows (New message to people with no chat yet, or a named new group): it exists once sent."""
+    return bool(thread_id) and str(thread_id).lower().startswith(PREVIEW_PREFIX)
+
+
+async def new_chat(c: CDP, name: str, group_name: str | None = None) -> str:
+    """New message to NAME, or to every person in "First Last, Other Person" or "A, B and C" (split_members,
+    #223: "B and C" was once typed into the To picker as one person). Teams itself then shows the chat these
+    people already have, or a new one (Q896; resolve_picked tells which). GROUP_NAME: "Add group name", so
+    Teams starts a new group even when one with these members exists."""
     people = split_members(name)
     btn = await chat_view(c)
     if not btn:
@@ -1129,15 +1135,83 @@ async def new_chat(c: CDP, name: str) -> str:
             raise StagerError("no To field in the new chat")
         await c.click(box["x"], box["y"])
         await type_into(c, PEOPLE_PICKER_SEL, person, "To field")
-        m = await pick_exact(c, "people_find", JS_PEOPLE_FIND, person, f"no person named {person}", "people")
+        m = await pick_person(c, person)
+        full = m.get("name") or person
         await c.click(m["x"], m["y"])
         for _ in range(20):
-            if await c.ev(op("to_chip", JS_TO_CHIP, name=person)):
+            if await c.ev(op("to_chip", JS_TO_CHIP, name=full)):
                 break
             await nap(0.5)
         else:
-            raise StagerError(f"the To field doesn't show {person}; stopping")
+            raise StagerError(f"the To field doesn't show {full}; stopping")
+    if group_name:
+        await set_group_name(c, group_name)
     return name
+
+
+async def pick_person(c: CDP, person: str) -> dict:
+    """The To picker suggestion for PERSON: the one whose first line is PERSON exactly, else (PERSON a first name
+    alone) the only one whose first name it is. None: NoSuchPerson; several: NoSuchPerson ambiguous."""
+    matches: list[dict] = []
+    last = -1
+    for _ in range(20):
+        await nap(0.5)
+        matches = (await c.ev(op("people_find", JS_PEOPLE_FIND, name=person)))["matches"]
+        if matches and len(matches) == last:
+            break
+        last = len(matches)
+    exact = [m for m in matches if m.get("exact", True)]
+    pick = exact or matches
+    if not pick:
+        raise NoSuchPerson(f"no person named {person}")
+    if len(pick) > 1:
+        raise NoSuchPerson(f"ambiguous: {len(pick)} people named {person}")
+    return pick[0]
+
+
+async def set_group_name(c: CDP, group_name: str):
+    """Press "Add group name" and type GROUP_NAME into the Group name box (never Enter)."""
+    t = await c.ev(op("group_name_toggle", JS_GROUP_NAME_TOGGLE))
+    if not t:
+        raise StagerError("no \"Add group name\" control in the new message; stopping")
+    await c.click(t["x"], t["y"])
+    box = None
+    for _ in range(20):
+        box = await c.ev(op("group_name_box", JS_GROUP_NAME_BOX))
+        if box:
+            break
+        await nap(0.5)
+    if not box:
+        raise StagerError("no Group name box after \"Add group name\"; stopping")
+    await c.click(box["x"], box["y"])
+    await type_into(c, GROUP_NAME_SEL, group_name, "Group name box")
+    for _ in range(10):
+        if await c.ev(op("group_name_value", JS_GROUP_NAME_VALUE)) == group_name:
+            return
+        await nap(0.3)
+    raise StagerError(f"the Group name box doesn't show {group_name}; stopping")
+
+
+async def resolve_picked(c: CDP) -> str | None:
+    """After the To chips: the thread id of the chat Teams shows for them, once two reads agree (max ~10s).
+    A real id is the chat these people already have; a 19:preview- id is a new one (Q896, checked live)."""
+    last = None
+    for _ in range(20):
+        got = await open_thread_id(c)
+        if got and got == last:
+            return got
+        last = got
+        await nap(0.5)
+    return last
+
+
+async def check_picked(c: CDP, chat: str, picked: str | None):
+    """A chat opened with New message is still the one Teams showed for the To chips (same thread id)."""
+    if picked:
+        now = await open_thread_id(c)
+        if now != picked:
+            raise StagerError(f"the chat for {chat} changed under the stager (thread id {picked} -> {now}); "
+                              "stopping before touching the compose box")
 
 
 async def clear_compose(c: CDP):
@@ -1354,17 +1428,55 @@ async def stage(a) -> dict:
             # known: the chat that opened is an existing one, proven by its title or id, so the compose-box
             # checks below apply; a chat started with New message has neither yet (the To chips are its check)
             reused = False
-            if a.new_chat:
-                step("looking for an existing chat with these members")  # #223: never a duplicate group
-                title = await existing_chat(c, a.chat, a.thread_id)
-                reused = title is not None
-                if not reused:
+            gname = getattr(a, "group_name", None)
+            picked = None  # the thread id Teams showed after the To chips: the chat was opened with New message
+            members = split_members(a.chat)
+            # a label cut short ("Ann, Bo, +3") names no one in the To picker: its thread id finds it in the rail
+            group = len(members) >= 2 and not any(re.fullmatch(r"\+\d+", x) for x in members)
+            if (group or a.new_chat or gname) and not a.edit_sent:
+                # Q896: people (a group, or a --new-chat 1:1) go through New message and the To picker, never the
+                # top search: Teams itself shows the chat these people already have (#223 asked for exactly that),
+                # else a new one; --group-name makes it a new group even when one exists
+                step("opening the chat with New message")
+                try:
+                    title = await new_chat(c, a.chat, gname)
+                    picked = await resolve_picked(c) or ""
+                except NoSuchPerson as exc:
+                    if a.new_chat or gname:
+                        raise
+                    # "Sales and Marketing" splits like a group but is a titled chat: the rail (then search) has it
+                    print(f"drafts_stager: {exc} in the To picker; looking for a chat titled {a.chat}", file=sys.stderr)
                     step("opening the chat")
-                    title = await new_chat(c, a.chat)
+                    try:
+                        title = await open_chat(c, a.chat, a.thread_id)
+                    except ChatNotFound as exc2:
+                        raise StagerError(f"{exc2}; To picker: {exc}") from None
             else:
                 step("opening the chat")
-                title = await open_chat(c, a.chat, a.thread_id)
-            known = reused or not a.new_chat
+                try:
+                    title = await open_chat(c, a.chat, a.thread_id)
+                except ChatNotFound as exc:
+                    if a.edit_sent:
+                        raise
+                    # Q896: a person who has no chat in the rail or search yet: New message, not a give-up
+                    print(f"drafts_stager: {exc}; starting it with New message", file=sys.stderr)
+                    step("opening the chat with New message")
+                    try:
+                        title = await new_chat(c, a.chat)
+                    except StagerError as exc2:
+                        raise StagerError(f"{exc}; New message: {exc2}") from None
+                    picked = await resolve_picked(c) or ""
+            if picked is not None:
+                reused = bool(picked) and not is_preview(picked)
+                if gname and reused:
+                    raise StagerError(f"Teams opened an existing chat although --group-name asked for a new group "
+                                      f"({a.chat}); stopping before the compose box")
+                if reused and a.thread_id and picked != a.thread_id:
+                    print(f"drafts_stager: Teams opened {picked} for {a.chat}, not the cached {a.thread_id}; "
+                          "the To chips name the people, so staging there", file=sys.stderr)
+                if reused:
+                    print(f"drafts_stager: {a.chat} already have a chat; Teams opened it", file=sys.stderr)
+            known = picked is None
             if a.edit_sent:
                 return await edit_sent(c, a, title, html, plain)
 
@@ -1376,6 +1488,8 @@ async def stage(a) -> dict:
             step("clearing the compose box")
             if known:
                 title = await check_open(c, a.chat, a.thread_id)
+            else:
+                await check_picked(c, a.chat, picked)
             existing = await c.ev(op("compose_len", JS_LEN))
             if existing > 0 and not a.replace:
                 md = getattr(a, "md", None) or ""
@@ -1423,6 +1537,8 @@ async def stage(a) -> dict:
             step("pasting the draft")
             if known:
                 title = await check_open(c, a.chat, a.thread_id)
+            else:
+                await check_picked(c, a.chat, picked)
             pasted = await c.ev(op("paste", JS_PASTE, html=html, plain=plain))
             if not pasted or not pasted.get("len"):
                 raise StagerError("paste left the compose box empty")
@@ -1449,9 +1565,13 @@ async def stage(a) -> dict:
                    "attachments": measured, "mentions": len(a.mention), "focused": bool(a.focus),
                    "tab": a.tab_state}
             if reused:
-                out["existing_chat"] = True  # a --new-chat draft went into the chat these members already have
+                out["existing_chat"] = True  # New message landed in the chat these people already have
             if a.thread_id and known:
                 out["thread_id"] = a.thread_id
+            elif reused:
+                out["thread_id"] = picked  # the real chat Teams opened; a 19:preview- id is never reported
+            if gname:
+                out["group_name"] = gname
             return out
         finally:
             c.reader.cancel()
@@ -1793,6 +1913,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument("--replace", action="store_true")
     p.add_argument("--only-these-attachments", action="store_true")
     p.add_argument("--new-chat", action="store_true")
+    p.add_argument("--group-name", help="start a NEW group chat with this name, even when these people already "
+                   "have one (Teams' Add group name)")
     p.add_argument("--tab")
     p.add_argument("--thread-id", help="the chat's Teams thread id; the open chat must carry it")
     p.add_argument("--cdp-port", type=int, default=None)
@@ -1876,6 +1998,12 @@ def check_args(a: argparse.Namespace, env=os.environ) -> None:
             raise StagerError("--edit-sent can't be combined with --attach/--mention/--replace/--new-chat", 2)
     elif a.match_file:
         raise StagerError("--match-file only goes with --edit-sent", 2)
+    if a.group_name is not None:
+        a.group_name = a.group_name.strip()
+        if not a.group_name or len(split_members(a.chat)) < 2:
+            raise StagerError("--group-name needs a name and two or more people in --chat", 2)
+        if a.edit_sent:
+            raise StagerError("--edit-sent can't be combined with --group-name", 2)
     if a.only_these_attachments and not a.replace:
         raise StagerError("--only-these-attachments requires --replace", 2)
 

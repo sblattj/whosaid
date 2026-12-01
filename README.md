@@ -525,12 +525,14 @@ whosaid drafts html                             # review page of every open draf
   nothing. MCP: `whosaid_draft_merge(into, from, text?, force?, dry_run?)`.
 - **The built-in stager.** When `WHOSAID_DRAFTS_STAGER` is unset, `stage` uses `lib/drafts_stager.py`.
   It needs either the Teams desktop app or a Chromium browser started with `--remote-debugging-port`
-  with Teams web signed in (port order below). It opens the chat by
+  with Teams web signed in (port order below). A draft to two or more people (`"A, B and C"`), or any
+  `--new-chat` draft, is opened with **New message**: it picks each person in the To picker and Teams itself
+  shows the chat those people already have, else a new one (the stager tells them apart by the thread id and
+  reports `"existing_chat": true` for the first). `drafts new --group-name NAME` starts a new group with that
+  name even when the people already have one (Teams' **Add group name**). Any other draft opens the chat by
   exact name (left rail, loading up to 3 more pages through the rail's **See more** control when the chat isn't
-  among the visible rows, else search). `--new-chat` to a group first looks for the chat those members already have
-  (rail, paging **See more**, then search by each member, matching the member set in any order or the chat's
-  thread id) and opens it when there is exactly one; two or more stop it as ambiguous, and only when there
-  is none does it press **New message** and pick each person in the To picker. It pastes the draft
+  among the visible rows, else search), and when neither has it, falls back to **New message** to that person
+  instead of giving up. It pastes the draft
   as rich text, attaches any pages listed on the draft (none by default), and with `--replace` clears the box (`--only-these-attachments`
   also removes the attachments already there). Each `--mention NAME` becomes a real @mention at the
   start of the message, in order, before the body; a literal `@NAME` in the text is dropped so it is

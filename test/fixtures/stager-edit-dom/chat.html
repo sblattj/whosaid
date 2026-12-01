@@ -128,10 +128,43 @@
     }
     tree.appendChild(more);
   }
-  // New message (#223 tests watch it): pressing it opens the To picker; fx.new_message says it was pressed
+  // New message (Q896): pressing it opens the To picker; fx.new_message says it was pressed. Typing lists the
+  // people whose name holds the text, a click adds a pill and clears the input, and like the real app the pane
+  // then shows the chat those people already have (its thread id on Send) or a 19:preview- one. fx.to lists them.
+  const picker = document.getElementById("to-picker");
+  const dir = ["Ann Lee", "Bo Chen", "Cy Dee", "Dee Dee"];
+  const chats = {"Ann Lee|Bo Chen": ["19:grp@thread.v2", "Ann Lee, Bo Chen"], "Cy Dee": ["19:cy@thread.v2", "Cy Dee"]};
+  const pills = document.createElement("div");
+  pills.setAttribute("data-tid", "people-picker-selected-users");
+  picker.after(pills);
+  let plist = null;
   document.getElementById("new-message").addEventListener("click", () => {
-    fx.new_message = true;
-    document.getElementById("to-picker").setAttribute("data-rect", "250,40,300,30");
+    fx.new_message = true; fx.to = [];
+    picker.setAttribute("data-rect", "250,40,300,30");
+    document.title = "Chat | New Message";
+    send.removeAttribute("data-track-thread-id");
+  });
+  picker.addEventListener("input", () => {
+    if (plist) { plist.remove(); plist = null; }
+    const t = picker.value.trim().toLowerCase();
+    if (!t) return;
+    plist = document.createElement("div"); plist.setAttribute("role", "listbox");
+    dir.filter(n => n.toLowerCase().includes(t)).forEach((n, i) => {
+      const o = document.createElement("div");
+      o.setAttribute("role", "option"); o.setAttribute("data-rect", `250,${80 + 30 * i},300,28`);
+      o.innerHTML = `<div>${n}</div><div>Available</div>`;
+      o.addEventListener("click", () => {
+        fx.to.push(n);
+        const pill = document.createElement("span"); pill.setAttribute("data-tid", "people-picker-pill"); pill.textContent = n;
+        pills.appendChild(pill);
+        picker.value = ""; plist.remove(); plist = null;
+        const hit = chats[[...fx.to].sort().join("|")];
+        send.setAttribute("data-track-thread-id", hit ? hit[0] : "19:preview-" + fx.to.length);
+        if (hit) document.title = `Chat | ${hit[1]} | Microsoft Teams`;
+      });
+      plist.appendChild(o);
+    });
+    document.body.appendChild(plist);
   });
   // the one floating toolbar follows the pointer: it sits on the top edge of the item last hovered
   document.addEventListener("mouseover", e => {

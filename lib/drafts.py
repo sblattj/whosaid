@@ -748,7 +748,7 @@ def _who(o: dict) -> dict:
 
 def new(to: str, topic: str, pages: list[str] | None = None, supersedes: str | None = None,
         new_chat: bool = False, owner_session: str | None = None, mentions: list[str] | None = None,
-        separate: bool = False, thread_id: str | None = None, ws=None) -> dict:
+        separate: bool = False, thread_id: str | None = None, ws=None, group_name: str | None = None) -> dict:
     """Start a draft, or join the open draft to the same recipient (one compose box per chat).
 
     ws = the workspace whose chats show what already went out (else WHOSAID_WORKSPACE): staged drafts to
@@ -771,6 +771,7 @@ def new(to: str, topic: str, pages: list[str] | None = None, supersedes: str | N
             raise DraftsError(f"page needs an absolute path: {p}")
     mentions = [x.strip() for x in mentions or [] if x and x.strip()]
     thread_id = check_thread_id(thread_id)
+    group_name = check_group_name(group_name, to)
     if supersedes:
         load(supersedes)
     me = owner(owner_session)
@@ -781,7 +782,7 @@ def new(to: str, topic: str, pages: list[str] | None = None, supersedes: str | N
     merge_anyway = bool(clash and separate and not supersedes and always_merge(ws))
     if clash and (not separate or merge_anyway) and not supersedes:
         joined = _join(max(clash, key=lambda d: d.get("updated_at") or ""), me, topic, pages, mentions, new_chat,
-                       thread_id)
+                       thread_id, group_name)
         if closed:
             joined["closed_sent"] = closed
         if check_errors:
@@ -803,9 +804,11 @@ def new(to: str, topic: str, pages: list[str] | None = None, supersedes: str | N
          "verified_hash": None, "staged_hash": None, "history": [{"at": now(), "event": "new", "by": me["sessionId"]}]}
     if clash:  # #246: why this did not join the open rival(s), for stage's refusal and the sweep
         m["history"][0].update(join_skipped="supersedes" if supersedes else "separate", rivals=[c["id"] for c in clash])
+    if group_name:  # Q896: a new group even when these people already have one
+        m["group_name"] = group_name
     if thread_id:
         m["thread_id"], m["thread_id_source"] = thread_id, "given"
-    elif not new_chat:
+    elif not new_chat and not group_name:
         found = chat_thread_id(m, _voice_ws())
         if found:
             m["thread_id"], m["thread_id_source"] = found, "teams cache"
@@ -844,6 +847,21 @@ def _close_sent_rivals(clash: list[dict], ws=None) -> tuple[list[str], list[dict
     return closed, errors
 
 
+def is_preview_id(tid: str | None) -> bool:
+    """Teams' id for a chat that exists only once sent ("19:preview-<guid>", Q896): never a draft's thread id."""
+    return bool(tid) and str(tid).strip().lower().startswith("19:preview-")
+
+
+def check_group_name(group_name: str | None, to: str) -> str | None:
+    """A new group's name (Teams' "Add group name", Q896): only for two or more people."""
+    group_name = (group_name or "").strip()
+    if not group_name:
+        return None
+    if not _is_group(to):
+        raise DraftsError("group_name starts a new group chat: --to needs two or more people")
+    return group_name
+
+
 def check_thread_id(tid: str | None) -> str | None:
     """A Teams thread id ("19:...@thread.v2", "48:notes"): one token with a colon. None/"" is none."""
     tid = (tid or "").strip()
@@ -851,11 +869,13 @@ def check_thread_id(tid: str | None) -> str | None:
         return None
     if re.search(r"\s", tid) or ":" not in tid:
         raise DraftsError(f"not a Teams thread id: {tid!r} (they look like 19:...@thread.v2)")
+    if is_preview_id(tid):
+        raise DraftsError(f"{tid} is a chat Teams only previews (it exists once sent); leave the thread id out")
     return tid
 
 
 def _join(m: dict, me: dict, topic: str, pages: list[str], mentions: list[str], new_chat: bool,
-          thread_id: str | None = None) -> dict:
+          thread_id: str | None = None, group_name: str | None = None) -> dict:
     """A second session's `new` to the same recipient: add it as a contributor of the open draft."""
     sid = me.get("sessionId")
     o = m.get("owner") or {}
@@ -869,6 +889,10 @@ def _join(m: dict, me: dict, topic: str, pages: list[str], mentions: list[str], 
         if x not in m.setdefault("mentions", []):
             m["mentions"].append(x)
     m["new_chat"] = bool(m.get("new_chat") or new_chat)
+    if group_name and group_name != m.get("group_name"):
+        if m.get("group_name"):
+            raise DraftsError(f"{m['id']} already starts the group \"{m['group_name']}\", not \"{group_name}\"")
+        m["group_name"] = group_name
     if thread_id and thread_id != m.get("thread_id"):
         if m.get("thread_id") and m.get("thread_id_source") not in ("teams cache", "staged"):
             raise DraftsError(f"{m['id']} already goes to thread {m['thread_id']}, not {thread_id}; "
@@ -1416,6 +1440,10 @@ def merge(into: str, froms: list[str], text: str | None = None, force: bool = Fa
     (d / "claims.json").write_text(json.dumps(merged, indent=2) + "\n")
     m["pages"], m["mentions"] = pages, mentions
     m["new_chat"] = bool(m.get("new_chat") or any(s.get("new_chat") for s in srcs))
+    if not m.get("group_name"):
+        gn = next((x["group_name"] for x in srcs if x.get("group_name")), None)
+        if gn:
+            m["group_name"] = gn
     if new_text is not None:
         md = d / "draft.md"
         old = md.read_text() if md.exists() else None
@@ -1614,7 +1642,9 @@ def chat_thread_id(m: dict, ws: Path | None) -> str | None:
     """The Teams thread id of the draft's chat: the draft's own thread_id, else the one chat the Teams
     desktop app's cache names like the draft's recipient. None when there is no cache or the name is
     not exactly one chat (the stager then checks the title instead)."""
-    if m.get("thread_id"):
+    if m.get("group_name"):
+        return None  # Q896: a named new group has no chat yet; never steer it into the existing one
+    if m.get("thread_id") and not is_preview_id(m["thread_id"]):
         return str(m["thread_id"])
     if (os.environ.get("WHOSAID_TEAMS_CACHE") or "").strip().lower() in ("off", "0", "none"):
         return _thread_id_from_other_drafts(m)
@@ -1637,6 +1667,7 @@ def _thread_id_from_other_drafts(m: dict) -> str | None:
     try:
         ids = {str(x["thread_id"]) for x in all_drafts() if x.get("id") != m.get("id") and not x.get("new_chat")
                and (x.get("to") or "").strip().lower() == want and x.get("thread_id")
+               and not is_preview_id(x.get("thread_id"))
                and x.get("thread_id_source") in ("given", "staged")}
     except Exception:  # noqa: BLE001
         return None
@@ -3083,6 +3114,8 @@ def stage(ids: list[str] | None = None, all_ready: bool = False, dry_run: bool =
                 argv += ["--replace", "--only-these-attachments"]
             if m.get("new_chat"):
                 argv += ["--new-chat"]
+            if m.get("group_name"):
+                argv += ["--group-name", m["group_name"]]
             if tab:
                 argv += ["--tab", tab]
             # a new-chat draft to a group passes the id of the chat those members already have, when the cache
@@ -3113,7 +3146,8 @@ def stage(ids: list[str] | None = None, all_ready: bool = False, dry_run: bool =
                 got = (json.loads(tail[0]) or {}).get("thread_id") if tail[0].startswith("{") else None
             except ValueError:
                 got = None
-            if got and not m.get("new_chat") and m.get("thread_id_source") != "given":
+            if got and not is_preview_id(got) and not m.get("new_chat") and not m.get("group_name") \
+                    and m.get("thread_id_source") != "given":
                 m["thread_id"], m["thread_id_source"] = str(got), "staged"
             _event(m, "staged", out=(r.stdout or "")[-500:])
             save(m)
@@ -3382,6 +3416,8 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--page", action="append", default=[])
     a.add_argument("--supersedes")
     a.add_argument("--new-chat", action="store_true")
+    a.add_argument("--group-name", help="start a NEW group chat with this name even when these people already "
+                   "have one (Teams' Add group name); needs two or more people in --to")
     a.add_argument("--thread-id", help="the chat's Teams thread id (19:...@thread.v2); default: from the "
                    "Teams cache when exactly one chat has the recipient's name")
     a.add_argument("--mention", action="append", default=[], help="a name to @mention when staged")
@@ -3539,7 +3575,8 @@ def main(argv: list[str] | None = None) -> int:
         c = args.cmd
         if c == "new":
             r = new(args.to, args.topic, args.page, args.supersedes, args.new_chat,
-                    mentions=args.mention, separate=args.separate, thread_id=args.thread_id, ws=args.ws)
+                    mentions=args.mention, separate=args.separate, thread_id=args.thread_id, ws=args.ws,
+                    group_name=args.group_name)
             print(json.dumps({k: v for k, v in r.items() if k != "note"}, indent=2))
             if r.get("note"):
                 print(f"note: {r['note']}", file=sys.stderr)

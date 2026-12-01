@@ -2,7 +2,7 @@
 //   {"eval": expr}              -> {"value": ...} or {"error": msg}   (the stager's Runtime.evaluate)
 //   {"mouse": {type, x, y}}     -> {}  mouseMoved = mouseover, mousePressed/Released = down/up + click
 //   {"key": {type, key, text}}  -> {}  keyDown -> keydown on the focused element, then its text or Backspace
-//   {"insert": text}            -> {}  Input.insertText: the text at the selection
+//   {"insert": text}            -> {}  Input.insertText: into a focused input (clicks focus inputs), else at the selection
 //   {"state": true}             -> {"value": window.__fx plus the edit box html}
 // jsdom has no layout, innerText or clipboard: the shims below map them onto data-rect and textContent.
 // Usage: NODE_PATH=<dir with jsdom> bun bridge.mjs chat.html [later | QUERY like "lag=1"]
@@ -88,7 +88,10 @@ for await (const line of createInterface({ input: process.stdin })) {
       const el = w.document.elementFromPoint(q.mouse.x, q.mouse.y);
       if (q.mouse.type === "mouseMoved") fire(el, "mouseover");
       if (q.mouse.type === "mousePressed") { w.__fx.clicks.push([q.mouse.x, q.mouse.y]); fire(el, "mousedown"); }
-      if (q.mouse.type === "mouseReleased") { fire(el, "mouseup"); fire(el, "click"); }
+      if (q.mouse.type === "mouseReleased") {
+        fire(el, "mouseup"); fire(el, "click");
+        if (el && el.nodeName === "INPUT") el.focus(); else if (w.document.activeElement?.nodeName === "INPUT") w.document.activeElement.blur();
+      }
       out({});
     } else if (q.key) {
       // jsdom may not focus a contenteditable: fall back to where the selection is
@@ -105,7 +108,9 @@ for await (const line of createInterface({ input: process.stdin })) {
       }
       out({});
     } else if (q.insert !== undefined) {
-      typeText(q.insert);
+      const a = w.document.activeElement;
+      if (a && a.nodeName === "INPUT") { a.value += q.insert; a.dispatchEvent(new w.Event("input", { bubbles: true })); }
+      else typeText(q.insert);
       out({});
     } else if (q.state) {
       const eds = [...w.document.querySelectorAll('[data-tid="message-pane-body"] [data-tid="ckeditor"]')];

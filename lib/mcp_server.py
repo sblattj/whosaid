@@ -3554,7 +3554,9 @@ _DESC_DRAFT_NEW = (
     "(the user reviews one merged message per person); supersedes = an older "
     "draft this one replaces. thread_id = the chat's Teams thread id (19:...@thread.v2), for a chat "
     "the title can't pin down (a group whose title ends in +N); without it the id is taken from the "
-    "Teams desktop cache when exactly one cached chat has the recipient's name. Returns {ok, id, path, "
+    "Teams desktop cache when exactly one cached chat has the recipient's name. A to of two or more people "
+    "(\"A, B and C\") is staged with New message and the To picker: Teams opens the chat they already have, else "
+    "a new one. group_name = start a NEW group with that name even when they already have one. Returns {ok, id, path, "
     "joined, thread_id, note}. Then: whosaid_draft_stakeholders, "
     "check every claim, whosaid_draft_write, whosaid_draft_verify. Never sends or stages anything; "
     "whosaid_draft_stage does the staging."
@@ -3685,12 +3687,13 @@ def _drafts_call(fn, *args, **kwargs) -> dict:
 def whosaid_draft_new(to: str, topic: str, pages: Optional[list[str]] = None, supersedes: Optional[str] = None,
                       new_chat: bool = False, owner_session: Optional[str] = None,
                       mentions: Optional[list[str]] = None, separate: bool = False,
-                      thread_id: Optional[str] = None) -> dict:
+                      thread_id: Optional[str] = None, group_name: Optional[str] = None) -> dict:
     """Create ~/.drafts/<id>/ with draft.json and an empty claims.json, or join the recipient's open draft."""
     import drafts
     ws, err = _resolve_ws(None)  # closes staged drafts the chat shows as sent first (#228); none is no error
     return _drafts_call(drafts.new, to, topic, pages, supersedes, new_chat, owner_session,
-                        mentions=mentions, separate=separate, thread_id=thread_id, ws=None if err else ws)
+                        mentions=mentions, separate=separate, thread_id=thread_id, ws=None if err else ws,
+                        group_name=group_name)
 
 
 @mcp.tool(name="whosaid_draft_write", description=_DESC_DRAFT_WRITE, annotations=_DRAFT_WRITE_ANN)

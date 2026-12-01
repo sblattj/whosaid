@@ -330,17 +330,20 @@ class OpenChatAgainstFixtureDom(unittest.TestCase):
         # #219: the desktop app's tree value is "<folder path>|<thread id>"; an exact compare never hit
         f = DomTeams(mode="onegql=1")
         try:
-            r = self.run_stager(f, chat="Bo Chen, Ann Lee", tid="19:grp@thread.v2")
+            r = self.run_stager(f, chat="Ann Lee", tid="19:ann@thread.v2")
             st = f.state()
         finally:
             f.close()
         self.assertEqual(r.returncode, 0, r.stderr)
         out = json.loads(r.stdout.strip().splitlines()[-1])
-        self.assertEqual(out["chat"], "Chat | Ann Lee, Bo Chen | Microsoft Teams")
+        self.assertEqual(out["chat"], "Chat | Ann Lee | Microsoft Teams")
+        self.assertEqual(out["thread_id"], "19:ann@thread.v2")
+        self.assertFalse(st["new_message"])
         self.assertIn('href="https://example.com/rb"', st["compose"])
         self.assertFalse(st["sent"])
 
-    def test_desktop_group_found_by_its_short_title_without_an_id(self):
+    def test_desktop_group_opens_through_the_to_picker_without_an_id(self):
+        # Q896: a group draft goes through New message; Teams shows the chat these people already have
         f = DomTeams(mode="onegql=1")
         try:
             r = self.run_stager(f, chat="Bo Chen, Ann Lee", tid=None)
@@ -348,13 +351,18 @@ class OpenChatAgainstFixtureDom(unittest.TestCase):
         finally:
             f.close()
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(json.loads(r.stdout.strip().splitlines()[-1])["chat"], "Chat | Ann Lee, Bo Chen | Microsoft Teams")
+        out = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertTrue(st["new_message"])
+        self.assertEqual(st["to"], ["Bo Chen", "Ann Lee"])
+        self.assertIs(out.get("existing_chat"), True)
+        self.assertEqual(out["thread_id"], "19:grp@thread.v2")
+        self.assertIn('href="https://example.com/rb"', st["compose"])
         self.assertFalse(st["sent"])
 
 @unittest.skipIf(WHY_NOT and not os.environ.get("WHOSAID_REQUIRE_DOM_TEST"), f"no DOM engine: {WHY_NOT}")
 class SeeMoreAgainstFixtureDom(unittest.TestCase):
-    """#223: a chat Teams keeps under a collapsed "See more" in the rail. A new-chat draft to its members opens
-    it instead of pressing New message, and a plain stage finds it too."""
+    """#223/Q896: a chat Teams keeps under a collapsed "See more" in the rail. A draft to its members goes through
+    New message and the To picker, which shows that chat; a one-name stage still finds a row under See more."""
 
     def setUp(self):
         if WHY_NOT:
@@ -379,22 +387,18 @@ class SeeMoreAgainstFixtureDom(unittest.TestCase):
             f.close()
         return r, st
 
-    def test_new_chat_draft_opens_the_group_under_a_collapsed_see_more(self):
-        r, st = self.stage("seemore=1", "Ann Lee, Bo Chen", "--new-chat")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertFalse(st["new_message"], "pressed New message although the group chat exists")
-        self.assertEqual(st["title"], "Chat | Ann Lee, Bo Chen | Microsoft Teams")
-        self.assertIn('href="https://example.com/rb"', st["compose"])
-        self.assertTrue(st["expanded"], "the row it opened stays on screen")
-        self.assertFalse(st["sent"])
+    def test_group_under_a_collapsed_see_more_is_found_by_the_to_picker_without_touching_the_rail(self):
+        for mode in ("seemore=1", "seemore=nested"):
+            for extra in ((), ("--new-chat",)):
+                r, st = self.stage(mode, "Ann Lee, Bo Chen", *extra)
+                self.assertEqual(r.returncode, 0, (mode, extra, r.stderr))
+                self.assertTrue(st["new_message"])
+                self.assertEqual(st["to"], ["Ann Lee", "Bo Chen"])
+                self.assertIsNone(st.get("more_clicks"), "a group draft never pages the rail")
+                self.assertIs(json.loads(r.stdout.strip().splitlines()[-1]).get("existing_chat"), True)
+                self.assertIn('href="https://example.com/rb"', st["compose"])
+                self.assertFalse(st["sent"])
 
-    def test_new_chat_draft_opens_the_group_in_a_nested_see_more_group(self):
-        r, st = self.stage("seemore=nested", "Bo Chen, Ann Lee", "--new-chat")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertFalse(st["new_message"])
-        self.assertEqual(st["title"], "Chat | Ann Lee, Bo Chen | Microsoft Teams")
-        self.assertIn('href="https://example.com/rb"', st["compose"])
-        self.assertFalse(st["sent"])
 
     def test_plain_stage_finds_a_row_under_a_collapsed_see_more(self):
         r, st = self.stage("seemore=1", "Cy Dee")
@@ -405,9 +409,10 @@ class SeeMoreAgainstFixtureDom(unittest.TestCase):
 
     def test_plain_stage_by_thread_id_under_a_nested_see_more_is_not_ambiguous(self):
         # the See more row has no tree value of its own: it must not borrow its first child's id
-        r, st = self.stage("seemore=nested", "Ann Lee, Bo Chen", "--thread-id", "19:grp@thread.v2")
+        r, st = self.stage("seemore=nested", "Cy Dee", "--thread-id", "19:cy@thread.v2")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(st["title"], "Chat | Ann Lee, Bo Chen | Microsoft Teams")
+        self.assertEqual(st["title"], "Chat | Cy Dee | Microsoft Teams")
+        self.assertFalse(st["new_message"])
         self.assertFalse(st["sent"])
 
     def test_a_pinned_chat_shown_twice_in_the_rail_is_one_chat(self):
@@ -417,13 +422,27 @@ class SeeMoreAgainstFixtureDom(unittest.TestCase):
             self.assertEqual(st["title"], "Chat | Ann Lee | Microsoft Teams")
             self.assertFalse(st["sent"])
 
-    def test_no_match_under_see_more_collapses_it_back_before_new_message(self):
-        # control: nobody has a chat with Ann Lee and Dee Dee; the rail goes back to how it was, then New message
-        r, st = self.stage("seemore=1", "Ann Lee, Dee Dee", "--new-chat")
-        self.assertTrue(st["new_message"], r.stderr)
-        self.assertFalse(st["expanded"], "left the See more section expanded")
+    def test_group_with_no_chat_yet_is_staged_into_a_new_one(self):
+        # the Q896 give-up: nobody has a chat with Ann Lee and Dee Dee, so New message starts one
+        r, st = self.stage("seemore=1", "Ann Lee, Dee Dee")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(st["new_message"])
+        self.assertEqual(st["to"], ["Ann Lee", "Dee Dee"])
+        out = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertNotIn("existing_chat", out)
+        self.assertNotIn("thread_id", out)
+        self.assertIn('href="https://example.com/rb"', st["compose"])
+        self.assertFalse(st["sent"])
+
+    def test_one_name_not_in_the_rail_collapses_see_more_back(self):
+        # this page has no search box (as when signed out): that stops it rather than guessing a New message
+        r, st = self.stage("seemore=1", "Dee Dee")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("no search box", r.stderr)
         self.assertEqual(st.get("more_clicks"), 2)
-        self.assertEqual(st["compose"], "", "typed into a compose box before a chat was chosen")
+        self.assertFalse(st["expanded"], "left the See more section expanded")
+        self.assertFalse(st["new_message"])
+        self.assertEqual(st["compose"], "")
         self.assertFalse(st["sent"])
 
 @unittest.skipIf(WHY_NOT and not os.environ.get("WHOSAID_REQUIRE_DOM_TEST"), WHY_NOT or "")

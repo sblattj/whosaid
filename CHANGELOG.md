@@ -6,6 +6,13 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Fixed
+- Staging a draft to two or more people gave up with "no chat named ..." when their group chat wasn't in the left rail or Teams search, and a `--new-chat` group draft searched the rail and the top search bar before it would press New message. Every draft to two or more people (`"A, B and C"`), and every `--new-chat` draft, now goes through **New message** and the To picker: the stager picks each person (a first name alone, as a group's rail label shows it, picks the one person with that first name) and Teams itself shows the chat those people already have, else a new one. The thread id tells them apart: a real one is reported with `"existing_chat": true`, and a new chat's `19:preview-` id is never reported or stored. A cached thread id for another chat of theirs is a note, not a stop, since the To chips prove who it goes to. A chat title that only reads like people ("Sales and Marketing", nobody by those names in the picker) still opens from the rail or search, and a one-name draft that the rail and search don't have falls back to New message instead of giving up (Q896, replaces the #223 lookup).
+- A `19:preview-` thread id a stage once stored as a draft's chat is no longer reused for other drafts to the same people, and `drafts new --thread-id` refuses one.
+
+### Added
+- `whosaid drafts new --group-name NAME` (MCP `whosaid_draft_new(group_name=...)`, stager `--group-name`): start a new group chat with that name even when these people already have one, through Teams' **Add group name** in the new message. It needs two or more people, and the stager stops before typing if Teams still shows an existing chat.
+
 ## [1.56.3] - 2026-12-01
 
 ### Changed
