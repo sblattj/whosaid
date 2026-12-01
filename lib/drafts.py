@@ -16,6 +16,10 @@ when the user stages them.
     whosaid drafts stakeholders [WS] --topic T [--topic T2] [--repo DIR --path P ...] [--json]
     whosaid drafts stale-check [WS] [ID] [--json]         new statements since each draft was verified
     whosaid drafts stage ID|--all [--dry-run] [--tab TARGET] [--ws WS] [--force]
+    whosaid drafts send ID (--approved-by NAME --approval-words "..." --decision-id DID | --approval-file F)
+                       [--expect-hash H] [--dry-run] [--tab TARGET]
+                                                          off unless WHOSAID_DRAFTS_SEND=1: press Send once on a
+                                                          staged draft, with an approval record (#250)
     whosaid drafts merge INTO FROM [FROM ...] [--text-file F] [--dry-run] [--force]   fold rival drafts into one
     whosaid drafts sweep [ID ...] [--to NAME] [--ws WS] [--offline] [--json]
                                                           read-only hygiene: orphaned, fact-stale, aged out, rivals
@@ -1181,6 +1185,9 @@ def summary(m: dict) -> dict:
             "contributors": [_who(c) for c in m.get("contributors") or []],
             "sent_message": m.get("sent_message"), "merged_from": m.get("merged_from") or [],
             "merged_into": m.get("merged_into"),
+            # what an approval binds to (#250): the content it approves, as staged, and the chat it goes to
+            "content_hash": content_hash(m), "staged_hash": m.get("staged_hash"), "staged_at": m.get("staged_at"),
+            "thread_id": m.get("thread_id"),
             "edits": [{k: e.get(k) for k in ("n", "staged_at", "edited_at", "mid", "rev")} for e in m.get("edits") or []]}
 
 
@@ -1225,6 +1232,17 @@ def stale_staged(m: dict, ws: Path | None, hours: float) -> dict | None:
                     f"or drop it (whosaid drafts drop {m['id']})"}
 
 
+def replied_since_staged(m: dict, ws: Path | None) -> bool | None:
+    """A staged draft's chat got a message from someone else since staging (the draft may need a rethink
+    before it goes out). None when not staged, with no workspace, or when the chat can't be read."""
+    staged = _ms(m.get("staged_at"))
+    if m["status"] != "staged" or not staged or ws is None or not ws.is_dir():
+        return None
+    try:
+        return any(not x["self"] and x["epoch_ms"] >= staged for x in draft_chat_messages(ws, m, since_ms=staged))
+    except Exception:  # noqa: BLE001 - a listing never fails on an unreadable chat
+        return None
+
 def listing(include_closed: bool = False, mine: bool = False, session_id: str | None = None,
             ws=None) -> list[dict]:
     """Outbox rows (summary + rivals + stale_staged). ws (else WHOSAID_WORKSPACE) lets stale_staged look
@@ -1247,6 +1265,7 @@ def listing(include_closed: bool = False, mine: bool = False, session_id: str | 
         r = summary(m)
         r["rivals"] = open_to.get(m["to"], 1) - 1 if m["status"] in OPEN else 0
         r["stale_staged"] = stale_staged(m, wsp, hours)
+        r["replied_since_staged"] = replied_since_staged(m, wsp)
         out.append(r)
     return out
 
@@ -3171,6 +3190,79 @@ def stage(ids: list[str] | None = None, all_ready: bool = False, dry_run: bool =
     return res
 
 
+# ---- send (#250): explicit, opt-in, once per draft, with an approval record --------------------
+
+SEND_SWITCH = "WHOSAID_DRAFTS_SEND"
+
+
+def sender() -> list[str]:
+    """WHOSAID_DRAFTS_SENDER when set (tests), else the built-in Teams sender."""
+    cmd = os.environ.get("WHOSAID_DRAFTS_SENDER", "").strip()
+    if not cmd:
+        return ["uv", "run", "--quiet", "--with", "websockets", "python",
+                str(Path(__file__).resolve().parent / "drafts_sender.py")]
+    return shlex.split(cmd)
+
+
+def send_log(draft_id: str | None = None) -> list[dict]:
+    """The append-only send log (<drafts dir>/.send-log.jsonl), optionally one draft's lines."""
+    p = root() / ".send-log.jsonl"
+    out = []
+    if p.exists():
+        for line in p.read_text(encoding="utf-8").splitlines():
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(d, dict) and (draft_id is None or d.get("id") == draft_id):
+                out.append(d)
+    return out
+
+
+def send(draft_id: str, approved_by: str | None = None, approval_words: str | None = None,
+         decision_id: str | None = None, approval_file: str | None = None, expect_hash: str | None = None,
+         dry_run: bool = False, tab: str | None = None, cdp_port: int | None = None,
+         ws: str | os.PathLike | None = None) -> dict:
+    """Press Send once on a staged draft, under the outbox lock, with an approval record. Off unless
+    WHOSAID_DRAFTS_SEND=1. Every refusal (and every check) is the sender's (drafts_sender.py); this runs
+    it and returns its JSON result plus {exit}. Exit 0 sent or dry run passed, 3 pressed but unconfirmed,
+    1 refused (nothing pressed), 2 usage."""
+    if os.environ.get(SEND_SWITCH) != "1":
+        raise DraftsError(f"sending is off: set {SEND_SWITCH}=1 to allow it (off by default; staging never needs it)")
+    load(draft_id)  # a clear error for an unknown id before taking the lock
+    argv = [draft_id]
+    for flag, v in (("--approved-by", approved_by), ("--approval-words", approval_words),
+                    ("--decision-id", decision_id), ("--approval-file", approval_file),
+                    ("--expect-hash", expect_hash), ("--tab", tab), ("--ws", str(ws) if ws else None),
+                    ("--cdp-port", str(cdp_port) if cdp_port else None)):
+        if v not in (None, ""):
+            argv += [flag, v]
+    if dry_run:
+        argv.append("--dry-run")
+    acquire_lock(f"send {draft_id}" + (" --dry-run" if dry_run else ""))
+    try:
+        env = {**os.environ, "TEAMS_OUTBOX_LOCK": str(_lock_path())}
+        try:
+            r = subprocess.run(sender() + argv, capture_output=True, text=True, env=env, timeout=300)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            r = subprocess.CompletedProcess(argv, 1, "", str(exc))
+    finally:
+        release_lock()
+    tail = (r.stdout or "").strip().splitlines()[-1:] or [""]
+    try:
+        out = json.loads(tail[0]) if tail[0].startswith("{") else {}
+    except ValueError:
+        out = {}
+    if not isinstance(out, dict):
+        out = {}
+    out.setdefault("ok", False)
+    out.setdefault("sent", False)
+    if r.returncode != 0 and not out.get("error") and out.get("result") != "unconfirmed":
+        out["error"] = ((r.stderr or "") + (r.stdout or "")).strip()[-500:] or f"sender exit {r.returncode}"
+    out["exit"] = r.returncode
+    out["id"] = draft_id
+    return out
+
 def edit_match(text: str, chat_text: str, ratio: float = 0.75) -> bool:
     """Looser than same_message, for a corrected text: the chat message is the draft, or one paragraph
     of it, give or take the correction."""
@@ -3520,6 +3612,18 @@ def build_parser() -> argparse.ArgumentParser:
                    help="with --edit: the new text may be much longer than the sent one")
     a.add_argument("--force", action="store_true",
                    help="stage a new-chat draft even though its text already went out in some chat")
+    a = sub.add_parser("send", help="off unless WHOSAID_DRAFTS_SEND=1: press Send once on a staged draft, with an "
+                                    "approval record (who, their words, a decision id); at most once per draft")
+    a.add_argument("id")
+    a.add_argument("--approved-by", help="who approved this send")
+    a.add_argument("--approval-words", help="their words, quoted")
+    a.add_argument("--decision-id", help="the decision that approved it (one decision, one draft)")
+    a.add_argument("--approval-file", help="JSON {id, hash, words, by, decision_id, ...} instead of the three flags")
+    a.add_argument("--expect-hash", help="refuse unless the draft's content hash is this")
+    a.add_argument("--dry-run", action="store_true", help="every check, no input dispatched, nothing logged")
+    a.add_argument("--tab")
+    a.add_argument("--cdp-port", type=int)
+    a.add_argument("--ws", help="workspace with the ingested chats (default WHOSAID_WORKSPACE)")
     a = sub.add_parser("edit-sent", help="alias of stage ID --edit (plus --match-file for a chat not ingested)")
     a.add_argument("id")
     a.add_argument("--dry-run", action="store_true")
@@ -3705,6 +3809,13 @@ def main(argv: list[str] | None = None) -> int:
                       + " ".join(shlex.quote(x) for x in r["would_run"]))
             else:
                 print(f"{r['id']}: {r['note']}. {r['stager']}")
+        elif c == "send":
+            r = send(args.id, args.approved_by, args.approval_words, args.decision_id, args.approval_file,
+                     args.expect_hash, args.dry_run, args.tab, args.cdp_port, args.ws)
+            if r.get("error"):
+                print(f"send: {r['error']}", file=sys.stderr)
+            print(json.dumps(r))
+            return int(r["exit"])
         elif c == "stage":
             if not args.all and not args.id:
                 raise DraftsError("need an id or --all")

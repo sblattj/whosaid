@@ -23,6 +23,7 @@ camelCase field names (`inputSchema`, `readOnlyHint`) the spec pins on.
 """
 
 import asyncio
+import os as _os
 import re
 import sys
 from pathlib import Path
@@ -108,6 +109,7 @@ def main() -> None:
         "whosaid_draft_audit",
         "whosaid_draft_sweep",
         "whosaid_draft_stage",
+        "whosaid_draft_send",
         "whosaid_teams_live",
         "whosaid_teams_calendar",
         "whosaid_teams_launch",
@@ -388,7 +390,23 @@ def main() -> None:
     for name in ("whosaid_drafts", "whosaid_draft_stakeholders", "whosaid_draft_stale", "whosaid_draft_audit",
                  "whosaid_draft_sweep"):
         check((dumps[name].get("annotations") or {}).get("readOnlyHint") is True, f"{name} must be read-only")
-    check(not any("send" in n for n in by_name), "no send tool over MCP")
+    # one send tool (#250): destructive, the approval record required, off unless WHOSAID_DRAFTS_SEND=1
+    check([n for n in by_name if "send" in n] == ["whosaid_draft_send"], "one send tool over MCP")
+    sd_ann = dumps["whosaid_draft_send"].get("annotations") or {}
+    check(sd_ann.get("readOnlyHint") is False and sd_ann.get("destructiveHint") is True
+          and sd_ann.get("idempotentHint") is False, f"draft_send annotations: {sd_ann}")
+    check(set(dumps["whosaid_draft_send"]["inputSchema"].get("required") or [])
+          == {"id", "approved_by", "approval_words", "decision_id"},
+          f"draft_send requires the approval record: {dumps['whosaid_draft_send']['inputSchema'].get('required')}")
+    check(all(t in (by_name["whosaid_draft_send"].description or "") for t in ("WHOSAID_DRAFTS_SEND=1", "ONCE", "dry_run")),
+          "draft_send desc: off by default, once, dry_run")
+    _sw = _os.environ.pop("WHOSAID_DRAFTS_SEND", None)
+    try:
+        _off = asyncio.run(mcp_server.whosaid_draft_send("x", "a", "b", "c", dry_run=True))
+    finally:
+        if _sw is not None:
+            _os.environ["WHOSAID_DRAFTS_SEND"] = _sw
+    check(_off.get("ok") is False and "sending is off" in (_off.get("error") or ""), f"draft_send off by default: {_off}")
     check([n for n in by_name if "stage" in n] == ["whosaid_draft_stage"], "one stage tool over MCP")
     st_ann = dumps["whosaid_draft_stage"].get("annotations") or {}
     check(st_ann.get("readOnlyHint") is False and st_ann.get("destructiveHint") is False

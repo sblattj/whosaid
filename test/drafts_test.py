@@ -1499,6 +1499,20 @@ class SentCheckGapsTest(DraftsBase):
     def rows(self, **kw):
         return {r["id"]: r for r in drafts.listing(**kw)}
 
+    def test_list_says_whether_they_replied_since_staging(self):
+        theirs, at = self.staged()
+        self.chat([(at + timedelta(minutes=5), "Test_Person", "any update on the records?")],
+                  when=at + timedelta(minutes=6))
+        mine, at2 = self.staged(to="Second Person", topic="other")
+        self.chat([(at2 + timedelta(minutes=5), "Me_Self", "one more thing")], chat="Second Person",
+                  when=at2 + timedelta(minutes=8))  # its own chat-day folder (one folder per minute)
+        os.environ["WHOSAID_WORKSPACE"] = str(self.ws)
+        rows = self.rows()
+        self.assertIs(rows[theirs]["replied_since_staged"], True, rows[theirs])
+        self.assertIs(rows[mine]["replied_since_staged"], False, rows[mine])
+        os.environ["WHOSAID_WORKSPACE"] = ""
+        self.assertIsNone(self.rows()[theirs]["replied_since_staged"], "no workspace: unknown, not false")
+
     def test_list_marks_an_old_staged_draft_without_a_message_of_yours_as_stale(self):
         quiet, _ = self.staged()
         self.backdate(quiet, 49)

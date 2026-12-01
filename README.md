@@ -495,6 +495,24 @@ whosaid drafts html                             # review page of every open draf
   open drafts with a count of ready ones, previews each message and any attached pages, and has
   **Stage in Teams** and **Stage all ready**. None of them sends: the stager never presses Enter or
   a send button, so you read the message in Teams and send it there.
+- **Sending, explicitly and once (#250).** Off by default: `whosaid drafts send` and the MCP tool
+  `whosaid_draft_send` refuse unless `WHOSAID_DRAFTS_SEND=1` is set where they run. It is a separate
+  module (`lib/drafts_sender.py`); the stager's never-send guarantees are untouched. With the switch
+  on, `drafts send ID --approved-by NAME --approval-words "..." --decision-id DID` (or
+  `--approval-file F`, JSON `{id, hash, words, by, decision_id}`) presses Send once, and refuses,
+  with nothing pressed, unless all of these hold: the draft is staged with its current verified
+  content and passes the gate; the approval record is complete (all three fields non-blank) and its
+  decision id hasn't approved another draft; the draft never had a send attempt; its recorded thread
+  id is a real chat (`19:...@thread.v2`, `19:...@unq.gbl.spaces`, `48:notes`, so a chat not created
+  yet is refused); exactly one visible Teams page has that chat's compose box open (proven by the
+  thread id on its Send button); and the box holds exactly the staged text (whitespace aside), links,
+  mentions and attachment chips. It never opens, raises or types into Teams and never dispatches a
+  key: stage first. Under the outbox lock it appends an `attempt` line (with the approval) to
+  `<drafts dir>/.send-log.jsonl` and fsyncs it, makes one click on Send, waits for the box to empty
+  and the message to show up as yours, logs `sent` (exit 0) or `unconfirmed` (exit 3: check the
+  chat) and marks the draft sent. A draft whose attempt line exists is never sent again, even after a
+  crash. `--dry-run` runs every check, presses nothing and logs nothing. The last stdout line is
+  JSON `{ok, result, sent, id, chat, thread_id, hash, approval, mid, exit}`.
 - **Correcting a message you already sent (#209).** A draft marked sent keeps the id of the
   message it went out as. Write the corrected message (`drafts text`, plus `drafts claims` for
   anything new, such as a link), `drafts verify` it like any draft, then `drafts stage <id> --edit`
@@ -650,8 +668,10 @@ Agents use the same outbox over MCP: `whosaid_draft_new`, `whosaid_draft_write`,
 and `diff`), update and close. `whosaid_draft_close` takes `message` (the `--message` above). `whosaid_draft_verify` takes `voice` and `reason` for the override and
 `recap_days` for a recap reply, and returns `voice_warnings`, `said` (each said claim's resolved
 turns) and `recap` (the per-point turns, also on `ok=false`); `whosaid_drafts(action="lint")` is the read-only lint.
-`whosaid_draft_stage` stages (and with `edit=true` loads a correction into Teams' Edit box); there
-is no send tool.
+`whosaid_draft_stage` stages (and with `edit=true` loads a correction into Teams' Edit box);
+`whosaid_draft_send` (off unless the server runs with `WHOSAID_DRAFTS_SEND=1`) presses Send once on
+a staged draft, only with the user's approval record (`approved_by`, `approval_words`,
+`decision_id`, all required).
 
 ### Enroll from an existing recording
 
@@ -1760,7 +1780,7 @@ Add it to your MCP client config:
 
 ### Tool listing (`WHOSAID_TOOL_PROFILE`)
 
-whosaid registers 47 tools, and their full `tools/list` is about 74 KB (~18k tokens), which a host
+whosaid registers 48 tools, and their full `tools/list` is about 74 KB (~18k tokens), which a host
 that loads tools eagerly pays before doing anything. So by default (issue #222, the same gateway
 shape as cdp-toolkit 3.0) `tools/list` carries only 7: two meta-tools first, then the five tools
 most sessions reduce to.

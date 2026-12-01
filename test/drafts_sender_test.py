@@ -1,0 +1,626 @@
+#!/usr/bin/env python3
+"""Offline tests for lib/drafts_sender.py and `whosaid drafts send` (GitHub issue #250).
+
+Run: uv run --quiet --with websockets python test/drafts_sender_test.py
+
+Every case drives `drafts.send()` (lock, subprocess, the real sender script) against a fake CDP endpoint
+(http /json/version + a websockets server) that keeps a tiny compose-box state keyed on the /*op:NAME*/
+markers and records every Input.* call. Nothing here can reach a real Teams or the real outbox: setUp
+points WHOSAID_DRAFTS_DIR at a temp dir and every send passes the fake's port; both are asserted.
+"""
+
+import http.server
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "lib"))
+import drafts  # noqa: E402
+import drafts_sender as dsend  # noqa: E402
+
+SENDER = str(ROOT / "lib" / "drafts_sender.py")
+REAL_OUTBOX = Path("~/.drafts").expanduser().resolve()
+# never a real Teams app (9333) or browser (9222): the default ports point at a closed one
+os.environ["WHOSAID_TEAMS_CDP_PORT"] = "9"
+os.environ["WHOSAID_CDP_PORT"] = "9"
+os.environ.pop(dsend.SWITCH, None)
+
+OP_RE = re.compile(r"^/\*op:(\w+)\*//\*args:(.*?)\*/")
+TID = "19:abc123def@thread.v2"
+SEND_XY = (900, 900)
+MD = "see [the doc](https://example.com/d) for the **two** records.\n\n- one\n- two\n"
+# what Teams shows in the compose box once the stager typed MD with the mention: innerText, not markdown
+BOX_TEXT = "Ann Lee see the doc for the two records.\none\ntwo"
+OWN_TEXT = "Ann Lee see the doc for the two records.\none\ntwo"
+CLAIMS = {
+    "claims": [{"key": "a", "text": "two records are needed", "kind": "code", "verdict": "confirmed",
+                "evidence": "infra/dns.tf:12"}],
+    "stakeholders": [{"name": "Ann Lee", "speaker": "Ann_Lee", "why": "owns dns", "searched": ["dns records"]}],
+    "docs": [],
+}
+
+
+class FakeTeams:
+    """One fake Teams page: a compose box, its Send button (carrying a thread id), chips, own messages."""
+
+    def __init__(self, tid=TID, text=BOX_TEXT, links=("https://example.com/d",), mentions=("Ann Lee",),
+                 chips=("page.html",), hidden=False, extra_send=False, sends_ok=True, pages=1, url=None):
+        from websockets.sync.server import serve
+        self.tid, self.text, self.links, self.mentions = tid, text, list(links), list(mentions)
+        self.chips, self.hidden, self.extra_send, self.sends_ok = list(chips), hidden, extra_send, sends_ok
+        self.pages = pages
+        self.url = url or "https://teams.cloud.microsoft/v2/"
+        self.own: list[dict] = []
+        self.calls: list[tuple[str, dict]] = []
+        self.inputs: list[tuple[str, dict]] = []
+        self.sent = 0
+        self.srv = serve(self.handler, "127.0.0.1", 0)
+        self.ws_port = self.srv.socket.getsockname()[1]
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        fake = self
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = json.dumps({"webSocketDebuggerUrl": f"ws://127.0.0.1:{fake.ws_port}/devtools/browser/x",
+                                   "Browser": "Chrome/140"}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        self.http = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=self.http.serve_forever, daemon=True).start()
+        self.port = self.http.server_address[1]
+
+    def close(self):
+        self.srv.shutdown()
+        self.http.shutdown()
+        self.http.server_close()
+
+    def handler(self, ws):
+        try:
+            for raw in ws:
+                msg = json.loads(raw)
+                method, params = msg["method"], msg.get("params", {})
+                self.calls.append((method, params))
+                result: dict = {}
+                if method.startswith("Input."):
+                    self.inputs.append((method, params))
+                    if (method == "Input.dispatchMouseEvent" and params.get("type") == "mousePressed"
+                            and (params["x"], params["y"]) == SEND_XY and not self.hidden):
+                        self.press_send()
+                elif method == "Target.getTargets":
+                    result = {"targetInfos": [{"targetId": f"T{i + 1}", "type": "page", "url": self.url,
+                                               "title": "Chat | Ann Lee | Microsoft Teams"} for i in range(self.pages)]}
+                elif method == "Target.attachToTarget":
+                    result = {"sessionId": "S" + params["targetId"][1:]}
+                elif method == "Runtime.evaluate":
+                    result = {"result": {"type": "object", "value": self.evaluate(params["expression"],
+                                                                                    msg.get("sessionId"))}}
+                ws.send(json.dumps({"id": msg["id"], "result": result}))
+        except Exception as e:  # the client hangs up when it is done
+            if "ConnectionClosed" not in type(e).__name__:
+                raise
+
+    def press_send(self):
+        self.sent += 1
+        if self.sends_ok:
+            self.own.append({"text": OWN_TEXT})
+            self.text, self.links, self.mentions, self.chips = "", [], [], []
+
+    def evaluate(self, expr, session):
+        m = OP_RE.match(expr)
+        if not m:
+            raise AssertionError(f"evaluate without an op marker: {expr[:80]}")
+        op, args = m.group(1), json.loads(m.group(2).replace("*\\/", "*/"))
+        first = session in (None, "S1")  # only the first page holds the chat; others have no compose box
+        if op == "send_targets":
+            if not first:
+                return []
+            out = [{"x": SEND_XY[0], "y": SEND_XY[1], "tid": self.tid}]
+            if self.extra_send:
+                out.append({"x": 10, "y": 10, "tid": self.tid})
+            return out
+        if op == "visibility":
+            return "hidden" if self.hidden else "visible"
+        if op == "compose_state":
+            return {"text": self.text, "links": list(self.links), "mentions": list(self.mentions)}
+        if op == "footer_chip_names":
+            return list(self.chips)
+        if op == "title":
+            return "Chat | Ann Lee | Microsoft Teams"
+        if op == "send_hit":
+            return (args["x"], args["y"]) == SEND_XY and args["tid"] == self.tid
+        if op == "own_msgs":
+            return list(self.own)
+        raise AssertionError(f"unexpected op {op}")
+
+    def no_input(self, tc):
+        tc.assertEqual(self.inputs, [], f"input was dispatched: {self.inputs}")
+
+    def one_press(self, tc):
+        tc.assertEqual([p["type"] for _, p in self.inputs], ["mousePressed", "mouseReleased"], self.inputs)
+        tc.assertTrue(all(m == "Input.dispatchMouseEvent" and (p["x"], p["y"]) == SEND_XY for m, p in self.inputs))
+        tc.assertEqual(self.sent, 1)
+
+
+class SendBase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="whosaid-send250-")
+        self.root = Path(self.tmp.name)
+        self.page = self.root / "page.html"
+        self.page.write_text("<html>x</html>")
+        self.env = patch.dict(os.environ, {
+            "WHOSAID_DRAFTS_DIR": str(self.root / "drafts"),
+            "WHOSAID_SESSIONS_DIR": str(self.root / "sessions"),
+            "WHOSAID_DRAFTS_SENDER": f"{sys.executable} {SENDER}",
+            "CLAUDE_CODE_SESSION_ID": "sess-250",
+            "WHOSAID_DRAFTS_NO_HISTORY": "1",
+            "WHOSAID_TEAMS_CACHE": "off",
+            "WHOSAID_WORKSPACE": "",
+            "WHOSAID_SENDER_CONFIRM": "2",
+            dsend.SWITCH: "1",
+        })
+        self.env.start()
+        # the safety rails every case stands on: a temp outbox, never ~/.drafts, and no real port
+        self.assertTrue(str(drafts.root().resolve()).startswith(str(self.root.resolve())), drafts.root())
+        self.assertNotEqual(drafts.root().resolve(), REAL_OUTBOX)
+        self.assertEqual(os.environ["WHOSAID_TEAMS_CDP_PORT"], "9")
+        self.fakes: list[FakeTeams] = []
+
+    def tearDown(self):
+        for f in self.fakes:
+            f.close()
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def fake(self, **kw) -> FakeTeams:
+        f = FakeTeams(**kw)
+        self.fakes.append(f)
+        return f
+
+    def staged(self, tid=TID, to="Ann Lee") -> str:
+        """A draft verified and recorded staged into chat tid, as `drafts stage` leaves it."""
+        r = drafts.new(to, "dns-records", pages=[str(self.page)], mentions=["Ann Lee"])
+        did = r["id"]
+        drafts.write(did, text=MD, claims=CLAIMS["claims"], stakeholders=CLAIMS["stakeholders"], docs=[])
+        v = drafts.verify(did, voice="off", reason="test")
+        self.assertTrue(v.get("verified") or drafts.state(drafts.load(did)) == "verified", v)
+        m = drafts.load(did)
+        m["status"], m["staged_hash"], m["staged_at"] = "staged", drafts.content_hash(m), drafts.now()
+        if tid is not None:
+            m["thread_id"], m["thread_id_source"] = tid, "staged"
+        drafts.save(m)
+        self.assertEqual(drafts.state(m), "staged")
+        return did
+
+    def send(self, fake, did, by="Stephen", words="yes send it", decision="D-1", **kw) -> dict:
+        port = fake.port if fake else 9
+        self.assertNotIn(port, (9222, 9333))
+        return drafts.send(did, approved_by=by, approval_words=words, decision_id=decision, cdp_port=port, **kw)
+
+    def log(self) -> list[dict]:
+        return drafts.send_log()
+
+
+class Refusals(SendBase):
+    def test_switch_off_by_default(self):
+        did = self.staged()
+        f = self.fake()
+        with patch.dict(os.environ, {dsend.SWITCH: ""}):
+            with self.assertRaises(drafts.DraftsError) as cm:
+                self.send(f, did)
+        self.assertIn("sending is off", str(cm.exception))
+        self.assertEqual(f.calls, [])
+        self.assertEqual(self.log(), [])
+
+    def test_sender_script_checks_the_switch_itself(self):
+        did = self.staged()
+        f = self.fake()
+        env = {k: v for k, v in os.environ.items() if k != dsend.SWITCH}
+        env["TEAMS_OUTBOX_LOCK"] = str(self.root)
+        r = subprocess.run([sys.executable, SENDER, did, "--approved-by", "a", "--approval-words", "b",
+                            "--decision-id", "c", "--cdp-port", str(f.port)], capture_output=True, text=True,
+                           env=env, timeout=30)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("sending is off", r.stderr)
+        self.assertEqual(f.calls, [])
+
+    def test_sender_needs_the_outbox_lock(self):
+        did = self.staged()
+        f = self.fake()
+        env = {k: v for k, v in os.environ.items() if k != "TEAMS_OUTBOX_LOCK"}
+        r = subprocess.run([sys.executable, SENDER, did, "--approved-by", "a", "--approval-words", "b",
+                            "--decision-id", "c", "--cdp-port", str(f.port)], capture_output=True, text=True,
+                           env=env, timeout=30)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("TEAMS_OUTBOX_LOCK", r.stderr)
+        self.assertEqual(f.calls, [])
+
+    def test_one_changed_character(self):
+        did = self.staged()
+        f = self.fake(text=BOX_TEXT.replace("two records", "two recordz"))
+        r = self.send(f, did)
+        self.assertEqual(r["exit"], 1, r)
+        self.assertIn("text differs", r["error"])
+        f.no_input(self)
+        self.assertEqual(self.log(), [])
+        self.assertEqual(drafts.state(drafts.load(did)), "staged")
+
+    def test_whitespace_aside_is_the_same(self):
+        did = self.staged()
+        f = self.fake(text="Ann Lee  see the doc for the two records.\n\n one\n two\n")
+        r = self.send(f, did, dry_run=True)
+        self.assertEqual(r["exit"], 0, r)
+        f.no_input(self)
+
+    def test_extra_chip(self):
+        did = self.staged()
+        f = self.fake(chips=("page.html", "old.html"))
+        r = self.send(f, did)
+        self.assertEqual(r["exit"], 1, r)
+        self.assertIn("attachment chips differ", r["error"])
+        f.no_input(self)
+
+    def test_missing_chip(self):
+        did = self.staged()
+        f = self.fake(chips=())
+        r = self.send(f, did)
+        self.assertEqual(r["exit"], 1, r)
+        self.assertIn("attachment chips differ", r["error"])
+        f.no_input(self)
+
+    def test_other_chip_name(self):
+        did = self.staged()
+        f = self.fake(chips=("other.html",))
+        r = self.send(f, did)
+        self.assertEqual(r["exit"], 1, r)
+        self.assertIn("no chip for page.html", r["error"])
+        f.no_input(self)
+
+    def test_changed_link(self):
+        did = self.staged()
+        f = self.fake(links=("https://example.com/other",))
+        r = self.send(f, did)
+        self.assertEqual(r["exit"], 1, r)
+        self.assertIn("links differ", r["error"])
+        f.no_input(self)
+
+    def test_missing_mention(self):
+        did = self.staged()
+        f = self.fake(mentions=(), text=BOX_TEXT)
+        r = self.send(f, did)
+        self.assertEqual(r["exit"], 1, r)
+        self.assertIn("mentions differ", r["error"])
+        f.no_input(self)
+
+    def test_wrong_thread_id(self):
+        did = self.staged()
+        f = self.fake(tid="19:someoneelse@thread.v2")
+        r = self.send(f, did)
+        self.assertEqual(r["exit"], 1, r)
+        self.assertIn("is not the open chat", r["error"])
+        f.no_input(self)
+
+    def test_preview_thread_id(self):
+        for i, tid in enumerate(("19:preview-abc", "new-chat:Ann Lee", "8:orgid:abc", "19:abc@thread.v2x")):
+            with self.subTest(tid=tid):
+                did = self.staged(tid=tid, to=f"Person {i}")
+                f = self.fake(tid=tid)
+                r = self.send(f, did)
+                self.assertEqual(r["exit"], 1, r)
+                self.assertIn("not a real chat id", r["error"])
+                self.assertEqual(f.calls, [], "refused before touching the browser")
+
+    def test_no_thread_id_new_chat(self):
+        did = self.staged(tid=None)
+        f = self.fake()
+        r = self.send(f, did)
+        self.assertEqual(r["exit"], 1, r)
+        self.assertIn("no recorded Teams thread id", r["error"])
+        self.assertEqual(f.calls, [])
+
+    def test_blank_approval_fields(self):
+        did = self.staged()
+        f = self.fake()
+        for kw, want in (({"by": "  "}, "who approved"), ({"words": ""}, "approver's words"),
+                         ({"decision": "\t"}, "decision id")):
+            with self.subTest(kw=kw):
+                r = self.send(f, did, **kw)
+                self.assertEqual(r["exit"], 1, r)
+                self.assertIn(want, r["error"])
+        self.assertEqual(f.calls, [])
+        self.assertEqual(self.log(), [])
+
+    def test_not_staged_with_current_content(self):
+        did = self.staged()
+        (drafts.ddir(did) / "draft.md").write_text(MD + "\nmore\n")
+        f = self.fake()
+        r = self.send(f, did)
+        self.assertEqual(r["exit"], 1, r)
+        self.assertIn("not 'staged'", r["error"])
+        self.assertEqual(f.calls, [])
+
+    def test_expect_hash_mismatch(self):
+        did = self.staged()
+        f = self.fake()
+        r = self.send(f, did, expect_hash="0" * 16)
+        self.assertEqual(r["exit"], 1, r)
+        self.assertIn("the approval is void", r["error"])
+        self.assertEqual(f.calls, [])
+
+    def test_hidden_page(self):
+        did = self.staged()
+        f = self.fake(hidden=True)
+        r = self.send(f, did)
+        self.assertEqual(r["exit"], 1, r)
+        self.assertIn("hidden", r["error"])
+        f.no_input(self)
+        self.assertFalse([m for m, _ in f.calls if m in ("Target.activateTarget", "Page.bringToFront")])
+
+    def test_two_send_controls(self):
+        did = self.staged()
+        f = self.fake(extra_send=True)
+        r = self.send(f, did)
+        self.assertEqual(r["exit"], 1, r)
+        f.no_input(self)
+
+    def test_no_teams_page(self):
+        did = self.staged()
+        f = self.fake(url="https://example.com/")
+        r = self.send(f, did)
+        self.assertEqual(r["exit"], 1, r)
+        self.assertIn("no Teams page", r["error"])
+        f.no_input(self)
+        self.assertFalse([m for m, _ in f.calls if m == "Target.createTarget"])
+
+    def test_second_send_refused(self):
+        did = self.staged()
+        f = self.fake()
+        self.assertEqual(self.send(f, did)["exit"], 0)
+        g = self.fake()
+        m = drafts.load(did)  # even put back to staged by hand, the log still says it went once
+        m["status"] = "staged"
+        drafts.save(m)
+        r = self.send(g, did, decision="D-2")
+        self.assertEqual(r["exit"], 1, r)
+        self.assertIn("already had a send attempt", r["error"])
+        self.assertEqual(g.calls, [])
+
+    def test_crash_after_attempt_line(self):
+        did = self.staged()
+        f = self.fake()
+        log = drafts.root() / ".send-log.jsonl"
+        # the process died right after fsyncing its attempt line: no outcome, maybe a torn line after it
+        log.write_text(json.dumps({"event": "attempt", "id": did, "at": "2026-12-01T00:00:00Z",
+                                   "approval": {"decision_id": "D-0"}}) + "\n" + '{"event": "se')
+        r = self.send(f, did)
+        self.assertEqual(r["exit"], 1, r)
+        self.assertIn("already had a send attempt", r["error"])
+        self.assertIn("never logged", r["error"])
+        self.assertEqual(f.calls, [])
+
+    def test_crash_between_attempt_and_press_is_still_once(self):
+        """A real crash: the sender writes the attempt line, then dies before pressing (a refused press
+        stands in for the kill). The draft can never be sent again."""
+        did = self.staged()
+        f = self.fake()
+        if True:
+            r = subprocess.run(
+                [sys.executable, "-c",
+                 "import os, sys; sys.path.insert(0, sys.argv[1]); import drafts_sender as s\n"
+                 "async def boom(self, x, y): os._exit(9)\n"
+                 "s.SenderCDP.press = boom\n"
+                 "sys.exit(s.main(sys.argv[2:]))",
+                 str(ROOT / "lib"), did, "--approved-by", "a", "--approval-words", "b", "--decision-id", "D-9",
+                 "--cdp-port", str(f.port)],
+                capture_output=True, text=True, timeout=30,
+                env={**os.environ, "TEAMS_OUTBOX_LOCK": str(self.root)})
+        self.assertEqual(r.returncode, 9, r.stderr)
+        f.no_input(self)
+        self.assertEqual([x["event"] for x in self.log()], ["attempt"])
+        g = self.fake()
+        r = self.send(g, did, decision="D-10")
+        self.assertEqual(r["exit"], 1, r)
+        self.assertIn("already had a send attempt", r["error"])
+        self.assertEqual(g.calls, [])
+
+    def test_decision_id_reused_for_another_draft(self):
+        a = self.staged()
+        f = self.fake()
+        self.assertEqual(self.send(f, a, decision="D-7")["exit"], 0)
+        b = self.staged(to="Bob Ray")
+        g = self.fake()
+        r = self.send(g, b, decision="D-7")
+        self.assertEqual(r["exit"], 1, r)
+        self.assertIn("already approved the send of draft", r["error"])
+        self.assertEqual(g.calls, [])
+
+
+class Sends(SendBase):
+    def test_dry_run_dispatches_nothing_and_logs_nothing(self):
+        did = self.staged()
+        f = self.fake()
+        r = self.send(f, did, dry_run=True)
+        self.assertEqual((r["exit"], r["result"], r["sent"]), (0, "dry-run", False), r)
+        f.no_input(self)
+        self.assertEqual(self.log(), [])
+        self.assertFalse((drafts.root() / ".send-log.jsonl").exists())
+        self.assertEqual(drafts.state(drafts.load(did)), "staged")
+        g = self.fake()  # the decision id stays unused: the real send with it goes through
+        self.assertEqual(self.send(g, did)["exit"], 0)
+
+    def test_exactly_one_press_on_send(self):
+        did = self.staged()
+        f = self.fake()
+        r = self.send(f, did)
+        self.assertEqual((r["exit"], r["result"], r["sent"]), (0, "sent", True), r)
+        f.one_press(self)
+        self.assertFalse([m for m, _ in f.calls if m in ("Input.dispatchKeyEvent", "Input.insertText",
+                                                         "Target.createTarget", "Target.activateTarget",
+                                                         "Page.bringToFront", "Page.navigate")])
+        ev = [x["event"] for x in self.log()]
+        self.assertEqual(ev, ["attempt", "sent"])
+        att = self.log()[0]
+        self.assertEqual(att["approval"]["by"], "Stephen")
+        self.assertEqual(att["approval"]["words"], "yes send it")
+        self.assertEqual(att["approval"]["decision_id"], "D-1")
+        self.assertEqual(att["thread_id"], TID)
+        m = drafts.load(did)
+        self.assertEqual(m["status"], "sent")
+        sent = [e for e in m["history"] if e["event"] == "sent"][-1]
+        self.assertEqual(sent["how"], "send")
+        self.assertEqual(sent["approval"]["decision_id"], "D-1")
+        self.assertIn("mid", r)  # tafk reads mid|message_id|messageId from the last line
+
+    def test_attempt_line_is_on_disk_before_the_press(self):
+        did = self.staged()
+        f = self.fake()
+        seen = {}
+        orig = f.press_send
+
+        def press():
+            seen["log"] = (drafts.root() / ".send-log.jsonl").read_text()
+            orig()
+        f.press_send = press
+        self.assertEqual(self.send(f, did)["exit"], 0)
+        self.assertIn('"event": "attempt"', seen["log"])
+        self.assertNotIn('"event": "sent"', seen["log"])
+
+    def test_unconfirmed(self):
+        did = self.staged()
+        f = self.fake(sends_ok=False)
+        with patch.dict(os.environ, {"WHOSAID_SENDER_CONFIRM": "0.3"}):
+            r = self.send(f, did)
+        self.assertEqual((r["exit"], r["result"], r["sent"]), (3, "unconfirmed", False), r)
+        f.one_press(self)
+        self.assertEqual([x["event"] for x in self.log()], ["attempt", "unconfirmed"])
+        m = drafts.load(did)
+        self.assertEqual(m["status"], "sent")
+        self.assertEqual([e for e in m["history"] if e["event"] == "sent"][-1]["how"], "send-unconfirmed")
+
+    def test_approval_file(self):
+        did = self.staged()
+        h = drafts.content_hash(drafts.load(did))
+        good = self.root / "ok.json"
+        good.write_text(json.dumps({"id": did, "hash": h, "words": "send it", "by": "Stephen", "decision_id": "D-5",
+                                    "at": "2026-12-01T00:00:00Z", "approval": "extra field from the kit"}))
+        bad_hash = self.root / "bad.json"
+        bad_hash.write_text(json.dumps({"id": did, "hash": "f" * 16, "words": "w", "by": "b", "decision_id": "D-6"}))
+        bad_id = self.root / "badid.json"
+        bad_id.write_text(json.dumps({"id": "other", "hash": h, "words": "w", "by": "b", "decision_id": "D-6"}))
+        f = self.fake()
+        for p, want in ((bad_hash, "the approval is void"), (bad_id, "the approval is for draft other")):
+            with self.subTest(p=p.name):
+                r = drafts.send(did, approval_file=str(p), cdp_port=f.port)
+                self.assertEqual(r["exit"], 1, r)
+                self.assertIn(want, r["error"])
+        self.assertEqual(f.calls, [])
+        r = drafts.send(did, approval_file=str(good), cdp_port=f.port)
+        self.assertEqual(r["exit"], 0, r)
+        f.one_press(self)
+        self.assertEqual(self.log()[0]["approval"]["decision_id"], "D-5")
+
+    def test_cli_last_line_is_json(self):
+        did = self.staged()
+        f = self.fake()
+        r = subprocess.run([sys.executable, str(ROOT / "lib" / "drafts.py"), "send", did, "--approved-by", "S",
+                            "--approval-words", "go", "--decision-id", "D-11", "--cdp-port", str(f.port),
+                            "--dry-run"], capture_output=True, text=True, timeout=60, env=dict(os.environ))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual(out["result"], "dry-run")
+        f.no_input(self)
+
+    def test_summary_carries_what_an_approval_binds_to(self):
+        did = self.staged()
+        s = drafts.summary(drafts.load(did))
+        self.assertEqual(s["content_hash"], drafts.content_hash(drafts.load(did)))
+        self.assertEqual(s["staged_hash"], s["content_hash"])
+        self.assertEqual(s["thread_id"], TID)
+        self.assertTrue(s["staged_at"])
+
+
+class ChokePoint(unittest.TestCase):
+    """SenderCDP refuses every input but the one armed press, before anything leaves the process."""
+
+    class WS:
+        def __init__(self):
+            self.out = []
+
+        async def send(self, raw):
+            self.out.append(json.loads(raw))
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            import asyncio
+            await asyncio.sleep(3600)
+
+    def run_async(self, coro_fn):
+        import asyncio
+
+        async def go():
+            ws = self.WS()
+            c = dsend.SenderCDP(ws)
+            try:
+                return await coro_fn(c), ws
+            finally:
+                c.reader.cancel()
+        return asyncio.run(go())
+
+    def test_refuses_keys_text_and_unarmed_mouse(self):
+        for method, params in (("Input.dispatchKeyEvent", {"type": "keyDown", "key": "a"}),
+                               ("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Enter"}),
+                               ("Input.insertText", {"text": "hi"}),
+                               ("Input.dispatchMouseEvent", {"type": "mousePressed", "x": 1, "y": 1}),
+                               ("Target.createTarget", {"url": "https://teams.microsoft.com/"}),
+                               ("Target.activateTarget", {"targetId": "T1"}),
+                               ("Page.navigate", {"url": "https://x"})):
+            with self.subTest(method=method, params=params):
+                async def call(c):
+                    with self.assertRaises(dsend.ds.StagerError):
+                        await c.send(method, params)
+                _, ws = self.run_async(call)
+                self.assertEqual(ws.out, [])
+
+    def test_second_press_refused(self):
+        async def twice(c):
+            c.send_orig = None
+            # press() arms exactly two mouse events; answer them without a browser
+            async def fake_send(method, params=None, session=None):
+                if method == "Input.dispatchMouseEvent":
+                    if c.armed <= 0:
+                        raise dsend.ds.StagerError("unarmed")
+                    c.armed -= 1
+                return {}
+            c.s = lambda m, p=None: fake_send(m, p)
+            await c.press(5, 5)
+            with self.assertRaises(dsend.ds.StagerError):
+                await c.press(5, 5)
+            return c.armed
+        armed, _ = self.run_async(twice)
+        self.assertEqual(armed, 0)
+
+
+class StagerUntouched(unittest.TestCase):
+    def test_stager_still_refuses_send(self):
+        import drafts_stager as ds
+        self.assertTrue(ds.SEND_GUARD)
+        self.assertNotIn("drafts_sender", Path(ds.__file__).read_text())
+
+
+if __name__ == "__main__":
+    unittest.main()
