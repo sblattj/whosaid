@@ -13,7 +13,7 @@ All notable changes to whosaid are documented here. This project adheres to
 - A `19:preview-` thread id a stage once stored as a draft's chat is no longer reused for other drafts to the same people, and `drafts new --thread-id` refuses one.
 
 ### Added
-- `whosaid drafts new --group-name NAME` (MCP `whosaid_draft_new(group_name=...)`, stager `--group-name`): start a new group chat with that name even when these people already have one, through Teams' **Add group name** in the new message. It needs two or more people, and the stager stops before typing if Teams still shows an existing chat.
+- `whosaid drafts new --group-name NAME` (MCP `whosaid_draft_new(group_name=...)`, stager `--group-name`): stage into a new, named group chat even when these people already have one, through Teams' **Add group name** in the new message (Teams shows a blank new chat; the group itself is made when you send, which the stager never does). It needs two or more people, and the stager stops before typing if Teams still shows an existing chat.
 
 ## [1.56.3] - 2026-12-01
 
