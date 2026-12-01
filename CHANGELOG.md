@@ -6,6 +6,14 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.58.1] - 2026-12-01
+
+### Fixed
+- `whosaid drafts send` / `whosaid_draft_send` now refuse approval words that don't plainly say send (#250): a bare option letter or decision answer ("A", "901a"), a yes, or a hedged or negated phrase ("don't send", "send if it looks fine", "wait, then send") is not a send for that draft. Nothing is pressed or logged.
+
+### Added
+- `test/drafts_sender_dom_test.py`: the sender's own JavaScript (Send targets, compose state, hit test, confirm) runs against the jsdom fixture after a real stage: a dry run dispatches nothing, a send is one mouse press at the Send button's centre and confirms, and a changed character, another chat or a changed link refuses.
+
 ## [1.58.0] - 2026-12-01
 
 ### Added
