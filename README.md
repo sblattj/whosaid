@@ -404,9 +404,12 @@ When several AI agents draft chat messages for you, they fight over the one brow
 lose track of which session wrote which draft, and a draft goes stale as the work moves.
 `whosaid drafts` keeps them offline until you stage them, one folder per draft under
 `~/.drafts/<id>/` (`WHOSAID_DRAFTS_DIR` overrides): `draft.md`, `claims.json` and `draft.json`.
+A draft is the plain message by default. Attaching a page (`--page` on `new`, `drafts attach`) is
+opt-in, for content that really needs one (a design, a long list of values or steps); a draft with
+no page verifies and stages the same way.
 
 ```bash
-whosaid drafts new --to "Test Person" --topic "dns records" --page ~/pages/dns-plan.html
+whosaid drafts new --to "Test Person" --topic "dns records"   # --page /abs/page.html: opt-in, see below
 whosaid drafts stakeholders ~/meetings --topic "dns records" --repo ~/code/infra --path dns/
 whosaid drafts claims <id> --file claims.json --ws ~/meetings   # claims, stakeholders, docs; prints said turns
 whosaid drafts text <id> --file draft.md
@@ -489,7 +492,7 @@ whosaid drafts html                             # review page of every open draf
 - **Staging from an agent or the app.** The MCP tool `whosaid_draft_stage` (id, or `all` with an
   optional `queue`, `dry_run`, `replace`) runs the same `stage`, so an agent can stage a draft when
   you ask instead of handing you the command. The app's **Drafts** page (sidebar, Outbox) lists the
-  open drafts with a count of ready ones, previews each message and its attached pages, and has
+  open drafts with a count of ready ones, previews each message and any attached pages, and has
   **Stage in Teams** and **Stage all ready**. None of them sends: the stager never presses Enter or
   a send button, so you read the message in Teams and send it there.
 - **Correcting a message you already sent (#209).** A draft marked sent keeps the id of the

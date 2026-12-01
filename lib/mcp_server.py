@@ -3547,7 +3547,7 @@ _DESC_DRAFT_NEW = (
     "overrides) instead of typing into a chat app. Records the agent session that is writing it "
     "(Claude Code session id, name, cwd and a resume command), so the user knows which session to "
     "go back to. to = the recipient exactly as the chat list shows the name. pages = absolute paths "
-    "of pages to attach. mentions = names to @mention when staged. One open draft per recipient: if "
+    "of pages to attach (opt-in, off by default: most drafts are the plain message). mentions = names to @mention when staged. One open draft per recipient: if "
     "the recipient already has one, you join it (joined=true, same id, you become a contributor who "
     "may write it, and your text becomes a new revision); read it with whosaid_drafts(action='show') "
     "and merge your points in. separate=true still joins unless whosaid.toml sets [drafts] always_merge = false "
@@ -3614,7 +3614,7 @@ _DESC_DRAFTS = (
 _DESC_DRAFT_STAGE = (
     "Stage a verified outbox draft (id) into its Teams chat (the Teams web app in the Chromium browser on "
     "the CDP port; tries the Teams app port (WHOSAID_TEAMS_CDP_PORT, default 9333) first, then the browser port (WHOSAID_CDP_PORT, default 9222); an explicit port skips the probe): opens the chat with the recipient, pastes the "
-    "message as rich text, adds the @mentions, attaches the pages and focuses the tab. It NEVER sends: "
+    "message as rich text, adds the @mentions, attaches any pages and focuses the tab. It NEVER sends: "
     "it refuses any Enter key and any click on a send control, so the user reads it in Teams "
     "and presses send; an Enter or Send in Teams while it types sends a half-built message, and the error "
     "'compose box emptied mid-stage' means check the chat and do not stage it again. Same gates as `whosaid drafts stage ID`: takes the outbox lock, refuses a "

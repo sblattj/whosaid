@@ -168,7 +168,7 @@ struct DraftDetail: View {
         }
         .buttonStyle(.borderedProminent)
         .disabled(!row.stageable || model.staging != nil)
-        .help("Paste this message and its pages into the Teams chat and focus it. You press send in Teams.")
+        .help("Paste this message and any attached pages into the Teams chat and focus it. You press send in Teams.")
       }
       if let out = model.stageOutcome[row.id] { OutcomeLines(outcome: out) }
       if !row.gate.isEmpty {

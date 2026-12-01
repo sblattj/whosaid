@@ -298,6 +298,39 @@ class OutboxTest(DraftsBase):
         self.assertIn("--replace", self.stager_calls()[-1]["argv"])
         self.assertIn("--only-these-attachments", self.stager_calls()[-1]["argv"])
 
+    def test_a_draft_without_a_page_verifies_and_stages_with_no_attach(self):
+        """#251: a page is opt-in. A plain message verifies and stages with no --attach, and nothing is sent."""
+        did = drafts.new("Test Person", "dns records")["id"]
+        self.assertEqual(drafts.load(did)["pages"], [])
+        drafts.write(did, text="we need two DNS records, where do ops tickets like this go?", **GOOD_CLAIMS)
+        self.assertEqual(drafts.verify(did)["confirmed"], 2)
+        self.assertEqual(drafts.state(drafts.load(did)), "verified")
+        self.assertEqual(len(drafts.stage([did], dry_run=True)["would_run"]), 1)
+        self.assertEqual(self.stager_calls(), [], "a dry run runs no stager")
+        r = drafts.stage([did])
+        self.assertEqual([s["id"] for s in r["staged"]], [did])
+        call = self.stager_calls()[-1]
+        self.assertEqual(call["argv"][:2], ["--chat", "Test Person"])
+        self.assertNotIn("--attach", call["argv"])
+        self.assertEqual(drafts.state(drafts.load(did)), "staged")
+        self.assertNotEqual(drafts.load(did)["status"], "sent", "staging never sends")
+
+    def test_detaching_the_only_page_restages_without_attach_and_clears_the_old_chip(self):
+        """#251: dropping the page from a staged draft restages with --only-these-attachments and no --attach,
+        so the stager removes the page chip it put in the compose box."""
+        did = self.ready()
+        drafts.stage([did])
+        self.assertIn("--attach", self.stager_calls()[-1]["argv"])
+        drafts.write(did, remove_pages=[str(self.page)])
+        self.assertEqual(drafts.load(did)["pages"], [])
+        drafts.verify(did)
+        self.assertEqual(drafts.state(drafts.load(did)), "verified, changed since staged")
+        drafts.stage([did])
+        argv = self.stager_calls()[-1]["argv"]
+        self.assertNotIn("--attach", argv)
+        self.assertIn("--replace", argv)
+        self.assertIn("--only-these-attachments", argv)
+
     def test_supersedes_marks_old_and_replaces(self):
         old = self.ready()
         drafts.stage([old])
