@@ -205,7 +205,7 @@ class SendBase(unittest.TestCase):
         self.assertEqual(drafts.state(m), "staged")
         return did
 
-    def send(self, fake, did, by="Stephen", words="yes send it", decision="D-1", **kw) -> dict:
+    def send(self, fake, did, by="Test Approver", words="yes send it", decision="D-1", **kw) -> dict:
         port = fake.port if fake else 9
         self.assertNotIn(port, (9222, 9333))
         return drafts.send(did, approved_by=by, approval_words=words, decision_id=decision, cdp_port=port, **kw)
@@ -473,7 +473,7 @@ class Sends(SendBase):
         ev = [x["event"] for x in self.log()]
         self.assertEqual(ev, ["attempt", "sent"])
         att = self.log()[0]
-        self.assertEqual(att["approval"]["by"], "Stephen")
+        self.assertEqual(att["approval"]["by"], "Test Approver")
         self.assertEqual(att["approval"]["words"], "yes send it")
         self.assertEqual(att["approval"]["decision_id"], "D-1")
         self.assertEqual(att["thread_id"], TID)
@@ -514,7 +514,7 @@ class Sends(SendBase):
         did = self.staged()
         h = drafts.content_hash(drafts.load(did))
         good = self.root / "ok.json"
-        good.write_text(json.dumps({"id": did, "hash": h, "words": "send it", "by": "Stephen", "decision_id": "D-5",
+        good.write_text(json.dumps({"id": did, "hash": h, "words": "send it", "by": "Test Approver", "decision_id": "D-5",
                                     "at": "2026-12-01T00:00:00Z", "approval": "extra field from the kit"}))
         bad_hash = self.root / "bad.json"
         bad_hash.write_text(json.dumps({"id": did, "hash": "f" * 16, "words": "w", "by": "b", "decision_id": "D-6"}))
