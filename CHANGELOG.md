@@ -6,6 +6,8 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.56.3] - 2026-12-01
+
 ### Changed
 - Drafts: an attached page is opt-in and off by default (#251). A draft is the plain message; `--page` / `drafts attach` add a page only for content that really needs one (a design, a long list of values or steps). The README example, the app's Stage tooltip and the `whosaid_draft_new` / `whosaid_draft_stage` MCP descriptions no longer read as if every draft carries a page. No change to verify or the stager: tests now cover a page-less draft that verifies and stages with no `--attach` (nothing sent), and a restage after detaching the only page that clears the old chip.
 
