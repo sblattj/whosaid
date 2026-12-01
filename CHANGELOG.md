@@ -6,6 +6,11 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.56.2] - 2026-11-30
+
+### Fixed
+- Staging a draft with a video attachment (`.mp4`) failed with "attachment chip for <file> never showed up in the compose box" although every file had uploaded. The Teams desktop app renders a video upload as `file-preview-root > [data-tid="file-chiclet-<name>"]` under the file well, which the chip lookup had no pattern for, so only the document cards counted. Video cards now count as chips, and their `file-chiclet-close` button is a remove control, so `--replace` clears them too (#249).
+
 ## [1.56.1] - 2026-11-30
 
 ### Fixed
