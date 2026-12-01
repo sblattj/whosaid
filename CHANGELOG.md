@@ -6,6 +6,12 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Fixed
+- `whosaid live serve --serve-only` no longer runs forever after the call. It used to sleep in a loop that ignored `--once` and `--max-hours`. Now it stops at the first of: the call it watched ends; no session written for `--idle-min` minutes (new, default 20, `0` = off), which also covers a crashed capture that never marked its session ended; `--max-hours`. `--keep-serving` keeps the old after-the-call behavior, with idle and max-hours still applied. Behavior change: an existing serve-only setup that stayed up across several calls now needs `--keep-serving --idle-min 0` (#247).
+
+### Added
+- `whosaid live serve --funnel 443|8443|10000`: turns Tailscale Funnel on for the serve and off again on every exit (call ended, idle, max-hours, Ctrl-C, SIGTERM, SIGHUP, an error). Each Funnel run gets a new token, printed on stdout (`--keep-token` reuses the file). It needs the loopback bind and implies `--once`. `whosaid live funnel-guard` turns Funnel off when the serve that opened it is gone (kill -9, crash), and `contrib/live-funnel-guard` runs it from launchd. `WHOSAID_TAILSCALE` picks the binary (#247).
+
 ## [1.55.0] - 2026-11-27
 
 ### Changed
