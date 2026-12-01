@@ -167,9 +167,16 @@ ATTACH_SEL = '[data-tid=sendMessageCommands-FilePicker],[data-tid=newMessageComm
 # One attachment chip, and its remove control inside it. Only ever queried INSIDE the compose root.
 # PROVEN on real Teams (2026-11-06): each chip is a role=group (aria-label = file name) directly under
 # data-tid=file-well; its remove control is button[aria-label="Remove attachment"]. The rest are UNVERIFIED guesses.
+# PROVEN in the Teams desktop app (2026-12-01, #249): a video upload is not a direct child of the file well
+# but [data-tid="file-well"] > [data-tid="file-preview-root"] > [data-tid="file-chiclet-<file name>"] (role=group,
+# aria-label "100 % uploaded of <name>. 1 of 3 file attachments"), and its remove control is an unlabeled
+# button[data-tid="file-chiclet-close"]. Without it a draft with an mp4 failed with "chip never showed up".
 CHIP_PROVEN = '[data-tid="file-well"] > [role="group"]'
-CHIP_SEL = CHIP_PROVEN + ',[data-tid*="attachment" i],[data-tid*="file-card" i],[data-tid*="file-chip" i]'
-CHIP_REMOVE_SEL = 'button[aria-label^="Remove" i],button[aria-label^="Dismiss" i],[data-tid*="remove" i]'
+CHIP_VIDEO = '[data-tid^="file-chiclet-"]:not([data-tid="file-chiclet-close"])'
+CHIP_SEL = (CHIP_PROVEN + ',' + CHIP_VIDEO +
+            ',[data-tid*="attachment" i],[data-tid*="file-card" i],[data-tid*="file-chip" i]')
+CHIP_REMOVE_SEL = ('button[aria-label^="Remove" i],button[aria-label^="Dismiss" i],[data-tid*="remove" i],'
+                   '[data-tid="file-chiclet-close"]')
 # Your own sent messages, the "More options" control on one, and the Edit menu item (UNVERIFIED:
 # Teams web renders own messages with Fluent's ChatMyMessage; the toolbar shows on hover).
 OWN_MSG_SEL = '.fui-ChatMyMessage,[data-tid="chat-pane-message"][data-is-mine="true"]'

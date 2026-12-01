@@ -456,5 +456,56 @@ class RailMoreMarkup(unittest.TestCase):
         self.assertFalse(out[0]["page"])
 
 
+@unittest.skipIf(WHY_NOT and not os.environ.get("WHOSAID_REQUIRE_DOM_TEST"), WHY_NOT or "")
+class VideoChipMarkup(unittest.TestCase):
+    """#249: a video upload renders as file-preview-root > file-chiclet-<name> under the file well (Teams desktop
+    probe 2026-12-01), not as a direct role=group child. The chip lookup has to count it, or staging a draft
+    with an mp4 fails with "chip never showed up" although the file is attached."""
+
+    WELL = ('<div data-tid="file-well">'
+            '<div data-tid="file-preview-root"><div data-tid="file-chiclet-clip-a.mp4" role="group" '
+            'aria-label="100 % uploaded of clip-a.mp4. 1 of 3 file attachments"><span><span>clip-a.mp4</span></span>'
+            '<button></button><button data-tid="file-chiclet-close"></button></div></div>'
+            '<div data-tid="file-preview-root"><div data-tid="file-chiclet-clip-b.mp4" role="group" '
+            'aria-label="100 % uploaded of clip-b.mp4. 2 of 3 file attachments"><span><span>clip-b.mp4</span></span>'
+            '<button></button><button data-tid="file-chiclet-close"></button></div></div>'
+            '<div role="group" aria-label="page.html"><span>page.html</span>'
+            '<button aria-label="Remove attachment"></button></div></div>')
+    COMPOSE = ('<div id="compose"><div data-tid="ckeditor" contenteditable="true" role="textbox"></div>' + WELL +
+               '<button data-tid="sendMessageCommands-FilePicker" aria-label="Attach files"></button></div>')
+
+    def probe(self, name, body):
+        sys.path.insert(0, str(ROOT / "lib"))
+        import drafts_stager as ds
+        js = ("const {JSDOM}=require('jsdom');const d=new JSDOM(process.argv.at(-1));"
+              "global.document=d.window.document;global.getSelection=()=>d.window.getSelection();"
+              "Object.defineProperty(d.window.HTMLElement.prototype,'innerText',{get(){return this.textContent}});"
+              "d.window.Element.prototype.getBoundingClientRect=function(){return {x:1,y:1,width:10,height:10}};"
+              "console.log(JSON.stringify(" + ds.op(name, body) + "))")
+        r = subprocess.run(["bun", "-e", js, self.COMPOSE], capture_output=True, text=True, timeout=60,
+                           env={**os.environ, "NODE_PATH": str(JSDOM_DIR / "node_modules")})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout), ds
+
+    def test_video_cards_count_as_chips_next_to_a_document_card(self):
+        names, ds = self.probe("root_chip_names", self._js("JS_ROOT_CHIP_NAMES"))
+        self.assertEqual(len(names), 3, names)  # the close button inside a video card is not a fourth chip
+        self.assertEqual(ds.unmatched(["/x/clip-a.mp4", "/x/clip-b.mp4", "/x/page.html"], names), [])
+
+    def test_the_footer_lookup_counts_them_too(self):
+        names, _ = self.probe("footer_chip_names", self._js("JS_FOOTER_CHIP_NAMES"))
+        self.assertEqual(len(names), 3, names)
+
+    def test_each_video_card_has_a_remove_control_for_replace(self):
+        xy, _ = self.probe("root_chip_removers", self._js("JS_ROOT_CHIP_REMOVERS"))
+        self.assertEqual(len(xy), 3, xy)
+
+    @staticmethod
+    def _js(attr):
+        sys.path.insert(0, str(ROOT / "lib"))
+        import drafts_stager as ds
+        return getattr(ds, attr)
+
+
 if __name__ == "__main__":
     unittest.main()
