@@ -76,6 +76,18 @@ def pick_subset(truth, salt=""):
     return sorted(ranked[:k])
 
 
+def enrolled_clip_path(clip, meeting_dir, pool_root):
+    """A truth.json enrolled_clip on disk: meeting-relative (realistic.py, enroll/<voice>.wav), else
+    pool-relative (build.py). An absolute path from an older realistic.py build pointed into the
+    <set>.tmp dir the build was renamed from, so it falls back to the meeting's enroll/ copy (#248)."""
+    if os.path.isabs(clip):
+        if os.path.exists(clip):
+            return clip
+        clip = os.path.join("enroll", os.path.basename(clip))
+    local = os.path.join(meeting_dir, clip)
+    return local if os.path.exists(local) else os.path.join(pool_root, clip)
+
+
 def run_one(whosaid, mdir, truth, mode, work, pool_root, extra=(), salt=""):
     mid = truth["id"]
     odir = os.path.join(work, mid, mode)
@@ -88,7 +100,7 @@ def run_one(whosaid, mdir, truth, mode, work, pool_root, extra=(), salt=""):
         enrolled = [s["name"] for s in truth["speakers"]] if mode == "refs" else pick_subset(truth, salt)
         for s in truth["speakers"]:
             if s["name"] in enrolled:
-                shutil.copyfile(os.path.join(pool_root, s["enrolled_clip"]),
+                shutil.copyfile(enrolled_clip_path(s["enrolled_clip"], os.path.join(mdir, mid), pool_root),
                                 os.path.join(refs, s["name"] + ".wav"))
     base = "%s_%s" % (mid, mode)
     audio = os.path.join(mdir, mid, "audio.wav")

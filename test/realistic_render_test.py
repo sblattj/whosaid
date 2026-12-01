@@ -95,6 +95,7 @@ sys.modules["channel"] = fake_channel
 sys.modules["realistic_plan"] = fake_plan
 sys.path.insert(0, str(HERE))
 import realistic  # noqa: E402
+import run as run_eval  # noqa: E402
 
 check(realistic.channel is fake_channel and realistic.realistic_plan is fake_plan, "fakes in use")
 
@@ -212,11 +213,12 @@ with tempfile.TemporaryDirectory() as td:
               "device switches only on later epochs")
         if s["channel"] == "local":
             check(not s["device_switch_epochs"] and not s["enroll_device_switch"], "local voice never switches")
-        check(os.path.isabs(s["enrolled_clip"]) and os.path.exists(s["enrolled_clip"]),
-              "enrolled_clip is an existing absolute path")
-        # run.py: os.path.join(pool_root, abs) must be unchanged
-        check(os.path.join("/some/other/root", s["enrolled_clip"]) == s["enrolled_clip"],
-              "join(pool_root, abs) keeps abs")
+        # meeting-relative, so truth.json carries no build path (#248)
+        check(s["enrolled_clip"] == "enroll/%s.wav" % s["voice"], "enrolled_clip is meeting-relative")
+        check(os.path.exists(mdir / s["enrolled_clip"]), "enrolled_clip exists in the meeting dir")
+        # run.py finds it in the meeting dir, not the pool
+        check(run_eval.enrolled_clip_path(s["enrolled_clip"], str(mdir), "/some/other/root")
+              == str(mdir / s["enrolled_clip"]), "run.py resolves the clip to the meeting's enroll/")
     names = {s["name"] for s in truth["speakers"]}
     starts = [t["start"] for t in truth["turns"]]
     check(starts == sorted(starts), "turns sorted by start")

@@ -307,9 +307,9 @@ def render_meeting(plan, voices, bank, pool_root, out_dir, clips=None, switch_p=
         if prof.get("device_switch"):
             enroll_switched.add(vid)
         e = to_i16(channel.aac_roundtrip(to_i16(channel.apply(raw, prof)), 64))
-        p = os.path.abspath(os.path.join(mdir, "enroll", vid + ".wav"))
-        write_wav(p, e)
-        enroll_paths[vid] = p
+        rel = os.path.join("enroll", vid + ".wav")  # meeting-relative: no build path in truth.json (#248)
+        write_wav(os.path.join(mdir, rel), e)
+        enroll_paths[vid] = rel
 
     names = {sp["voice"]: sp["name"] for sp in plan["speakers"]}
     turns = []

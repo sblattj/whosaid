@@ -134,18 +134,37 @@ def build_corpus(state, pool):
         if p.returncode != 0:
             raise CannotRun("building the %s set failed: %s" % (s["set"], (p.stderr or p.stdout)[-400:]))
         os.replace(tmp, out)
+    fp, meetings = corpus_fingerprint(root)
+    return root, pool_fp, fp, meetings
+
+
+def canonical_truth(truth):
+    """truth.json with every enrolled_clip in its build-path-free form: an absolute path (an older
+    realistic.py wrote one, under whatever --state the corpus was built in) becomes the
+    meeting-relative enroll/<file>. Pool-relative paths (build.py) are already path-free (#248)."""
+    t = json.loads(json.dumps(truth))
+    for sp in t.get("speakers", []):
+        c = sp.get("enrolled_clip")
+        if isinstance(c, str) and os.path.isabs(c):
+            sp["enrolled_clip"] = "enroll/" + os.path.basename(c)
+    return t
+
+
+def corpus_fingerprint(root):
+    """One hash over every meeting's canonical truth and audio size, in SETS order. It depends only
+    on the corpus, never on the directory it was built in (#248)."""
     meetings, h = [], hashlib.sha256()
     for s in SETS:
         with open(os.path.join(root, s["set"], "index.json")) as f:
             idx = json.load(f)
         for e in idx["meetings"]:
             d = os.path.join(root, s["set"], e["id"])
-            with open(os.path.join(d, "truth.json"), "rb") as f:
-                raw = f.read()
-            h.update(raw)
+            with open(os.path.join(d, "truth.json")) as f:
+                truth = json.load(f)
+            h.update(json.dumps(canonical_truth(truth), sort_keys=True, separators=(",", ":")).encode())
             h.update(str(os.path.getsize(os.path.join(d, "audio.wav"))).encode())
-            meetings.append({"id": e["id"], "set": s["set"], "dir": d, "truth": json.loads(raw)})
-    return root, pool_fp, h.hexdigest(), meetings
+            meetings.append({"id": e["id"], "set": s["set"], "dir": d, "truth": truth})
+    return h.hexdigest(), meetings
 
 
 def known_voices(pool):
