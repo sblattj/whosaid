@@ -176,6 +176,11 @@ It keeps the old file's `rules` (edit tolerances there) and records the pool and
 fingerprints, so a machine with a different pool exits 2 instead of comparing unlike corpora.
 A different pool needs its own baseline from the last release.
 
+The corpus fingerprint hashes each meeting's `truth.json` in a canonical form (sorted keys,
+`enrolled_clip` meeting-relative) plus its audio size, so the same pool and `SETS` give the same
+fingerprint under any `--state` directory. Corpora built before v1.56.1 wrote absolute blend
+`enrolled_clip` paths; they hash the same as a fresh build and need no rebuild (#248).
+
 ## Meeting format
 
 `<meetings>/<id>/audio.wav` is 16 kHz mono 16-bit PCM. `<meetings>/<id>/truth.json` looks like
