@@ -324,15 +324,205 @@ def cmd_token(a: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_serve_only(a: argparse.Namespace) -> int:
+# ---------------------------------------------------------------- stopping (#247)
+
+def newest_state(into: Path) -> tuple[str, bool, float] | None:
+    """The newest session: (stem, ended, last write time), or None."""
+    for jl in reversed(live.sessions(into)):
+        try:
+            mtime = jl.stat().st_mtime
+            meta, _ = live.read_entries(jl)
+        except (OSError, ValueError):
+            continue
+        return jl.stem, bool(meta.get("ended")), mtime
+    return None
+
+
+def watch(into: Path, *, idle_s: float = 0.0, max_s: float = 12 * 3600, until_ended: bool = True,
+          stop=lambda: False, poll: float = 2.0, first="now", t0: float | None = None) -> str:
+    """Block while serve-only should keep serving; returns why it stopped: "ended" (the call it
+    watched ended), "idle" (no session written for idle_s, counted from the later of now and the
+    newest write, so a crashed session that never got `ended` cannot keep it up), "max-hours"
+    or "stopped" (a signal). A session already ended when serve starts is the last call, not
+    this one: only a session seen live, or one that appeared after the start, ends the run.
+    first / t0: the newest session and the time when serve started (default: now)."""
+    t0 = time.time() if t0 is None else t0
+    deadline = time.monotonic() + max_s
+    if first == "now":
+        first = newest_state(into)
+    start_stem = first[0] if first else None
+    watched = start_stem if first and not first[1] else None  # live at start: this run's call
+    last = t0
+    while True:
+        if stop():
+            return "stopped"
+        if time.monotonic() >= deadline:
+            return "max-hours"
+        cur = newest_state(into)
+        if cur:
+            stem, ended, mtime = cur
+            last = max(last, mtime)
+            if not ended:
+                watched = stem
+            elif until_ended and (stem == watched or stem != start_stem):
+                return "ended"
+        if idle_s > 0 and time.time() - last >= idle_s:
+            return "idle"
+        time.sleep(poll)
+
+
+# ---------------------------------------------------------------- Tailscale Funnel (#247)
+
+FUNNEL_PORTS = (443, 8443, 10000)
+TAILSCALE_APP = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+
+
+def funnel_state_path() -> Path:
+    return Path(os.environ.get("WHOSAID_LIVE_FUNNEL_STATE")
+                or Path.home() / ".config" / "whosaid" / "live-funnel.json").expanduser()
+
+
+def tailscale_bin() -> str:
+    import shutil
+    return os.environ.get("WHOSAID_TAILSCALE") or shutil.which("tailscale") or TAILSCALE_APP
+
+
+def tailscale(*args: str) -> bool:
+    import subprocess
+    cmd = [tailscale_bin(), "funnel", *args]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as err:
+        log(f"funnel: {' '.join(cmd[1:])}: {err}")
+        return False
+    if r.returncode != 0:
+        log(f"funnel: {' '.join(cmd[1:])} exited {r.returncode}: {(r.stderr or r.stdout).strip()[:300]}")
+    return r.returncode == 0
+
+
+def funnel_on(https_port: int, local_port: int) -> bool:
+    """Write the state file first, so funnel-guard can turn it off even if this process dies
+    between the two steps."""
+    st = funnel_state_path()
+    st.parent.mkdir(parents=True, exist_ok=True)
+    st.write_text(json.dumps({"pid": os.getpid(), "https": https_port, "port": local_port}) + "\n")
+    ok = tailscale("--bg", f"--https={https_port}", f"http://127.0.0.1:{local_port}")
+    if ok:
+        log(f"funnel: on, public https port {https_port} -> 127.0.0.1:{local_port}; it goes off when serve exits")
+    return ok
+
+
+def funnel_off(https_port: int) -> bool:
+    ok = tailscale(f"--https={https_port}", "off")
+    log(f"funnel: {'off' if ok else 'turning off FAILED'} (https port {https_port})")
+    if ok:
+        try:
+            funnel_state_path().unlink()
+        except FileNotFoundError:
+            pass
+    return ok
+
+
+def pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def cmd_funnel_guard(a: argparse.Namespace) -> int:
+    """Turn Funnel off when the live serve that turned it on is gone (kill -9, crash): for a
+    launchd job every few minutes (contrib/live-funnel-guard). No state file: nothing to do."""
+    st = funnel_state_path()
+    try:
+        state = json.loads(st.read_text())
+    except FileNotFoundError:
+        return 0
+    except (OSError, ValueError) as err:
+        log(f"funnel-guard: unreadable {st}: {err}")
+        return 1
+    pid, https_port = int(state.get("pid") or 0), int(state.get("https") or 0)
+    if pid and pid_alive(pid):
+        return 0
+    log(f"funnel-guard: live serve (pid {pid}) is gone; turning funnel off on https port {https_port}")
+    return 0 if funnel_off(https_port) else 1
+
+
+def rotate_token(path: Path) -> str:
+    tok = secrets.token_urlsafe(32)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(tok + "\n")
+    return tok
+
+
+def check_funnel(a: argparse.Namespace) -> str | None:
+    if not getattr(a, "funnel", None):
+        return None
+    if a.funnel not in FUNNEL_PORTS:
+        return f"--funnel must be one of {', '.join(map(str, FUNNEL_PORTS))} (Tailscale's Funnel ports)"
+    if not is_loopback(a.bind):
+        return "--funnel serves through 127.0.0.1: leave --bind at its loopback default"
+    return None
+
+
+def serve(a: argparse.Namespace, run=None) -> int:
+    """`live serve`: bind, turn Funnel on if asked, then run the capture (run) or, with
+    --serve-only, watch until the call ends, goes idle or hits --max-hours. Funnel goes off on
+    every exit: return, Ctrl-C, SIGTERM, SIGHUP, an error."""
+    import signal
+    why = check_funnel(a)
+    if why:
+        log(f"serve: {why}")
+        return 2
+    t0, first = time.time(), newest_state(Path(a.into).expanduser())  # before Funnel's startup time
+    if a.funnel and not a.keep_token:
+        tok = rotate_token(token_path(a.token_file))
+        print(tok, flush=True)  # stdout only: the token for this run, never in the stderr log
+        log(f"serve: new token for this run in {token_path(a.token_file)} (printed on stdout); "
+            "the last run's token no longer works")
     srv = prepare_server(a)
     if srv is None:
         return 2
+    stop = {"now": False}
+
+    def on_signal(_s, _f):
+        stop["now"] = True
+        if run is not None:  # the capture loop has its own SIGINT/SIGTERM; SIGHUP lands here
+            raise SystemExit(0)
+    old = {}
+    for sig in ((signal.SIGTERM, signal.SIGHUP) if run is None else (signal.SIGHUP,)):
+        old[sig] = signal.signal(sig, on_signal)
+    funneled = False
     try:
-        while True:
-            time.sleep(3600)
+        if a.funnel:
+            funneled = True
+            if not funnel_on(a.funnel, srv.server_address[1]):
+                return 2
+        if run is not None:
+            return run()
+        reason = watch(Path(a.into).expanduser(), idle_s=a.idle_min * 60, max_s=a.max_hours * 3600,
+                       until_ended=not a.keep_serving, stop=lambda: stop["now"], poll=a.watch_poll,
+                       first=first, t0=t0)
+        log(f"serve: stopping ({reason})")
+        return 0
     except KeyboardInterrupt:
         return 0
+    finally:
+        if funneled:
+            funnel_off(a.funnel)
+        srv.shutdown()
+        srv.server_close()
+        for sig, h in old.items():
+            signal.signal(sig, h)
+
+
+def cmd_serve_only(a: argparse.Namespace) -> int:
+    return serve(a)
 
 
 def prepare_server(a: argparse.Namespace) -> ThreadingHTTPServer | None:
@@ -370,7 +560,19 @@ def add_serve_args(q: argparse.ArgumentParser) -> None:
     q.add_argument("--token-file", help=f"bearer token file (default $WHOSAID_LIVE_TOKEN_FILE or {DEFAULT_TOKEN_FILE})")
     q.add_argument("--serve-only", action="store_true",
                    help="only serve the sessions already being written (another `live run`, autorecord); "
-                   "do not start `live run` here")
+                   "do not start `live run` here. It stops when the call it watched ends, after --idle-min "
+                   "quiet minutes or --max-hours (#247)")
+    q.add_argument("--idle-min", type=float, default=20.0,
+                   help="--serve-only: stop after this many minutes with no session written, also for a "
+                   "crashed capture that never marked its session ended (default 20; 0 = off)")
+    q.add_argument("--keep-serving", action="store_true",
+                   help="--serve-only: keep serving after the call ends (--idle-min and --max-hours still apply)")
+    q.add_argument("--funnel", type=int, metavar="HTTPS_PORT",
+                   help="expose this serve publicly with Tailscale Funnel on HTTPS_PORT (443, 8443 or 10000), "
+                   "turned off again whenever serve exits. Makes a new token for the run (printed on stdout) "
+                   "and implies --once (#247)")
+    q.add_argument("--keep-token", action="store_true", help="--funnel: reuse the token file instead of a new token")
+    q.add_argument("--watch-poll", type=float, default=2.0, help=argparse.SUPPRESS)
 
 
 def add_pull_args(q: argparse.ArgumentParser) -> None:

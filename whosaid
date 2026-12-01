@@ -882,10 +882,12 @@ LIVE
                      [--asr whisper|parakeet] [--ws WS] [--vocabulary TERM ...] [--no-boost] [--boost-weight W]
   whosaid live show  [--into DIR] [--minutes N]
   whosaid live status [--into DIR] [--json]
-  whosaid live serve [--bind ADDR] [--port N] [--token-file F] [--serve-only] [run flags ...]
+  whosaid live serve [--bind ADDR] [--port N] [--token-file F] [--serve-only] [--idle-min M] [--keep-serving]
+                     [--funnel 443|8443|10000] [--keep-token] [--once] [--max-hours N] [run flags ...]
   whosaid live pull --from HOST:PORT [--into DIR] [--token-file F] [--session STEM] [--once]
                     [--wait S] [--resync S] [--max-hours N]
   whosaid live token [--token-file F]
+  whosaid live funnel-guard
   whosaid live follow [--into DIR] [--speaker REGEX ...] [--exclude-self] [--named-only]
                       [--poll S] [--format text|jsonl] [--once] [--stale-seconds N] [--max-hours N]
                       [--cursor-file F] [--heartbeat S]
@@ -910,7 +912,16 @@ LIVE
   cursors, long-polled). It binds one address (--bind, default 127.0.0.1, never a
   wildcard) and needs `Authorization: Bearer <token>` from the token file (default
   ~/.config/whosaid/live-token, `live token` makes one); with no token file it serves
-  loopback only. --serve-only skips `run` (another live run or autorecord writes).
+  loopback only. --serve-only skips `run` (another live run or autorecord writes) and
+  stops (#247) at the first of: the call it watched ends; no session written for
+  --idle-min minutes (default 20, 0 = off; catches a crashed capture that never marked
+  its session ended); --max-hours. --keep-serving outlives the call end.
+  --funnel PORT exposes serve publicly with Tailscale Funnel on PORT (443, 8443, 10000),
+  needs the loopback --bind, implies --once, writes a new token for the run (printed on
+  stdout; --keep-token reuses the file) and runs `tailscale funnel --https=PORT off` on
+  every exit (end of call, idle, max-hours, Ctrl-C, SIGTERM, SIGHUP, an error).
+  funnel-guard turns Funnel off when the serve that opened it is gone (kill -9, crash);
+  run it from launchd: contrib/live-funnel-guard. WHOSAID_TAILSCALE picks the binary.
   pull --from HOST:PORT mirrors the remote's newest session into the local .live/ (meta
   "source": "remote:<url>") so show, follow, the MCP tool and explain read it as usual;
   it resumes from its cursor after a drop, refetches the whole session every --resync s
@@ -3217,8 +3228,8 @@ cmd_live() {
   if [[ "${1:-}" == show || "${1:-}" == status || "${1:-}" == follow ]]; then
     exec "$WHOSAID_PY" "$REPO_DIR/lib/live.py" "$@"
   fi
-  # pull | token | serve --serve-only (#244): stdlib only, no uv
-  if [[ "${1:-}" == pull || "${1:-}" == token ]]; then
+  # pull | token | funnel-guard | serve --serve-only (#244, #247): stdlib only, no uv
+  if [[ "${1:-}" == pull || "${1:-}" == token || "${1:-}" == funnel-guard ]]; then
     require_module "$REPO_DIR/lib/live_remote.py" "live $1"
     exec "$WHOSAID_PY" "$REPO_DIR/lib/live.py" "$@"
   fi

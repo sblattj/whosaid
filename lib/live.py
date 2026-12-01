@@ -1377,6 +1377,8 @@ def main(argv: list[str] | None = None) -> int:
     pl = sub.add_parser("pull", help="mirror a `live serve` Mac's sessions into this one's .live/ (#244)")
     pl.add_argument("--into", default=str(DEFAULT_INTO), help="recordings folder (default ~/Recordings)")
     live_remote.add_pull_args(pl)
+    sub.add_parser("funnel-guard", help="turn Tailscale Funnel off if the live serve that opened it is gone "
+                   "(for a launchd job; #247)")
     tk = sub.add_parser("token", help="create (or print) the live serve token file (#244)")
     tk.add_argument("--token-file")
     s = sub.add_parser("show")
@@ -1412,7 +1414,7 @@ def main(argv: list[str] | None = None) -> int:
     f.add_argument("--flush-seconds", type=float, metavar="S", default=45.0,
                    help="--agent: the file not written for S seconds finishes the last utterance (default 45)")
     argv = list(sys.argv[1:] if argv is None else argv)
-    if not argv or argv[0] not in ("run", "serve", "pull", "token", "show", "status", "follow", "-h", "--help"):
+    if not argv or argv[0] not in ("run", "serve", "pull", "token", "funnel-guard", "show", "status", "follow", "-h", "--help"):
         argv.insert(0, "run")  # bare `whosaid live [flags]` means run
     a = p.parse_args(argv)
     if a.cmd == "follow":
@@ -1433,6 +1435,13 @@ def main(argv: list[str] | None = None) -> int:
         return live_remote.cmd_pull(a)
     if a.cmd == "token":
         return live_remote.cmd_token(a)
+    if a.cmd == "funnel-guard":
+        return live_remote.cmd_funnel_guard(a)
+    if a.cmd == "serve":
+        if a.idle_min < 0:
+            p.error("--idle-min must be >= 0 (0 = off)")
+        if a.funnel:
+            a.once = True  # a public feed lives for one call (#247)
     if a.cmd == "serve" and a.serve_only:
         return live_remote.cmd_serve_only(a)
     if a.chunk_seconds < 5:
@@ -1446,8 +1455,8 @@ def main(argv: list[str] | None = None) -> int:
     if not a.boost_weight > 0:
         p.error("--boost-weight must be > 0")
     a.model = asr_model(a)  # resolved now, like the other env defaults
-    if a.cmd == "serve" and live_remote.prepare_server(a) is None:
-        return 2
+    if a.cmd == "serve":
+        return live_remote.serve(a, run=lambda: cmd_run(a))
     return cmd_run(a)
 
 
