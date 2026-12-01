@@ -6,6 +6,8 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.56.1] - 2026-11-30
+
 ### Fixed
 - The synthetic release gate (`test/diarize_eval/release_gate.py`) refused to run with any `--state` other than the default: `realistic.py` wrote absolute `enrolled_clip` paths into each blend meeting's `truth.json`, and the gate hashed those bytes, so the corpus fingerprint depended on the build directory. The paths also pointed at the `<set>.tmp` dir the build was renamed from. `realistic.py` now writes `enroll/<voice>.wav` (meeting-relative), `run.py` resolves meeting-relative, pool-relative and old absolute clips, and the gate hashes a canonical `truth.json`. Two builds in different dirs give the same fingerprint. The baseline's `corpus_fp` moves to the canonical hash of the same corpus; its metrics are unchanged (#248).
 
