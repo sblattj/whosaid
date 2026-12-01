@@ -6,6 +6,8 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.56.0] - 2026-11-30
+
 ### Fixed
 - `whosaid live serve --serve-only` no longer runs forever after the call. It used to sleep in a loop that ignored `--once` and `--max-hours`. Now it stops at the first of: the call it watched ends; no session written for `--idle-min` minutes (new, default 20, `0` = off), which also covers a crashed capture that never marked its session ended; `--max-hours`. `--keep-serving` keeps the old after-the-call behavior, with idle and max-hours still applied. Behavior change: an existing serve-only setup that stayed up across several calls now needs `--keep-serving --idle-min 0` (#247).
 
