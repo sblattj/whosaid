@@ -393,6 +393,7 @@ Date Parser (3 visits): split across visits; a summary must keep each decision b
 ```
 
 - **Topics and visits** come from the live insights clustering (the same as `whosaid topics build`); a topic back after 2+ minutes away is a new visit.
+- **Proposals**: a sentence with a decision cue ("let's", "we'll", "we should", "go with", ...) counts only when it still names something once the cue, filler and pronouns are gone: "Let's move the cache into the shared library" or "We'll go with option two" is a proposal, bare agreement like "Alright then, let's just do it." or "Yeah, we'll go with that one." is not. An id (`PROJ-12`, `#31`) counts as a subject on its own.
 - **Status**: `agreed` when someone other than the proposer said yes, `contested` when push-back was left standing, else `proposed`.
 - **Across visits**: two decisions of one topic on different visits that share few terms are a `split` (the topic is marked "split across visits"); one that repeats the earlier decision with more detail is a `refinement` ("refined across visits"); one that undoes it ("actually", "instead", "let's not") is a `reversal` ("reversed across visits").
 - **Live**: `--live` reads the newest `~/Recordings/.live/*.jsonl` (`--into DIR`); `--follow` keeps `<start>.decisions.json` next to it current and prints each change once (`--json`: one event per line; `--once` exits after the call). Ids (`d-<seconds>`) stay put as the call grows. Code that wants the same events calls `decisions.ledger()` and `decisions.changes()` in `lib/decisions.py`.

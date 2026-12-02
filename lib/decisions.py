@@ -113,6 +113,29 @@ REVERSE_RE = re.compile(r"\b(actually|instead|scratch that|change of plan|no lon
                         r"reverse|undo|rather than|let's not|we won't|we shouldn't|not (?:use|keep|move|put|go with))\b",
                         re.I)
 FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.M)
+# Words that never name what is being decided: cue spellings, agreement, pro-forms, hedges, time fillers,
+# meeting talk and generic verbs ("pull it up", "check that", "look into it"). A proposal names its subject:
+# SUBJECT_TERMS content terms left once these and the cue are gone, or one after a choice cue ("go with X",
+# "can be moved into X"),
+# or an id (#255).
+FILLER = frozenset("""
+lets gonna wanna gotta yeah yep yup okay alright right sure cool great good fine nice perfect awesome deal
+agreed agree sounds guess think thinking thing things stuff something everything anything nothing one ones
+way kind sort guys folks everyone everybody someone anyone properly proper really actually basically
+definitely probably totally literally honestly anyway real quick quickly now then later today tomorrow soon
+ahead plan idea though also still already just like bit lot piece part parts details detail additional
+figure need needs want wants wanted hope hoping mean know say said tell sense makes make made sync circle touch
+base follow look looking see seen try trying talk talking get gets got getting keep keeping doing happen
+check checking put pull open share sharing screen hear visible go going goes went come take took
+give use using work working start starting continue proceed handle move moving double trouble attack
+""".split())
+SUBJECT_TERMS = 2
+# a choice or a placement cue names its choice with one term: "go with Postgres", "can be moved into beta"
+CHOICE_RE = re.compile(r"\b(go with|going with|decided to|we decided|the decision is|the plan is|we agreed|"
+                       r"(?:should|will|can) (?:live|stay|move|go|sit|be kept|be moved)|stays (?:in|with|on)|"
+                       r"moves (?:to|into))\b", re.I)
+# An id-shaped token names its subject on its own: PROJ-12, #31.
+IDLIKE_RE = re.compile(r"(?<![\w#])(#\d+|[A-Za-z]+-\d+)\b")
 
 
 # ---------------------------------------------------------------- turns in
@@ -150,6 +173,18 @@ def overlap(a: set, b: set) -> float:
     return len(a & b) / min(len(a), len(b)) if a and b else 0.0
 
 
+def names_subject(sentence: str) -> bool:
+    """True when a cue sentence still names its subject once its cue, filler and generic verbs are gone:
+    "Let's move the cache into the shared library" and "We'll go with Postgres" do, "Alright then, let's just do it." and "Yeah, we'll go with that one." do not."""
+    if IDLIKE_RE.search(sentence):
+        return True
+    # strip the cue, but "so we <verb>" keeps its verb: "So we cache everything" names what is done
+    rest = PROPOSE_RE.sub(lambda m: " " + (m.group(0).split()[-1] if m.group(0).lower().startswith("so we ") else ""),
+                          sentence)
+    named = {w for w in li.content(rest) if w.replace("'", "") not in FILLER}
+    return len(named) >= (1 if CHOICE_RE.search(sentence) else SUBJECT_TERMS)
+
+
 def proposal_sentence(text: str) -> str | None:
     """The first sentence of a turn that reads as a decision being made, else None."""
     for s in li.sentences(text):
@@ -158,6 +193,8 @@ def proposal_sentence(text: str) -> str | None:
         if HEDGE_RE.search(s):
             continue
         if s.rstrip().endswith("?") and not re.search(r"\bshould we\b", s, re.I):
+            continue
+        if not names_subject(s):
             continue
         return s.strip()
     return None

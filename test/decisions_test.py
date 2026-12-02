@@ -250,6 +250,30 @@ with tempfile.TemporaryDirectory() as d:
     check(dc.engine_for(ws, "local") == "local", "--engine local wins")
     check(dc.engine_for(None, "") == "local", "no workspace: never claude")
 
+# ---------------------------------------------------------------- filler is not a decision (#255)
+# Made-up lines. A cue with nothing named after it ("so let's do this") is agreement, not a decision.
+FILLER_LINES = ["Alright then, let's just do it.", "Yep, we'll do exactly that.", "Okay so we should do that then.",
+                "Yeah I think we should, yeah.", "Right, we'll do that.", "So we'll go with that one.",
+                "Okay we are going to do it.", "Lets just go with it then.", "Yeah we should do it properly.",
+                "Okay, so we're going to do that one now.", "We'll figure it out.", "We will need to sync on that.",
+                "Yeah let's do that, makes sense.", "We should do and/or both.", "Let's go 50/50 on it.",
+                "We'll take a look at it.", "We'll circle back offline.", "Let's pull it up and check.",
+                "We'll leave it as it is.", "Let's go to the dashboard here.", "Let's look at the numbers, though."]
+for line in FILLER_LINES:
+    check(dc.proposal_sentence(line) is None, f"filler is not a proposal: {line!r}")
+REAL_LINES = ["Let's move the cache into the shared library.", "We'll go with Postgres for the queue.",
+              "The config stays in the main repo.", "We decided to drop the beta flag.",
+              "We should ship it on Friday.", "So we'll go with option two.", "Yep, we'll do that for PROJ-12.",
+              "Okay we'll bump the timeout then.", "We should split the retry module out.", "So we cache every price lookup.", "So we deprecate the old endpoint.",
+              "Let's use api/v2 for the client.", "The flag can be moved into staging.",
+              "We should run the export nightly."]
+for line in REAL_LINES:
+    check(dc.proposal_sentence(line) == line, f"a named decision still matches: {line!r}")
+check(dc.proposal_sentence("Yep, we'll do exactly that. We'll go with Postgres for the queue.")
+      == "We'll go with Postgres for the queue.", "a filler sentence is skipped for the named one after it")
+fl = dc.ledger([T(0, "Ana", "Yep, we'll do exactly that."), T(5, "Ben", "Sounds good.")], "f")
+check(fl["decisions"] == [], f"a filler turn plus a yes makes no ledger row: {fl['decisions']}")
+
 # ---------------------------------------------------------------- CLI (module entry point)
 out = io.StringIO()
 with contextlib.redirect_stdout(out):
