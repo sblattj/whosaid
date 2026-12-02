@@ -6,6 +6,15 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.59.0] - 2026-12-01
+
+### Changed
+- `whosaid decisions`: the filler word list that decides whether a cue sentence names its subject uses neutral words only; a few situational words were dropped (#255).
+
+### Added
+- The PyPI package ships a `whosaid` console script (#256). `decisions`, `topics` and `drafts` run from the installed package, `whosaid --version` prints the package version, and any other subcommand exits 2 and points to the git install. Before, the wheel had only `whosaid-mcp`, so `uvx --from whosaid==X whosaid ...` quietly ran whatever `whosaid` was first on `PATH`.
+- `test/pypi_cli_test.sh`: builds the wheel, installs it ahead of an impostor `whosaid` on `PATH`, and checks `--version`, `decisions` and a launcher-only subcommand.
+
 ## [1.58.2] - 2026-12-01
 
 ### Fixed
