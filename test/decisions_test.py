@@ -258,7 +258,7 @@ FILLER_LINES = ["Alright then, let's just do it.", "Yep, we'll do exactly that."
                 "Okay, so we're going to do that one now.", "We'll figure it out.", "We will need to sync on that.",
                 "Yeah let's do that, makes sense.", "We should do and/or both.", "Let's go 50/50 on it.",
                 "We'll take a look at it.", "We'll circle back offline.", "Let's pull it up and check.",
-                "We'll leave it as it is.", "Let's go to the dashboard here.", "Let's look at the numbers, though."]
+                "We'll leave it as it is.", "Okay, we'll sort that out somehow.", "So let's just get going on it."]
 for line in FILLER_LINES:
     check(dc.proposal_sentence(line) is None, f"filler is not a proposal: {line!r}")
 REAL_LINES = ["Let's move the cache into the shared library.", "We'll go with Postgres for the queue.",

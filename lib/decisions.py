@@ -123,14 +123,14 @@ lets gonna wanna gotta yeah yep yup okay alright right sure cool great good fine
 agreed agree sounds guess think thinking thing things stuff something everything anything nothing one ones
 way kind sort guys folks everyone everybody someone anyone properly proper really actually basically
 definitely probably totally literally honestly anyway real quick quickly now then later today tomorrow soon
-ahead plan idea though also still already just like bit lot piece part parts details detail additional
+ahead plan idea though also still already just like bit lot part parts
 figure need needs want wants wanted hope hoping mean know say said tell sense makes make made sync circle touch
 base follow look looking see seen try trying talk talking get gets got getting keep keeping doing happen
-check checking put pull open share sharing screen hear visible go going goes went come take took
-give use using work working start starting continue proceed handle move moving double trouble attack
+check checking put pull open share sharing hear go going goes went come take took
+give use using work working start starting continue proceed handle move moving maybe whatever
 """.split())
 SUBJECT_TERMS = 2
-# a choice or a placement cue names its choice with one term: "go with Postgres", "can be moved into beta"
+# a choice or a placement cue names its choice with one term: "go with Postgres", "can be moved into staging"
 CHOICE_RE = re.compile(r"\b(go with|going with|decided to|we decided|the decision is|the plan is|we agreed|"
                        r"(?:should|will|can) (?:live|stay|move|go|sit|be kept|be moved)|stays (?:in|with|on)|"
                        r"moves (?:to|into))\b", re.I)
