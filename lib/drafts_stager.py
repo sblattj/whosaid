@@ -44,7 +44,9 @@ message to NAME as a person instead of giving up (exit 1 only when that fails to
 --mention NAME (repeatable) makes REAL @mentions. PLACEMENT RULE: mentions go at the START of the
 message, in the given order, each followed by one space, before the pasted body. A literal `@NAME` in
 the draft text is stripped from the pasted text (html and plain, plus one blank after it) so it isn't
-duplicated. Each mention: type "@NAM" with Input.insertText and the last letter as a real key event (the
+duplicated; so is @FIRST when exactly one --mention has that first name. An @Name left in the prose
+(outside code) that no --mention covers is exit 2 before the browser is touched: it would paste as plain
+text and nobody would be mentioned. Each mention: type "@NAM" with Input.insertText and the last letter as a real key event (the
 picker only filters on key events, #183), wait for the suggestion list, click the
 option whose first line is NAME exactly (whitespace normalised; several: exit 1 ambiguous; never Enter),
 then check the compose box gained one mention element. A NAME with a one-letter word ("Ana B") gets a
@@ -1403,9 +1405,77 @@ async def insert_mentions(c: CDP, names: list[str]):
         await watch_box(c, inserted)  # after each step (#221)
 
 
+def _prose_spans(md: str):
+    """Yield (line_no, text) for the prose of MD: fenced code blocks and `inline code` left out."""
+    fenced = False
+    for n, line in enumerate(md.split("\n")):
+        if line.lstrip().startswith("```"):
+            fenced = not fenced
+            continue
+        if not fenced:
+            for k, part in enumerate(re.split(r"(`[^`]*`)", line)):
+                if k % 2 == 0:
+                    yield n, part
+
+
+# "@" then up to four capitalised words; not after a word, "/", "." or ":" (mail addresses, URLs, @types/x).
+_AT_NAME = re.compile(r"(?<![\w@./:])@([^\W\d_][\w'-]*(?:[ \t]+[^\W\d_][\w'-]*){0,3})")
+
+
+def at_literals(md: str) -> list[list[str]]:
+    """Every @Name in the prose of MD (outside code), as its run of capitalised words (["Ann", "Lee", ...]):
+    where the name ends is for the resolver to decide against the people it knows."""
+    out = []
+    for _, text in _prose_spans(md):
+        for mt in _AT_NAME.finditer(text):
+            words = []
+            for w in mt.group(1).split():
+                if not w[0].isupper():
+                    break
+                words.append(w.rstrip("'-"))
+            if words:
+                out.append(words)
+    return out
+
+
+def _first_name_aliases(names: list[str]) -> dict[str, str]:
+    """first name (lowercase) -> the one full name in NAMES with it; first names two names share are left out."""
+    firsts: dict[str, list[str]] = {}
+    for n in names:
+        parts = n.split()
+        if len(parts) > 1:
+            firsts.setdefault(parts[0].lower(), []).append(n)
+    return {f: v[0] for f, v in firsts.items() if len(v) == 1}
+
+
+def covered_by(words: list[str], names: list[str]) -> str | None:
+    """The NAMES entry an @-literal (its words) stands for: a full name its words start with, else, for a
+    one-word literal, the one name with that first name. None: the literal would paste as plain text."""
+    low = {" ".join(n.split()).lower(): n for n in names}
+    for k in range(len(words), 0, -1):
+        hit = low.get(" ".join(words[:k]).lower())
+        if hit:
+            return hit
+    return _first_name_aliases(names).get(words[0].lower()) if len(words) == 1 else None
+
+
+def unlisted_at_literals(md: str, names: list[str]) -> list[str]:
+    """The @-literals of MD that no NAMES entry covers, as typed ("@Ann Lee"), in order, once each."""
+    out = []
+    for words in at_literals(md):
+        if covered_by(words, names) is None:
+            lit = "@" + " ".join(words)
+            if lit not in out:
+                out.append(lit)
+    return out
+
+
 def strip_mention_literals(md: str, names: list[str]) -> str:
     """Drop a literal @NAME (and one following blank) from the draft text: the real mention replaces it.
-    Fenced code blocks and `inline code` are left alone."""
+    @First counts too when exactly one NAME has that first name and no other capitalised word follows. Fenced code blocks and `inline code`
+    are left alone."""
+    forms = sorted({" ".join(n.split()) for n in names if n.strip()}, key=len, reverse=True)
+    firsts = [n.split()[0] for n in _first_name_aliases(names).values()]
     out, fenced = [], False
     for line in md.split("\n"):
         if line.lstrip().startswith("```"):
@@ -1417,8 +1487,11 @@ def strip_mention_literals(md: str, names: list[str]) -> str:
             continue
         parts = re.split(r"(`[^`]*`)", line)  # odd indexes are inline code spans
         for i in range(0, len(parts), 2):
-            for n in names:
+            for n in forms:
                 parts[i] = re.sub(r"(?<!\w)@" + re.escape(n) + r"(?!\w)[ \t]?", "", parts[i])
+            for n in firsts:  # @First alone, not @First Other (a different person, left for the check)
+                parts[i] = re.sub(r"(?<!\w)@" + re.escape(n) + r"(?!\w)([ \t]?)(?=([ \t]*)(\w?))",
+                                  lambda mt: mt.group(0) if mt.group(3)[:1].isupper() else "", parts[i])
         out.append("".join(parts))
     return "\n".join(out)
 
@@ -2004,6 +2077,12 @@ def check_args(a: argparse.Namespace, env=os.environ) -> None:
             fh.read()
     except UnicodeDecodeError:
         raise StagerError(f"--md file is not valid UTF-8: {a.md}", 2)
+    with open(a.md, encoding="utf-8") as fh:
+        left = unlisted_at_literals(fh.read(), a.mention)
+    if left:  # never paste an @Name as plain text: the person would get no mention
+        raise StagerError(f"the text has {', '.join(left)} but no --mention for it: it would paste as plain text "
+                          "and nobody gets mentioned. Pass --mention \"Full Name\" (picked from the @ list), or "
+                          "put it in `backticks` if it is not a mention", 2)
     for f in a.attach:
         if not os.path.isabs(f) or not os.path.exists(f):
             raise StagerError(f"attach needs an existing absolute path: {f}", 2)

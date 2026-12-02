@@ -422,7 +422,7 @@ whosaid drafts stakeholders ~/meetings --topic "dns records" --repo ~/code/infra
 whosaid drafts claims <id> --file claims.json --ws ~/meetings   # claims, stakeholders, docs; prints said turns
 whosaid drafts text <id> --file draft.md
 whosaid drafts verify <id> --ws ~/meetings      # --recap-days N: how far back a recap reply's points are searched
-whosaid drafts lint --all                       # the voice lint alone, read-only
+whosaid drafts lint --all                       # the voice lint and the @mention check, read-only
 whosaid drafts list                             # state and the session that wrote each one
 whosaid drafts merge <into> <from> [<from> ...] --text-file merged.md   # fold rival drafts into one
 whosaid drafts stale-check ~/meetings           # stakeholders said something new since verify?
@@ -627,6 +627,16 @@ whosaid drafts html                             # review page of every open draf
   you review it before sending. `[drafts] always_merge = false` in whosaid.toml lets `--new` make a
   second draft; `--supersedes ID` always does.
   `--mention NAME` records who to @mention; it is passed to the stager as `--mention`.
+- **Every @Name in the text is a real mention.** `verify` reads each `@Name` in the prose (code spans,
+  code blocks, mail addresses and URLs aside) that `mentions[]` doesn't cover and adds the full name
+  it resolves to: a chat member by full name (the names in `to`, plus the Teams cache roster of the
+  chat), a known person by full name (any cached roster, the enrolled speakers), or the one chat member
+  with that first name (`@Wren` in a group with one Wren). Anything else fails verify, naming the
+  literal and the fix (`drafts mentions <id> "Full Name"`, or backticks when it isn't a person); two
+  members sharing the first name fail too. `lint` reports the same without writing. `stage` rechecks
+  and refuses a draft whose text holds an @Name `mentions[]` lacks (one verified before this check:
+  re-verify), and the stager itself exits 2 before touching the browser on any leftover @Name, so an
+  @mention never pastes as plain text.
 - **Every revision kept.** Each text change is saved under `revisions/` with who wrote it.
   `show <id> --rev N` prints one, `diff <id> [--from N --to M]` compares two.
 - **Reads the chat first.** With a workspace of ingested chats (`whosaid teams ingest`),

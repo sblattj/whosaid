@@ -3039,6 +3039,97 @@ class SweepTest(DraftsBase):
         self.assertEqual(out["counts"]["orphaned"], 1)
 
 
+class AtMentionsTest(DraftsBase):
+    """An @Name typed in the text must be a real mention: verify adds what it can resolve (a chat member,
+    or a known person by full name) to mentions[], fails on the rest; lint reports both; stage rechecks."""
+
+    def draft(self, to: str, text: str, mentions=None) -> str:
+        self.n = getattr(self, "n", 0) + 1
+        did = drafts.new(to, f"widget flags {self.n}", mentions=mentions, separate=True)["id"]
+        drafts.write(did, text=text, **GOOD_CLAIMS)
+        return did
+
+    def test_one_on_one_full_name_is_added(self):
+        did = self.draft("Quill Example", "@Quill Example can you flip the widget flag today?")
+        r = drafts.verify(did)
+        self.assertEqual(drafts.load(did)["mentions"], ["Quill Example"])
+        self.assertEqual(r["mentions_added"], ["Quill Example"])
+        self.assertEqual(drafts.state(drafts.load(did)), "verified")
+
+    def test_group_chat_first_name_is_added_as_full_name(self):
+        did = self.draft("Quill Example, Wren Sample, Ivo Tester", "@Wren can you flip the widget flag today?")
+        drafts.verify(did)
+        self.assertEqual(drafts.load(did)["mentions"], ["Wren Sample"])
+        drafts.stage([did])
+        argv = self.stager_calls()[-1]["argv"]
+        self.assertEqual(argv[argv.index("--mention") + 1], "Wren Sample")
+
+    def test_group_chat_ambiguous_first_name_fails(self):
+        did = self.draft("Wren Sample, Wren Other, Ivo Tester", "@Wren can you flip the widget flag today?")
+        with self.assertRaises(drafts.DraftsError) as e:
+            drafts.verify(did)
+        msg = str(e.exception)
+        self.assertIn("@Wren", msg)
+        self.assertIn("Wren Sample", msg)
+        self.assertIn("Wren Other", msg)
+        self.assertEqual(drafts.load(did)["mentions"], [])
+
+    def test_unknown_name_fails_verify_with_the_fix(self):
+        did = self.draft("Quill Example, Wren Sample", "@Zed Nobody can you flip the widget flag today?")
+        with self.assertRaises(drafts.DraftsError) as e:
+            drafts.verify(did)
+        msg = str(e.exception)
+        self.assertIn("@Zed Nobody", msg)
+        self.assertIn(f"whosaid drafts mentions {did}", msg)
+        self.assertNotEqual(drafts.state(drafts.load(did)), "verified")
+
+    def test_known_person_outside_the_chat_by_full_name(self):
+        did = self.draft("Quill Example", "@Ivo Tester can you check the widget flag too?")
+        with patch("drafts._known_people", return_value=["Ivo Tester", "Wren Sample"]):
+            drafts.verify(did)
+        self.assertEqual(drafts.load(did)["mentions"], ["Ivo Tester"])
+        did2 = self.draft("Quill Example", "@Ivo can you check the widget flag too?")
+        with patch("drafts._known_people", return_value=["Ivo Tester"]), self.assertRaises(drafts.DraftsError):
+            drafts.verify(did2)  # a first name alone resolves only among the chat's members
+
+    def test_listed_mention_and_non_mentions_are_left_alone(self):
+        did = self.draft("Quill Example", "@Quill can you flip it? mail ops@Example.com, `@Zed Nobody` stays\n"
+                         "```\n@Zed Nobody in a block\n```\nsee https://example.com/@Zed", mentions=["Quill Example"])
+        r = drafts.verify(did)
+        self.assertEqual(drafts.load(did)["mentions"], ["Quill Example"])
+        self.assertEqual(r["mentions_added"], [])
+
+    def test_lint_reports_without_writing(self):
+        good = self.draft("Quill Example, Wren Sample", "@Wren can you flip the widget flag?")
+        bad = self.draft("Quill Example, Wren Sample", "@Zed Nobody can you flip the widget flag?")
+        before = {d: (drafts.ddir(d) / "draft.json").read_bytes() for d in (good, bad)}
+        r = drafts.lint(all_open=True)
+        rows = {d["id"]: d for d in r["drafts"]}
+        self.assertEqual(rows[good]["mentions_would_add"], ["Wren Sample"])
+        self.assertFalse(rows[good]["would_fail"])
+        self.assertTrue(rows[bad]["would_fail"])
+        self.assertTrue(any("@Zed Nobody" in e for e in rows[bad]["errors"]), rows[bad])
+        self.assertEqual(before, {d: (drafts.ddir(d) / "draft.json").read_bytes() for d in (good, bad)})
+
+    def test_stage_refuses_a_draft_verified_without_its_mention(self):
+        """A draft stamped before this check (mentions=[] with @Name in the text) never reaches the stager."""
+        did = self.draft("Quill Example, Wren Sample", "@Wren can you flip the widget flag today?")
+        with patch("drafts.mention_check", return_value={"add": [], "errors": [], "uncovered": []}):
+            drafts.verify(did)
+        self.assertEqual(drafts.load(did)["mentions"], [])
+        r = drafts.stage([did])
+        self.assertEqual(r["staged"], [])
+        self.assertIn("@Wren", r["failed"][0]["why"])
+        self.assertIn("re-verify", r["failed"][0]["why"])
+        self.assertEqual(self.stager_calls(), [])
+
+    def test_roster_member_from_the_teams_cache(self):
+        did = self.draft("Widget Team", "@Ivo can you flip the widget flag today?")
+        with patch("drafts._chat_members", return_value=["Ivo Tester", "Quill Example"]):
+            drafts.verify(did)
+        self.assertEqual(drafts.load(did)["mentions"], ["Ivo Tester"])
+
+
 if __name__ == "__main__":
     unittest.main()
 

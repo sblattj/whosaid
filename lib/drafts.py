@@ -706,6 +706,11 @@ def _gate(m: dict, ws=None, check_said: bool = True) -> tuple[list[str], dict]:
         errs.append("draft.md missing")
     elif EM_DASH in md.read_text():
         errs.append("draft.md has an em dash")
+    elif m["status"] != "sent":  # an edit can't add mentions
+        mc = mention_check(m, ws)
+        errs += [f"the text has {lit} but mentions[] doesn't list it: re-verify (whosaid drafts verify {m['id']}) "
+                 f"to add {name}" for lit, name in mc.get("pending") or []]
+        errs += mc.get("errors") or []
     for p in m.get("pages", []) if m["status"] != "sent" else []:  # an edit can't change attachments
         if not Path(p).exists():
             errs.append(f"page missing: {p}")
@@ -1044,6 +1049,98 @@ def write(draft_id: str, text: str | None = None, claims: list | None = None, st
     return {"id": draft_id, "state": state(m), "gate": gate(m)}
 
 
+# ---- @mentions typed in the text: every @Name must be a real mention ------------------------
+
+def _chat_members(m: dict, ws=None) -> list[str]:
+    """The people in the draft's chat: the names TO lists, plus the Teams desktop cache roster of its chat."""
+    out = list(_people(m.get("to") or ""))
+    if (os.environ.get("WHOSAID_TEAMS_CACHE") or "").strip().lower() in ("off", "0", "none"):
+        return out
+    try:
+        import teams_cache
+        if not teams_cache._leveldb(teams_cache.cache_dir()).is_dir():
+            return out
+        tid = chat_thread_id(m, Path(ws) if ws else None)
+        roster = (teams_cache.load().get("rosters") or {}).get(tid) or {} if tid else {}
+    except Exception:  # noqa: BLE001 - the cache is a bonus, never a reason to fail
+        return out
+    return out + [x for x in roster.get("members") or [] if x and not x.startswith("8:") and x not in out]
+
+
+def _known_people(ws=None) -> list[str]:
+    """Full names whosaid knows beyond the chat: every Teams cache roster and the enrolled speakers."""
+    out: list[str] = []
+    if (os.environ.get("WHOSAID_TEAMS_CACHE") or "").strip().lower() not in ("off", "0", "none"):
+        try:
+            import teams_cache
+            if teams_cache._leveldb(teams_cache.cache_dir()).is_dir():
+                for r in (teams_cache.load().get("rosters") or {}).values():
+                    out += [x for x in r.get("members") or [] if x and not x.startswith("8:")]
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        import speaker_registry
+        p = speaker_registry.registry_path()
+        if p.is_file():
+            out += [str(e.get("name") or "").replace("_", " ") for e in json.loads(p.read_text()).get("speakers") or []]
+    except Exception:  # noqa: BLE001
+        pass
+    return [n for n in dict.fromkeys(" ".join(x.split()) for x in out) if len(n.split()) > 1]
+
+
+def _resolve_at(words: list[str], members: list[str], known) -> tuple[str | None, str]:
+    """(full name, "") for an @-literal's words, else (None, why). A chat member by full name, then a known
+    person by full name, then (a one-word literal) the one chat member with that first name; a first name
+    alone never reaches beyond the chat."""
+    def full(pool, min_words=1):
+        low = {" ".join(n.split()).lower(): n for n in pool}
+        for k in range(len(words), min_words - 1, -1):
+            if low.get(" ".join(words[:k]).lower()):
+                return low[" ".join(words[:k]).lower()]
+        return None
+    hit = full(members) or (full(known(), 2) if len(words) > 1 else None)
+    if hit:
+        return hit, ""
+    same = [n for n in members if len(words) == 1 and len(n.split()) > 1
+            and n.split()[0].lower() == words[0].lower()]
+    if len(same) == 1:
+        return same[0], ""
+    if same:
+        return None, f"could be {' or '.join(same)}: write the full name"
+    return None, "no chat member or known person has that name"
+
+
+def mention_check(m: dict, ws=None) -> dict:
+    """The @Names in draft.md (prose, outside code) that mentions[] doesn't cover. add: the full names they
+    resolve to (verify adds them); pending: (literal, name) for those; errors: the ones nothing resolves."""
+    import drafts_stager as ds
+    listed = list(m.get("mentions") or [])
+    out: dict = {"add": [], "pending": [], "errors": [], "uncovered": []}
+    members, known_cache = None, []
+
+    def known():
+        if not known_cache:
+            known_cache.append(_known_people(ws))
+        return known_cache[0]
+    for words in ds.at_literals(_draft_text(m)):
+        lit = "@" + " ".join(words)
+        if ds.covered_by(words, listed + out["add"]) or lit in out["uncovered"]:
+            continue
+        out["uncovered"].append(lit)
+        if members is None:
+            members = _chat_members(m, ws)
+        name, why = _resolve_at(words, members, known)
+        if name:
+            out["add"].append(name)
+            out["pending"].append((lit, name))
+        else:
+            out["errors"].append(
+                f"{lit} is in the text but is not a mention ({why}), so it would paste as plain text: add it with "
+                f"whosaid drafts mentions {m['id']} \"Full Name\" (that sets the whole list, so repeat any already "
+                "there), or put it in `backticks` if it is not a person")
+    return out
+
+
 # ---- voice lint: the message shape, from lib/voice_lint.py ----------------------------
 
 def _voice_ws(ws=None) -> Path | None:
@@ -1108,15 +1205,20 @@ def voice_check(m: dict, ws=None) -> dict:
 
 
 def lint(draft_id: str | None = None, all_open: bool = False, ws=None) -> dict:
-    """The voice lint alone, for one draft or every open one; reads only, stamps nothing."""
+    """The voice lint plus the @mention check, for one draft or every open one; reads only, stamps nothing."""
     if not draft_id and not all_open:
         raise DraftsError("lint needs an id or --all")
     rows = [load(draft_id)] if draft_id else [m for m in all_drafts() if m["status"] in OPEN]
     out = []
     for m in rows:
         v = voice_check(m, ws)
-        out.append({"id": m["id"], "to": m["to"], "state": state(m), "would_fail": bool(v["errors"]),
-                    **{k: v[k] for k in ("mode", "source", "override", "errors", "warnings")}})
+        mc = mention_check(m, ws) if m["status"] != "sent" else {}
+        errors = v["errors"] + (mc.get("errors") or [])
+        warnings = v["warnings"] + [f"{lit} is not in mentions[] yet: verify adds {name}"
+                                    for lit, name in mc.get("pending") or []]
+        out.append({"id": m["id"], "to": m["to"], "state": state(m), "would_fail": bool(errors),
+                    **{k: v[k] for k in ("mode", "source", "override")}, "errors": errors, "warnings": warnings,
+                    "mentions_would_add": mc.get("add") or []})
     return {"drafts": out, "would_fail": sum(1 for r in out if r["would_fail"])}
 
 
@@ -1148,6 +1250,11 @@ def verify(draft_id: str, force: bool = False, voice: str | None = None, reason:
     if voice:
         set_voice_override(m, voice, reason)
         save(m)
+    added = [] if editing else mention_check(m, ws).get("add") or []
+    if added:  # an @Name typed in the text becomes a real mention (the stager puts mentions first)
+        m["mentions"] = list(m.get("mentions") or []) + added
+        _event(m, "mentions-added", names=added, by=os.environ.get("CLAUDE_CODE_SESSION_ID"))
+        save(m)
     errs, said = _gate(m, ws)
     rc = recap_check(ws, m, said, days=recap_days)
     errs += rc["errors"]
@@ -1174,7 +1281,8 @@ def verify(draft_id: str, force: bool = False, voice: str | None = None, reason:
     c = claims_of(m)
     n = {v_: sum(1 for k in c["claims"] if k.get("verdict") == v_) for v_ in VERDICTS}
     return {"id": draft_id, "state": state(m) if editing else "verified", **n, "stakeholders": len(c.get("stakeholders") or []),
-            "voice_lint": v["mode"], "voice_warnings": v["warnings"], "said": said["said"], "recap": rc["recap"]}
+            "voice_lint": v["mode"], "voice_warnings": v["warnings"], "said": said["said"], "recap": rc["recap"],
+            "mentions_added": added}
 
 
 def summary(m: dict) -> dict:
@@ -3722,6 +3830,9 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"    [{t['meeting']} @ {t['t_str']}] {t['speaker']}: {t['text'][:200]}")
             for w in r["voice_warnings"]:
                 print(f"warning: {w}", file=sys.stderr)
+            if r.get("mentions_added"):
+                print(f"mentions added from the text: {', '.join(r['mentions_added'])} (staged as real @mentions "
+                      "at the start of the message)")
         elif c == "lint":
             r = lint(args.id, all_open=args.all, ws=args.ws)
             if args.json:

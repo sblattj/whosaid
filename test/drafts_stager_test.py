@@ -133,6 +133,24 @@ class Args(unittest.TestCase):
         ds.check_args(self.args("--only-these-attachments", "--replace"), env=env)
         ds.check_args(self.args("--mention", "Bob", "--new-chat"), env=env)
 
+    def test_unlisted_at_name_never_pastes_as_plain_text(self):
+        env = {"TEAMS_OUTBOX_LOCK": self.lock}
+        Path(self.md).write_text("@Wren Sample can you flip it?")
+        with self.assertRaises(ds.StagerError) as e:
+            ds.check_args(self.args(), env=env)
+        self.assertEqual(e.exception.code, 2)
+        self.assertIn("@Wren Sample", str(e.exception))
+        ds.check_args(self.args("--mention", "Wren Sample"), env=env)
+        Path(self.md).write_text("@Wren can you flip it? `@Zed Nobody` and ops@Example.com stay")
+        ds.check_args(self.args("--mention", "Wren Sample"), env=env)  # a first name of a listed mention
+        with self.assertRaises(ds.StagerError):
+            ds.check_args(self.args("--mention", "Wren Sample", "--mention", "Wren Other"), env=env)
+
+    def test_strip_first_name_literal_of_a_mention(self):
+        self.assertEqual(ds.strip_mention_literals("@Wren can you flip it, @Wrenna?", ["Wren Sample"]),
+                         "can you flip it, @Wrenna?")
+        self.assertEqual(ds.strip_mention_literals("@Wren hi", ["Wren Sample", "Wren Other"]), "@Wren hi")
+
     def test_send_guard_is_narrow(self):
         attach = {"data-tid": "sendMessageCommands-FilePicker", "aria-label": "Attach files"}
         self.assertFalse(css_matches(ds.SEND_GUARD, attach))

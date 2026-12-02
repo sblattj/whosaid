@@ -3593,8 +3593,10 @@ _DESC_DRAFT_VERIFY = (
     "message with more than one paragraph, a greeting opener (Hi Sam,) or an attached-page / Thanks! "
     "closer fails, naming the rule and line; length and 'want me to' asks only warn (voice_warnings). "
     "Write the message as one short paragraph of 1 to 3 sentences. For a real exception pass "
-    "voice='warn' (or 'off') with a reason; it is kept on the draft, voice='clear' drops it. Returns "
-    "{ok, id, confirmed, unverified, refuted, stakeholders, voice_lint, voice_warnings, said: [{key, turns}], recap} or ok=false "
+    "voice='warn' (or 'off') with a reason; it is kept on the draft, voice='clear' drops it. Every @Name "
+    "in the text that mentions lacks is added when it resolves to a chat member or known person "
+    "(mentions_added), else verify fails naming it: an @Name never stages as plain text. Returns "
+    "{ok, id, confirmed, unverified, refuted, stakeholders, voice_lint, voice_warnings, said: [{key, turns}], recap, mentions_added} or ok=false "
     "with every failed gate. A verified draft goes into the chat app with whosaid_draft_stage "
     "(or `whosaid drafts stage ID`); nothing ever sends it. A sent draft with a corrected text is "
     "verified the same way (state 'sent, edit verified'), then staged with edit=true."
@@ -3608,8 +3610,8 @@ _DESC_DRAFTS = (
     "'sent, edit verified' or 'sent, edit staged' (its edits[] record each staged edit and edited_at). action=show with id: the text, claims, stakeholders, mentions, contributors, "
     "revision_log, failed gates and history; rev=N shows the text of revision N (1 is the oldest). "
     "action=diff with id: unified diff of revision from_rev against to_rev (default: the previous "
-    "one against the newest) and who wrote each. action=lint: the voice lint verify would run, for "
-    "id or every open draft, each {id, mode, would_fail, errors, warnings}. Use it to find and "
+    "one against the newest) and who wrote each. action=lint: the voice lint and @mention check verify "
+    "would run, for id or every open draft, each {id, mode, would_fail, errors, warnings, mentions_would_add}. Use it to find and "
     "update your own open drafts as the work moves. Read-only."
 )
 
