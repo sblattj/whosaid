@@ -6,8 +6,10 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.59.1] - 2026-12-01
+
 ### Fixed
-- An `@Name` typed in a draft's text is no longer pasted as plain text when the draft has no matching `--mention`. `drafts verify` adds each such name to `mentions[]` when it resolves to a chat member or a known person (full name, or a first name one chat member has), and fails with the literal and the fix otherwise; `drafts lint` reports both without writing; `drafts stage` refuses a draft whose text holds an @Name its mentions lack (re-verify), and the stager exits 2 before touching the browser on any leftover @Name. The stager also drops a literal `@First` when one `--mention` has that first name.
+- An `@Name` typed in a draft's text is no longer pasted as plain text when the draft has no matching `--mention`. `drafts verify` adds each such name to `mentions[]` when it resolves to a chat member or a known person (full name, or a first name one chat member has), and fails with the literal and the fix otherwise; `drafts lint` reports both without writing; `drafts stage` refuses a draft whose text holds an @Name its mentions lack (re-verify), and the stager exits 2 before touching the browser on any leftover @Name (#257). The stager also drops a literal `@First` when one `--mention` has that first name.
 
 ## [1.59.0] - 2026-12-01
 
