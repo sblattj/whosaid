@@ -6,6 +6,11 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.58.2] - 2026-12-01
+
+### Fixed
+- `whosaid decisions` (local engine, and the live decision events built on it) no longer takes bare agreement for a decision (#255). A sentence with a decision cue ("let's", "we'll", "we should") is a proposal only when it still names its subject once the cue, filler, pro-forms and generic verbs are stripped: two content terms, or one after a choice or placement cue ("go with Postgres", "can be moved into staging"), or an id (`PROJ-12`, `#31`). "Alright then, let's just do it." and "Yep, we'll go with that one." no longer make ledger rows.
+
 ## [1.58.1] - 2026-12-01
 
 ### Fixed
