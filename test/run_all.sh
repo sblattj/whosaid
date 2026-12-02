@@ -22,6 +22,11 @@ LIMIT="${WHOSAID_TEST_FILE_TIMEOUT:-900}"
 LOGS="${WHOSAID_TEST_LOGS:-$(mktemp -d -t whosaid-tests)}"
 mkdir -p "$LOGS"
 
+# Python for every `uv run` below: sherpa-onnx ships wheels only up to its newest supported
+# CPython, and on a newer one (Homebrew's python3 moved to 3.15) uv builds the sdist, which needs
+# cmake. Raise the bound with the SHERPA_SPEC pin once that release has the wheels. An explicit
+# UV_PYTHON from the caller wins.
+export UV_PYTHON="${UV_PYTHON:-${WHOSAID_UV_PYTHON:->=3.11,<3.15}}"
 # The test dependency group in pyproject.toml, as --with flags (one source for the list).
 PY=(uv run --quiet)
 while IFS= read -r dep; do

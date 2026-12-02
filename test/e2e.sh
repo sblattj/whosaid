@@ -18,6 +18,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT_PATH="$SCRIPT_DIR/$(basename "${BASH_SOURCE[0]}")"
 REPO="$(cd "$SCRIPT_DIR/.." && pwd)"
 SHERPA_SPEC="${WHOSAID_SHERPA_SPEC:-sherpa-onnx==1.13.8}"
+# Python for every `uv run` below: sherpa-onnx ships wheels only up to its newest supported
+# CPython, and on a newer one (Homebrew's python3 moved to 3.15) uv builds the sdist, which needs
+# cmake. Raise the bound with the SHERPA_SPEC pin once that release has the wheels. An explicit
+# UV_PYTHON from the caller wins.
+export UV_PYTHON="${UV_PYTHON:-${WHOSAID_UV_PYTHON:->=3.11,<3.15}}"
 
 fail() {
   echo "FAIL: $1" >&2
