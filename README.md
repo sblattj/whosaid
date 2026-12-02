@@ -114,6 +114,13 @@ is checked with macOS `shasum` against a checksum verified from FFmpeg's signed 
 Existing usable tools are retained. Setup then warms the Python environments and downloads
 the models as usual.
 
+**The PyPI package** (`whosaid` on PyPI, what the MCP registry entry runs) is smaller than the
+git install. It ships the MCP server (`whosaid-mcp`) and a `whosaid` script that runs only the
+pure-Python subcommands `decisions`, `topics` and `drafts`; `whosaid --version` prints the
+package version. Any other subcommand exits 2 and points here, so
+`uvx --from whosaid==X whosaid ...` runs version X or fails, never another install on `PATH`
+(#256). Transcribing, recording and the rest need the `git clone` + `./bootstrap.sh` install.
+
 ## Commands
 
 | Command | What it does |

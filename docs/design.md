@@ -362,8 +362,9 @@ view, `--all-owners`, `--json`, and the `whosaid commitments` launcher command).
 
 ## Non-goals (v1)
 
-- No PyPI/npm packaging (`git clone` + `./bootstrap.sh` is the install story; a `uvx` package is a
-  possible later evolution).
+- No full PyPI/npm packaging (`git clone` + `./bootstrap.sh` is the install story). The PyPI
+  package carries only the MCP server and the pure-Python `decisions`, `topics` and `drafts`
+  subcommands (#256).
 - No daemonized/background recording. (`whosaid watch` ingests files another app already wrote;
   it never captures audio.)
 - No cloud fallback of any kind: local-only is the point, not a default. Ollama is contacted on

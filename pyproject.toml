@@ -59,6 +59,7 @@ Changelog = "https://github.com/sblattj/whosaid/blob/main/CHANGELOG.md"
 
 [project.scripts]
 whosaid-mcp = "whosaid.mcp_server:main"
+whosaid = "whosaid.pypi_cli:main"
 
 [tool.hatch.version]
 path = "lib/__init__.py"
