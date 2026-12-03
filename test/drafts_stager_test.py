@@ -114,6 +114,35 @@ class Args(unittest.TestCase):
         with patch.dict(os.environ, {"WHOSAID_CDP_PORT": "", "WHOSAID_TEAMS_CDP_PORT": "9555"}):
             self.assertEqual(ds.parse_args(["--chat", "a", "--md", "b"]).app_port, 9555)
 
+    def test_an_explicit_port_held_by_the_teams_app_is_app_mode(self):
+        """#263: --cdp-port 9333 (the app's port) used to mean browser mode, so pages weren't copied into the
+        Teams sandbox first and the app showed the chip, then dropped it."""
+        import http.server
+        import threading
+        for browser, app in (("Edg/157.0.4341.57", True), ("Chrome/150.0", False)):
+            class H(http.server.BaseHTTPRequestHandler):
+                def do_GET(self, b=browser):
+                    body = json.dumps({"Browser": b}).encode()
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def log_message(self, *a):
+                    pass
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            port = srv.server_address[1]
+            try:
+                with patch.dict(os.environ, {"WHOSAID_TEAMS_CDP_PORT": str(port)}):
+                    a = self.args("--cdp-port", str(port))
+                    self.assertIs(ds.resolve_port(a), app, browser)
+                    self.assertEqual(a.cdp_port, port)
+                # Edge on any other port answers Edg/ with the same User-Agent: still browser mode
+                with patch.dict(os.environ, {"WHOSAID_TEAMS_CDP_PORT": str(port + 1)}):
+                    self.assertIs(ds.resolve_port(self.args("--cdp-port", str(port))), False, browser)
+            finally:
+                srv.shutdown()
+
     def test_outbox_gate(self):
         with self.assertRaises(ds.StagerError) as e:
             ds.check_args(self.args(), env={})
@@ -663,6 +692,8 @@ class FakeTeams:
             return {"total": len(opts), "matches": out}
         if name == "to_chip":
             return args["name"] in self.to_chips
+        if name == "to_field":  # #263: the To field read; the fake never collapses it
+            return {"aria": "", "text": "", "chips": list(self.to_chips), "names": []}
         if name == "group_name_toggle":
             ok = self.newchat_open and not self.no_group_toggle
             return {"x": self.GROUP_TOGGLE_XY[0], "y": self.GROUP_TOGGLE_XY[1]} if ok else None

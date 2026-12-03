@@ -138,8 +138,32 @@
   pills.setAttribute("data-tid", "people-picker-selected-users");
   picker.after(pills);
   let plist = null;
+  // ?realto=1 (#263): the To field the way the desktop app renders it (read live 2026-12-03). Each pick is a bare
+  // <span data-tid="people-picker-selected-user-<email>"> holding the name; the To label's aria-label lists the
+  // names ("To: A, B, C") until the 4th pick, then it is blank and the label reads "To:" + "Selected 4 users".
+  // ?realto=count also drops the name spans once collapsed (only the count is left). &leftover=1: New message
+  // opens on a To field still holding a pick from an earlier run.
+  const realto = q.get("realto");
+  const label = document.createElement("div");
+  label.setAttribute("data-tid", "people-picker-label-id");
+  if (realto) { picker.before(label); pills.removeAttribute("data-tid"); }
+  const email = n => n.toLowerCase().replace(/ /g, ".") + "@example.com";
+  const drawTo = () => {
+    pills.innerHTML = "";
+    const collapsed = fx.to.length >= 4;
+    label.setAttribute("aria-label", collapsed ? "" : "To: " + fx.to.join(", "));
+    label.innerHTML = collapsed ? `<div>To:</div><div>Selected ${fx.to.length} users</div>` : "<div>To:</div>";
+    if (collapsed && realto === "count") return;
+    fx.to.forEach(n => {
+      const c = document.createElement("span");
+      c.setAttribute("dir", "auto"); c.className = "fui-StyledText";
+      c.setAttribute("data-tid", "people-picker-selected-user-" + email(n)); c.textContent = n;
+      pills.appendChild(c);
+    });
+  };
   document.getElementById("new-message").addEventListener("click", () => {
-    fx.new_message = true; fx.to = [];
+    fx.new_message = true; fx.to = realto && q.get("leftover") === "1" ? ["Bo Chen"] : [];
+    if (realto) drawTo();
     picker.setAttribute("data-rect", "250,40,300,30");
     document.title = "Chat | New Message";
     send.removeAttribute("data-track-thread-id");
@@ -155,8 +179,10 @@
       o.innerHTML = `<div>${n}</div><div>Available</div>`;
       o.addEventListener("click", () => {
         fx.to.push(n);
-        const pill = document.createElement("span"); pill.setAttribute("data-tid", "people-picker-pill"); pill.textContent = n;
-        pills.appendChild(pill);
+        if (realto) drawTo(); else {
+          const pill = document.createElement("span"); pill.setAttribute("data-tid", "people-picker-pill"); pill.textContent = n;
+          pills.appendChild(pill);
+        }
         picker.value = ""; plist.remove(); plist = null;
         const hit = chats[[...fx.to].sort().join("|")];
         send.setAttribute("data-track-thread-id", hit ? hit[0] : "19:preview-" + fx.to.length);

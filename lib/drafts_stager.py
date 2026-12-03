@@ -152,6 +152,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import urllib.request
 
 # Anchored to the URL's host: a Teams URL inside another page's path or query must not match.
@@ -207,7 +208,12 @@ PEOPLE_PICKER_SEL = ('input[data-tid="people-picker-search"],input[aria-label^="
                      '[data-tid*="people-picker" i] input,[role=combobox][aria-label*="To:" i]')
 # The To label's aria-label lists the picked people: "To: Ann Lee, Bo Ray" (verified live 2026-11-10).
 TO_LABEL_SEL = '[data-tid="people-picker-label-id"]'
-TO_CHIP_SEL = '[data-tid*="people-picker" i] [data-tid*="pill" i],[data-tid*="people-picker" i] [data-tid*="persona" i]'
+# A pick in the desktop app is a bare <span data-tid="people-picker-selected-user-<email>"> holding the name (read live
+# 2026-12-03, #263); the pill/persona forms are the older guess, kept.
+TO_CHIP_SEL = ('[data-tid^="people-picker-selected-user-" i],'
+               '[data-tid*="people-picker" i] [data-tid*="pill" i],[data-tid*="people-picker" i] [data-tid*="persona" i]')
+# From the 4th pick on the label's aria-label is blank and it reads "To:" + "Selected 4 users" (live 2026-12-03, #263).
+TO_COUNT_RE = re.compile(r"Selected (\d+) users?", re.I)
 # A new message's "Add group name and create a new group chat" toggle and the Group name input it reveals.
 # CHECKED live 2026-12-01 (Q896): with a name typed, Teams shows a blank 19:preview- chat even when an unnamed
 # group with the same members exists; without one it opens that group.
@@ -384,10 +390,35 @@ def _is_enter(params: dict) -> bool:
 
 # Which step the flow is in, for the "timed out during <step>" message.
 STEP = ["starting"]
+LOG: list[str | None] = [None]
+
+
+def log_path(md: str, env=os.environ) -> str | None:
+    """Where the stager logs (#263): $WHOSAID_STAGER_LOG (off/0: nowhere), else stage.log next to a draft's
+    draft.md (a folder holding draft.json), else nowhere."""
+    v = (env.get("WHOSAID_STAGER_LOG") or "").strip()
+    if v.lower() in ("off", "0", "none"):
+        return None
+    if v:
+        return os.path.expanduser(v)
+    d = os.path.dirname(os.path.abspath(md))
+    return os.path.join(d, "stage.log") if os.path.isfile(os.path.join(d, "draft.json")) else None
+
+
+def log(msg: str) -> None:
+    """One timestamped line in the stager log, best effort (never fails a stage)."""
+    if not LOG[0]:
+        return
+    try:
+        with open(LOG[0], "a", encoding="utf-8") as fh:
+            fh.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} [{os.getpid()}] {msg}\n")
+    except OSError:
+        pass
 
 
 def step(name: str) -> None:
     STEP[0] = name
+    log(f"step {name}")
 
 
 def deadline() -> float:
@@ -613,6 +644,13 @@ JS_TO_CHIP = (f"const l=document.querySelector({json.dumps(TO_LABEL_SEL)})?.getA
               "if(l.replace(/^To:\\s*/i,'').split(',').map(x=>x.trim()).includes(A.name))return true;"
               f"return [...document.querySelectorAll({json.dumps(TO_CHIP_SEL)})]"
               ".some(e=>e.innerText.trim().split('\\n')[0].trim()===A.name)")
+JS_TO_FIELD = ("const nm=t=>(t||'').replace(/\\s+/g,' ').trim();"
+               f"const l=document.querySelector({json.dumps(TO_LABEL_SEL)});"
+               "const aria=(l&&l.getAttribute('aria-label'))||'',text=l?nm(l.innerText||l.textContent):'';"
+               f"const chips=[...new Set([...document.querySelectorAll({json.dumps(TO_CHIP_SEL)})]"
+               ".map(e=>nm(((e.innerText||e.textContent)||'').split('\\n')[0])).filter(Boolean))];"
+               "const names=aria.replace(/^To:\\s*/i,'').split(',').map(nm).filter(Boolean);"
+               "return {aria,text,chips,names}")
 JS_MENTION_COUNT = f"return (ED()?.querySelectorAll({json.dumps(MENTION_SEL)}).length)||0"
 JS_MENTION_FIND = _XY + _OPTS
 _OWN = (f"const own=()=>[...document.querySelectorAll({json.dumps(OWN_MSG_SEL)})];"
@@ -1128,7 +1166,7 @@ async def new_chat(c: CDP, name: str, group_name: str | None = None) -> tuple[st
     if not btn:
         raise StagerError("no New chat control found (signed in?)")
     await c.click(btn["x"], btn["y"])
-    for person in people:
+    for i, person in enumerate(people):
         box = None
         for _ in range(20):
             box = await c.ev(op("people_picker", JS_PEOPLE_PICKER))
@@ -1137,22 +1175,59 @@ async def new_chat(c: CDP, name: str, group_name: str | None = None) -> tuple[st
             await nap(0.5)
         if not box:
             raise StagerError("no To field in the new chat")
+        before = await read_to(c)
+        if i == 0 and to_count(before):  # picks would add to someone else's list (a retry onto an earlier run's)
+            raise StagerError(f"the To field already holds {to_desc(before)} from an earlier run; close that new "
+                              "message in Teams (or remove those people) and stage again")
         await c.click(box["x"], box["y"])
         await type_into(c, PEOPLE_PICKER_SEL, person, "To field")
         m = await pick_person(c, person)
         full = m.get("name") or person
         stale = await open_thread_id(c)  # live: after the first chip Teams shows that person's 1:1 for a moment
         await c.click(m["x"], m["y"])
+        now = before
         for _ in range(20):
-            if await c.ev(op("to_chip", JS_TO_CHIP, name=full)):
+            now = await read_to(c)
+            if await c.ev(op("to_chip", JS_TO_CHIP, name=full)) or collapsed_holds(now, before, i + 1):
                 break
             await nap(0.5)
         else:
-            raise StagerError(f"the To field doesn't show {full}; stopping")
+            raise StagerError(f"the To field doesn't show {full}; stopping (To field: {to_desc(now)})")
+        log(f"to: picked {full}; To field: {to_desc(now)}")
+    last = await read_to(c)
+    if to_count(last) != len(people):
+        raise StagerError(f"the To field holds {to_count(last)} people, not the {len(people)} picked; stopping "
+                          f"(To field: {to_desc(last)})")
     if group_name:
         stale = await open_thread_id(c)
         await set_group_name(c, group_name)
     return name, stale
+
+
+async def read_to(c: CDP) -> dict:
+    """The To field as the page shows it: label aria-label and text, the picked names (chips) and, once Teams
+    collapses them, the "Selected N users" count (#263). Logged raw so a misread explains itself."""
+    f = await c.ev(op("to_field", JS_TO_FIELD)) or {}
+    m = TO_COUNT_RE.search(f"{f.get('text', '')} {f.get('aria', '')}")
+    f["count"] = int(m.group(1)) if m else None
+    return f
+
+
+def to_count(f: dict) -> int:
+    """People in the To field: the collapsed count when Teams shows one, else the most names any part lists."""
+    if f.get("count") is not None:
+        return f["count"]
+    return max(len(f.get("chips") or []), len(f.get("names") or []))
+
+
+def to_desc(f: dict) -> str:
+    return json.dumps({k: f.get(k) for k in ("aria", "text", "chips", "names", "count")}, ensure_ascii=False)
+
+
+def collapsed_holds(now: dict, before: dict, want: int) -> bool:
+    """A pick no name shows for still landed when Teams collapsed the field: "Selected N users" counts exactly the
+    WANT picks so far and grew with this click. Never on names alone: a listed name that is wrong still fails."""
+    return now.get("count") is not None and now["count"] == want and now["count"] > to_count(before)
 
 
 async def pick_person(c: CDP, person: str) -> dict:
@@ -1498,6 +1573,7 @@ def strip_mention_literals(md: str, names: list[str]) -> str:
 
 async def stage(a) -> dict:
     app = resolve_port(a)
+    log(f"port {a.cdp_port}, {'app' if app else 'browser'} mode")
     plain = strip_mention_literals(open(a.md, encoding="utf-8").read(), a.mention)
     html = md_to_html(plain)
     try:
@@ -1872,6 +1948,7 @@ async def attach(c: CDP, files: list[str], app: bool = False):
 async def _attach(c: CDP, files: list[str]):
     """The file-chooser intercept is always switched off again, even on failure."""
     before = await settled_chip_names(c)
+    log(f"attach {[os.path.basename(f) for f in files]}: chips before {before}")
     if before is None:
         raise StagerError("couldn't find the compose area to check the attachments")
     await c.s("Page.enable")
@@ -1887,6 +1964,7 @@ async def _attach(c: CDP, files: list[str]):
                 return
             await nap(0.5)
         missing = unmatched(files, names)
+        log(f"attach: chips now {names}")
         raise StagerError(f"attachment chip for {(missing or files)[0]} never showed up in the compose box "
                           f"(chips {len(before)} -> {len(names)}, wanted +{len(files)})")
     finally:
@@ -2048,10 +2126,20 @@ def probe_browser(port: int, timeout: float = 1.0) -> str | None:
 
 
 def resolve_port(a) -> bool:
-    """Settle a.cdp_port; True when it is the Teams desktop app's port (app mode). An explicit port
-    (flag or WHOSAID_CDP_PORT) is never probed and means browser mode."""
+    """Settle a.cdp_port; True when it is the Teams desktop app's port (app mode). An explicit port (flag or
+    WHOSAID_CDP_PORT) is used as given; it is app mode only when it is the app's port (WHOSAID_TEAMS_CDP_PORT,
+    default 9333) and answers as the app (Edg/). --cdp-port 9333 once meant browser mode, so pages weren't copied
+    into the app's sandbox and it dropped the chip (#263). Edge itself answers Edg/ too, with the same
+    User-Agent, so any other port stays browser mode."""
     if a.cdp_port is not None:
-        return False
+        try:
+            app_port = int(os.environ.get("WHOSAID_TEAMS_CDP_PORT") or "9333")
+        except ValueError:
+            return False
+        if a.cdp_port != app_port:
+            return False
+        b = probe_browser(a.cdp_port)
+        return bool(b and b.startswith("Edg/"))
     b = probe_browser(a.app_port)
     if b is not None and b.startswith("Edg/"):
         a.cdp_port = a.app_port
@@ -2110,32 +2198,61 @@ def check_args(a: argparse.Namespace, env=os.environ) -> None:
 def main(argv: list[str] | None = None) -> int:
     try:
         a = parse_args(sys.argv[1:] if argv is None else argv)
+        LOG[0] = log_path(a.md)
+        log(f"start: chat {a.chat!r}, attach {len(a.attach)}, mentions {len(a.mention)}, "
+            f"{'replace ' if a.replace else ''}{'new-chat ' if a.new_chat else ''}port {a.cdp_port or 'auto'}")
         check_args(a)
+        with open(a.md, encoding="utf-8") as fh:
+            staged_text = fh.read()
         res = asyncio.run(stage_with_deadline(a))
     except StagerError as e:
-        print(f"drafts_stager: {e}", file=sys.stderr)
-        return e.code
+        return fail(str(e), e.code)
     except (asyncio.TimeoutError, TimeoutError) as e:
-        print(f"drafts_stager: timed out: {e}", file=sys.stderr)
-        return 1
+        return fail(f"timed out: {e}")
     except OSError as e:
-        print(f"drafts_stager: {e}", file=sys.stderr)
-        return 1
+        return fail(str(e))
     except Exception as e:  # never a traceback: websocket failures, bad values, odd browser replies
         try:
             from websockets.exceptions import WebSocketException
         except ImportError:
             WebSocketException = ()  # type: ignore
         if isinstance(e, UnicodeDecodeError):
-            print(f"drafts_stager: input is not valid UTF-8: {e}", file=sys.stderr)
-            return 2
+            return fail(f"input is not valid UTF-8: {e}", 2)
         if isinstance(e, WebSocketException):
-            print(f"drafts_stager: browser connection failed: {type(e).__name__}: {e}", file=sys.stderr)
-            return 1
-        print(f"drafts_stager: unexpected {type(e).__name__}: {e}", file=sys.stderr)
-        return 1
+            return fail(f"browser connection failed: {type(e).__name__}: {e}")
+        return fail(f"unexpected {type(e).__name__}: {e}")
+    log(f"done: {json.dumps(res)}")
+    if a.bypass_outbox:
+        record_bypass(a.md, staged_text, res)
     print(json.dumps(res))
     return 0
+
+
+def fail(msg: str, code: int = 1) -> int:
+    """Print the error (and where the log is) to stderr and log it; returns CODE."""
+    log(f"failed (exit {code}) during {STEP[0]}: {msg}")
+    print(f"drafts_stager: {msg}", file=sys.stderr)
+    if LOG[0]:
+        print(f"drafts_stager: log: {LOG[0]}", file=sys.stderr)
+    return code
+
+
+def record_bypass(md: str, staged_text: str, res: dict) -> None:
+    """A --bypass-outbox run is outside `drafts stage`, which records stages: when --md is a draft's draft.md,
+    record it on that draft here (#263). Best effort: a failure is a warning, never a failed stage."""
+    d = os.path.dirname(os.path.abspath(md))
+    if os.path.basename(md) != "draft.md" or not os.path.isfile(os.path.join(d, "draft.json")):
+        return
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import drafts
+        if os.path.realpath(drafts.ddir(os.path.basename(d))) != os.path.realpath(d):
+            return  # a draft folder outside the outbox this whosaid reads
+        r = drafts.record_bypass_stage(os.path.basename(d), staged_text, res)
+        log(f"recorded on draft {os.path.basename(d)}: {r}")
+    except Exception as e:  # noqa: BLE001 - the stage itself worked
+        print(f"drafts_stager: warning: staged, but couldn't record it on the draft: {type(e).__name__}: {e}",
+              file=sys.stderr)
 
 
 if __name__ == "__main__":

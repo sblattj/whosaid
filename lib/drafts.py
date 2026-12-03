@@ -3120,6 +3120,27 @@ def _stage_sent_guard(wsp: Path, m: dict, dry_run: bool) -> dict | None:
     return None
 
 
+def record_bypass_stage(draft_id: str, staged_text: str, out: dict | None = None) -> str:
+    """The stager ran with --bypass-outbox (outside stage) and pasted STAGED_TEXT from this draft's draft.md:
+    record it the way stage() does (#263), on draft.json as it is now. Marked staged only while the draft is
+    open and draft.md still holds that text; otherwise just an event. Returns what it recorded."""
+    m = load(draft_id)
+    md = ddir(draft_id) / "draft.md"
+    tail = json.dumps(out or {})[-500:]
+    if m["status"] not in OPEN:
+        _event(m, "staged-outside-outbox", bypass_outbox=True, note=f"draft is {m['status']}", out=tail)
+        kind = "event only: draft is " + m["status"]
+    elif (md.read_text() if md.exists() else None) != staged_text:
+        _event(m, "staged-outside-outbox", bypass_outbox=True, note="draft.md changed while staging", out=tail)
+        kind = "event only: draft.md changed while staging"
+    else:
+        m["status"], m["staged_hash"], m["staged_at"] = "staged", content_hash(m), now()
+        _event(m, "staged", bypass_outbox=True, out=tail)
+        kind = "staged"
+    save(m)
+    return kind
+
+
 def stager() -> list[str]:
     """WHOSAID_DRAFTS_STAGER when set (any chat app), else the built-in Teams web stager."""
     cmd = os.environ.get("WHOSAID_DRAFTS_STAGER", "").strip()
@@ -3304,6 +3325,7 @@ def stage(ids: list[str] | None = None, all_ready: bool = False, dry_run: bool =
                 res["would_run"].append({"id": draft_id, "argv": cmd + argv})
                 continue
             env = {**os.environ, "TEAMS_OUTBOX_LOCK": str(_lock_path())}
+            staged_hash = content_hash(m)  # what goes into Teams: read before the stager runs, not after
             # The stager's own stderr is captured until it exits, so the heads-up goes out from here (#221).
             print(f"{draft_id}: staging into {m['to']}; hands off the chat app (no Enter, no Send) until it "
                   "finishes", file=sys.stderr, flush=True)
@@ -3312,13 +3334,16 @@ def stage(ids: list[str] | None = None, all_ready: bool = False, dry_run: bool =
             except (OSError, subprocess.TimeoutExpired) as exc:
                 r = subprocess.CompletedProcess(cmd, 1, "", str(exc))
             tail = (r.stdout or "").strip().splitlines()[-1:] or [""]
+            # The stager can run minutes; draft.json may have been edited meanwhile (#263): record the outcome on
+            # the draft as it is now, never by saving the copy loaded before the run.
+            m = load(draft_id)
             if r.returncode != 0:
                 msg = _stager_msg(r)
                 _event(m, "stage-failed", err=msg)
                 save(m)
                 res["failed"].append({"id": draft_id, "why": f"stager exit {r.returncode}: {msg}"})
                 break
-            m["status"], m["staged_hash"], m["staged_at"] = "staged", content_hash(m), now()
+            m["status"], m["staged_hash"], m["staged_at"] = "staged", staged_hash, now()
             try:  # the stager proved this id is the chat it typed into: keep it for the next stage (#219)
                 got = (json.loads(tail[0]) or {}).get("thread_id") if tail[0].startswith("{") else None
             except ValueError:
@@ -3328,6 +3353,7 @@ def stage(ids: list[str] | None = None, all_ready: bool = False, dry_run: bool =
                 m["thread_id"], m["thread_id_source"] = str(got), "staged"
             _event(m, "staged", out=(r.stdout or "")[-500:])
             save(m)
+            sup = load(sup["id"]) if sup else None
             if sup and sup["status"] in OPEN:
                 sup["status"] = "superseded"
                 _event(sup, "superseded", by=draft_id)
@@ -3540,6 +3566,7 @@ def _stage_edit(draft_id: str, dry_run: bool, tab: str | None, wsp: Path | None,
     if dry_run:
         return res | {"would_run": argv}
     matchf.write_text(old)
+    h, to_text = edit_hash(m), _draft_text(m)  # what goes into the Edit box, read before the stager runs
     acquire_lock(f"stage --edit {draft_id}")
     try:
         env = {**os.environ, "TEAMS_OUTBOX_LOCK": str(_lock_path())}
@@ -3551,18 +3578,18 @@ def _stage_edit(draft_id: str, dry_run: bool, tab: str | None, wsp: Path | None,
             r = subprocess.CompletedProcess(argv, 1, "", str(exc))
     finally:
         release_lock()
+    m = load(draft_id)  # edits made while the stager ran are kept (#263)
     if r.returncode != 0:
         msg = _stager_msg(r)
         _event(m, "edit-failed", err=msg)
         save(m)
         raise DraftsError(f"stager exit {r.returncode}: {msg}")
-    h = edit_hash(m)
     # sent before #209 (no baseline hash): pin one now, or the edit-staged event would read as "unchanged"
     m.setdefault("sent_edit_hash", "unknown")
     edits = m.setdefault("edits", [])
     edits.append({"n": len(edits) + 1, "staged_at": now(),
                   "mid": where.get("mid") or (m.get("sent_message") or {}).get("mid"), "rev": len(revisions(m)),
-                  "from_text": old, "to_text": _draft_text(m), "hash": h, "edited_at": None})
+                  "from_text": old, "to_text": to_text, "hash": h, "edited_at": None})
     m["edit_staged_hash"] = h
     _event(m, "edit-staged", n=len(edits), message=where, out=(r.stdout or "")[-300:])
     save(m)

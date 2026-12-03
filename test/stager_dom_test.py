@@ -360,6 +360,75 @@ class OpenChatAgainstFixtureDom(unittest.TestCase):
         self.assertFalse(st["sent"])
 
 @unittest.skipIf(WHY_NOT and not os.environ.get("WHOSAID_REQUIRE_DOM_TEST"), f"no DOM engine: {WHY_NOT}")
+class ToFieldAgainstFixtureDom(unittest.TestCase):
+    """#263: the To field as the desktop app renders it. Picks are bare people-picker-selected-user-<email> spans,
+    and from the 4th pick on the label collapses to "Selected N users"; the stager stopped there with "the To field
+    doesn't show <name>" while every person was picked."""
+    FOUR = "Ann Lee, Bo Chen, Cy Dee and Dee Dee"
+
+    def setUp(self):
+        if WHY_NOT:
+            self.fail(f"WHOSAID_REQUIRE_DOM_TEST is set but {WHY_NOT}")
+        self.tmp = tempfile.TemporaryDirectory(prefix="stager-dom-")
+        d = Path(self.tmp.name)
+        self.md, self.lockd, self.log = d / "draft.md", d / "lock", d / "stager.log"
+        self.md.write_text("the staging hosts are in [the runbook](https://example.com/rb)\n")
+        self.lockd.mkdir()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def stage(self, mode, chat, *extra):
+        f = DomTeams(mode=mode)
+        env = {**os.environ, "WHOSAID_STAGER_TIME_SCALE": "0.02", "TEAMS_OUTBOX_LOCK": str(self.lockd),
+               "WHOSAID_STAGER_LOG": str(self.log)}
+        try:
+            r = subprocess.run([sys.executable, SCRIPT, "--chat", chat, "--md", str(self.md), "--cdp-port",
+                                str(f.port), *extra], capture_output=True, text=True, env=env, timeout=120)
+            st = f.state()
+        finally:
+            f.close()
+        return r, st
+
+    def test_four_people_stage_although_the_label_collapses_to_selected_4_users(self):
+        for mode in ("realto=1", "realto=count"):
+            r, st = self.stage(mode, self.FOUR)
+            self.assertEqual(r.returncode, 0, (mode, r.stderr))
+            self.assertEqual(st["to"], ["Ann Lee", "Bo Chen", "Cy Dee", "Dee Dee"])
+            self.assertIn('href="https://example.com/rb"', st["compose"])
+            self.assertFalse(st["sent"])
+
+    def test_two_people_are_read_from_the_selected_user_spans(self):
+        r, st = self.stage("realto=1", "Ann Lee, Cy Dee")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(st["to"], ["Ann Lee", "Cy Dee"])
+
+    def test_a_to_field_left_from_an_earlier_run_stops_before_any_pick(self):
+        r, st = self.stage("realto=1&leftover=1", self.FOUR)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("already holds", r.stderr)
+        self.assertIn("Bo Chen", r.stderr)
+        self.assertEqual(st["to"], ["Bo Chen"], "picked people into a To field it didn't start")
+        self.assertEqual(st["compose"], "")
+        self.assertFalse(st["sent"])
+
+    def test_the_stager_logs_its_steps_and_the_raw_to_field_reads(self):
+        r, _ = self.stage("realto=1&leftover=1", self.FOUR)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertTrue(self.log.exists(), "no stager log written")
+        log = self.log.read_text()
+        self.assertIn("step opening the chat with New message", log)
+        self.assertIn("Bo Chen", log, "the raw To-field read is not logged")
+        self.assertIn("already holds", log, "the error is not in the log")
+        self.assertIn(str(self.log), r.stderr, "the error doesn't point at the log")
+        r, _ = self.stage("realto=1", self.FOUR)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        log = self.log.read_text()
+        self.assertIn("Selected 4 users", log, "the To-field reads are not logged")
+        self.assertIn('"sent": false', log, "the result line is not logged")
+
+
+@unittest.skipIf(WHY_NOT and not os.environ.get("WHOSAID_REQUIRE_DOM_TEST"), f"no DOM engine: {WHY_NOT}")
 class SeeMoreAgainstFixtureDom(unittest.TestCase):
     """#223/Q896: a chat Teams keeps under a collapsed "See more" in the rail. A draft to its members goes through
     New message and the To picker, which shows that chat; a one-name stage still finds a row under See more."""

@@ -3303,3 +3303,69 @@ class AlwaysMergeTest(DraftsBase):
         self.assertTrue(any("ask_phrases" in w for w in v["warnings"]), v)
         with patch("drafts.always_merge", return_value=False):
             self.assertTrue(any("max_words" in w for w in drafts.voice_check(m)["warnings"]))
+
+
+class StageRecordTest(DraftsBase):
+    """#263: a stage records its outcome on draft.json as it is AFTER the stager ran, so an edit made meanwhile
+    survives; a --bypass-outbox stager run records the stage too."""
+
+    def stager_that_edits(self, code: int) -> str:
+        """A stager that edits the draft's draft.json mid-run (like another session would), then exits CODE."""
+        s = self.root / f"editing-stager-{code}.py"
+        s.write_text(
+            "import json, sys\n"
+            "md = sys.argv[sys.argv.index('--md') + 1]\n"
+            "p = md[:-len('draft.md')] + 'draft.json'\n"
+            "m = json.load(open(p)); m['topic'] = 'edited while staging'\n"
+            "m.setdefault('history', []).append({'at': 'x', 'event': 'written'})\n"
+            "open(p, 'w').write(json.dumps(m))\n"
+            + ("print('drafts_stager: boom', file=sys.stderr); sys.exit(1)\n" if code else "print('{\"sent\": false}')\n"))
+        return f"{sys.executable} {s}"
+
+    def test_failed_stage_keeps_an_edit_made_while_the_stager_ran(self):
+        did = self.ready()
+        with patch.dict(os.environ, {"WHOSAID_DRAFTS_STAGER": self.stager_that_edits(1)}):
+            r = drafts.stage([did])
+        self.assertIn("boom", r["failed"][0]["why"])
+        m = drafts.load(did)
+        self.assertEqual(m["topic"], "edited while staging", "the failed stage rewrote draft.json from its old copy")
+        self.assertEqual([e["event"] for e in m["history"]][-2:], ["written", "stage-failed"])
+        self.assertEqual(m["status"], "verified")
+
+    def test_staged_draft_keeps_an_edit_made_while_the_stager_ran(self):
+        did = self.ready()
+        want = drafts.content_hash(drafts.load(did))
+        with patch.dict(os.environ, {"WHOSAID_DRAFTS_STAGER": self.stager_that_edits(0)}):
+            r = drafts.stage([did])
+        self.assertEqual(len(r["staged"]), 1, r)
+        m = drafts.load(did)
+        self.assertEqual(m["topic"], "edited while staging")
+        self.assertEqual((m["status"], m["staged_hash"]), ("staged", want))
+
+    def run_bypass(self, did, result=None):
+        import asyncio
+        import drafts_stager as ds
+
+        async def fake(a):
+            return result or {"sent": False, "chat": "Chat | Test Person", "chars": 10}
+        with patch.object(ds, "stage_with_deadline", fake), patch.dict(os.environ, {"WHOSAID_STAGER_LOG": ""}):
+            return ds.main(["--chat", "Test Person", "--md", str(drafts.ddir(did) / "draft.md"), "--bypass-outbox"])
+
+    def test_bypass_outbox_stage_is_recorded_on_the_draft(self):
+        did = self.ready()
+        want = drafts.content_hash(drafts.load(did))
+        self.assertEqual(self.run_bypass(did), 0)
+        m = drafts.load(did)
+        self.assertEqual((m["status"], m["staged_hash"]), ("staged", want))
+        self.assertEqual(m["history"][-1]["event"], "staged")
+        self.assertTrue(m["history"][-1].get("bypass_outbox"))
+
+    def test_bypass_outbox_stage_of_a_file_outside_the_drafts_dir_records_nothing(self):
+        import drafts_stager as ds
+        md = self.root / "loose.md"
+        md.write_text("hi there")
+
+        async def fake(a):
+            return {"sent": False}
+        with patch.object(ds, "stage_with_deadline", fake), patch.dict(os.environ, {"WHOSAID_STAGER_LOG": ""}):
+            self.assertEqual(ds.main(["--chat", "Test Person", "--md", str(md), "--bypass-outbox"]), 0)
