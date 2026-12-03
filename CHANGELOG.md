@@ -6,6 +6,8 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.60.0] - 2026-12-03
+
 ### Added
 - A draft's recipients can change in place (#259): `whosaid_draft_write` takes `to` and `new_chat`, and the CLI has `whosaid drafts recipients ID [--to "A, B"] [--new-chat|--no-new-chat] [--thread-id ID]`. The change marks the draft stale until the next verify, drops the old chat's thread id unless a new one is passed, and is refused on a sent or staged draft (unstage first) or when another open draft already goes to the new recipients. Drafts whose recipients never change keep the same content hash.
 
