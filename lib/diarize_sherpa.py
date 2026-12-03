@@ -790,13 +790,23 @@ def estimate_speakers(X: np.ndarray, thresh: float = AGGLOM_THRESHOLD,
                     # #75: a bound caps the estimate, it never sets it. The primary
                     # saturated and the plateau abstained, so count the substantive
                     # voices against the BOUND (None = they alone reach it: k stays).
-                    n_sub = suggest_max_speakers(R, merges, thresh, eff_cap, min_speakers)
+                    # #262: the same minor same-voice absorb as the unbounded path,
+                    # or a bound (a workspace max_speakers = 8) made a 2-person call
+                    # come out as 5. Legacy keeps the #75 count with no absorb.
+                    absorbed = None
+                    if count_recovery_mode() == "legacy":
+                        n_sub = suggest_max_speakers(R, merges, thresh, eff_cap, min_speakers)
+                    else:
+                        n_sub, absorbed = substantive_voice_count(
+                            R, duration[reliable], merges, thresh, eff_cap, min_speakers)
                     if n_sub is not None:
                         k = n_sub
                         fallback = {"method": "bounded-substantive-count", "k": int(n_sub),
                                     "reliable_turns": int(len(reliable)),
                                     "excluded_short_turns": int(len(X) - len(reliable)),
                                     "bound": int(eff_cap)}
+                        if absorbed is not None:
+                            fallback["absorbed_minor"] = int(absorbed)
                 else:
                     n_sub = None
                     if count_recovery_mode() != "legacy":
@@ -2089,7 +2099,10 @@ def count_recovery_warning(estimate, before, after, fold_note=None):
     parts = []
     if estimate and estimate.get("fallback"):
         f = estimate["fallback"]
-        how = (f"the bound of {f['bound']} was only a cap, and counting substantive voices gave {f['k']} from "
+        folding = (f" (folding {f['absorbed_minor']} minor same-voice cluster(s))"
+                   if "absorbed_minor" in f else "")
+        how = (f"the bound of {f['bound']} was only a cap, and counting substantive voices{folding} "
+               f"gave {f['k']} from "
                if f.get("method") == "bounded-substantive-count" else
                f"the count saturated, so counting substantive voices (folding "
                f"{f.get('absorbed_minor', 0)} minor same-voice cluster(s)) gave {f['k']} from "

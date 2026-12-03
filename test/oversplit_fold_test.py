@@ -220,19 +220,40 @@ def test_legacy_env_restores_hint_only():
         check(d.estimate_speakers(X, durations=dur)["k"] == 2, "other values use the new path")
 
 
-def test_max_speakers_path_unchanged():
-    X, dur, _ = fixture()
-    results = []
-    for mode in (None, "legacy"):
-        with recovery_env(mode):
-            results.append(d.estimate_speakers(X, durations=dur, max_speakers=12))
-    for est in results:
+def test_bound_absorbs_same_voice_minors():
+    """#262: a max_speakers bound must only cap the count. Under a bound the
+    saturated path counted clusters with >= 3 substantive turns and absorbed
+    nothing, so this 2-voice fixture came out as 4 (2 unbounded); on a real
+    2-person call with a workspace bound of 8 it came out as 5."""
+    X, dur, groups = fixture()
+    for bound in (12, 8):
+        with recovery_env(None):
+            est = d.estimate_speakers(X, durations=dur, max_speakers=bound)
+            lab = d.cluster_estimated(X, est, dur)
         fb = est["fallback"]
-        check(fb["method"] == "bounded-substantive-count" and est["k"] == 4 and fb["bound"] == 12
-              and "absorbed_minor" not in fb and est["suggested_max"] is None,
-              f"#75 bounded path unchanged: {est}")
-    check(results[0]["fallback"] == results[1]["fallback"] and results[0]["k"] == results[1]["k"],
-          "bounded path independent of WHOSAID_COUNT_RECOVERY")
+        check(est["saturated"] is True, f"fixture must saturate the bound: {est['raw_k']}")
+        check(fb["method"] == "bounded-substantive-count" and fb["bound"] == bound,
+              f"bounded path stays auditable: {fb}")
+        check(est["k"] == 2 and fb["k"] == 2, f"a bound of {bound} must fold 2 voices to 2: {est}")
+        check(fb["absorbed_minor"] == 2, f"both same-voice minors absorbed under a bound: {fb}")
+        check(est["suggested_max"] is None, f"applied, not hinted: {est}")
+        for v in ("v0", "v1"):
+            labs = {int(lab[i]) for i, s in enumerate(groups) if s == v and dur[i] >= 1.0}
+            check(len(labs) == 1, f"{v} substantive turns on one label under bound {bound}: {labs}")
+        warning = d.count_recovery_warning(est, 2, 2)
+        check("bound of" in warning and "minor same-voice" in warning, warning)
+    # Through the real call site: headcount 2 once the guest is uncounted.
+    with recovery_env(None):
+        segs, _emb, speakers, seg_est, _ = d.cluster_segments(segments(X, dur), -1, max_speakers=8)
+    unc = d.uncounted_clusters(segs, {}, speakers, always=seg_est.get("guest_labels"))
+    check(len(speakers) - len(unc) == 2, f"headcount 2 under a bound: {speakers} - {unc}")
+    # Rollback: legacy restores the old bounded count (no absorb).
+    with recovery_env("legacy"):
+        old = d.estimate_speakers(X, durations=dur, max_speakers=12)
+    fb = old["fallback"]
+    check(fb["method"] == "bounded-substantive-count" and old["k"] == 4
+          and "absorbed_minor" not in fb and old["suggested_max"] is None,
+          f"legacy keeps the #75 bounded count: {old}")
 
 
 def test_helper_edges():
@@ -253,6 +274,6 @@ if __name__ == "__main__":
     test_brief_guest_keeps_own_label()
     test_guest_with_inherited_fragments_stays_uncounted()
     test_legacy_env_restores_hint_only()
-    test_max_speakers_path_unchanged()
+    test_bound_absorbs_same_voice_minors()
     test_helper_edges()
     print(f"PASS: {CHECKS} assertions")
