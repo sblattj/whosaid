@@ -6,6 +6,9 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Fixed
+- Install and diarization no longer try to build sherpa-onnx from source when the default `python3` is newer than its wheels. Homebrew's `python3` moved to 3.15, sherpa-onnx 1.13.8 ships wheels only through cp314, and `uv run` built the sdist, which fails without cmake. `whosaid`, `bootstrap.sh`, `test/e2e.sh` and `test/run_all.sh` export `UV_PYTHON=">=3.11,<3.15"` (overridable with `WHOSAID_UV_PYTHON`; a caller's own `UV_PYTHON` wins), and `pyproject.toml`'s `requires-python` carries the same bound so `uvx --from whosaid` picks a supported interpreter too. `test/sherpa_pin_test.py` keeps the range the same everywhere.
+
 ## [1.59.1] - 2026-12-01
 
 ### Fixed
