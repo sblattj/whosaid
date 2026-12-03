@@ -577,9 +577,47 @@ def _edited_since(m: dict, known: tuple[str, int] | None) -> bool:
     return m["edited_ms"] > seen and m["text"] != text
 
 
-def name_chats(data: dict, ws: Path | None) -> dict[str, str]:
-    """chat id -> the name to use: override, then the name the workspace already uses, then the rail guess."""
+_DEDUPE_SUFFIX = re.compile(r"\s+\([a-z]+ [0-9a-f]{6}\)$")  # "Name (chat 1a2b3c)", added below
+
+
+def _named(people) -> list[str]:
+    return [m for m in people or [] if m and not str(m).startswith("8:")]
+
+
+def _guess(c: dict, roster: dict | None) -> str:
+    """The rail guess, but an untitled group is named from its roster (#264): built from cached messages
+    alone, a group where only Bob has posted would be named "Bob Builder", like the 1:1 with Bob, and one
+    where nobody else has posted would get its raw id."""
+    if c.get("topic") or str(c.get("id", "")).endswith("@unq.gbl.spaces") or not _named((roster or {}).get("members")):
+        return c.get("name") or c.get("id", "")
+    return rail_name({"id": c.get("id", ""), "members": sorted(set(_named(roster["members"])) | set(_named(c.get("members"))))})
+
+
+def _fits(cid: str, c: dict, roster: dict | None, name: str) -> bool:
+    """An inherited name (a folder's, or the one its messages vote for) still describes the chat's real
+    participants (#264). A 1:1 id names both people, so its name must name the other one; an untitled group
+    with a known roster is never named as just one of its members, or by its raw id. When the participants
+    can't be told (an unresolved id, no roster), the inherited name stands."""
+    if not name:
+        return False
+    if name == cid or re.fullmatch(r"\d+:\S+@(?:thread\.\w+|unq\.gbl\.spaces)", name):  # a raw chat id
+        return False
+    if cid.endswith("@unq.gbl.spaces"):
+        other = _named(c.get("members"))
+        if not other:
+            return True
+        return any(re.search(r"(?<!\w)" + re.escape(w.lower()) + r"(?!\w)", name.lower())
+                   for o in other for w in (o, _first_name(o)))
+    members = _named((roster or {}).get("members"))
+    if c.get("topic") or len(members) < 2:
+        return True
+    return _DEDUPE_SUFFIX.sub("", name) not in members
+
+
+def _name_chats(data: dict, ws: Path | None) -> tuple[dict[str, str], set[str]]:
+    """(chat id -> name, the chat ids whose name a workspace folder records but no longer fits)."""
     by_mid, by_cid, overrides = workspace_names(ws)
+    rosters_ = data.get("rosters") or {}
     votes: dict[str, dict[str, int]] = {}
     for m in data["messages"]:
         n = by_mid.get(m["message_id"])
@@ -588,17 +626,24 @@ def name_chats(data: dict, ws: Path | None) -> dict[str, str]:
             v[n] = v.get(n, 0) + 1
     out: dict[str, str] = {}
     pinned = set()  # names set by an override or a folder that records this chat id
+    stale = set()  # a folder records this chat id under a name that names the wrong people
     for cid, c in data["chats"].items():
+        r = rosters_.get(cid)
+        fits = lambda n: _fits(cid, c, r, n)  # noqa: E731
+        good_votes = {n: k for n, k in (votes.get(cid) or {}).items() if fits(n)}
         if cid in overrides:
             out[cid] = overrides[cid]
             pinned.add(cid)
-        elif cid in by_cid:
+        elif cid in by_cid and fits(by_cid[cid]):
             out[cid] = by_cid[cid]
             pinned.add(cid)
-        elif votes.get(cid):
-            out[cid] = max(votes[cid].items(), key=lambda kv: kv[1])[0]
+        elif good_votes:
+            out[cid] = max(good_votes.items(), key=lambda kv: kv[1])[0]
         else:
-            out[cid] = c.get("name") or cid
+            out[cid] = _guess(c, r) or cid
+        if cid in by_cid and cid not in pinned:
+            stale.add(cid)
+        votes[cid] = good_votes
     # Two chats with one name (two people called the same, a meeting chat titled like a 1:1) would
     # land in each other's name-only folders. The chat that owns the name keeps it: pinned, else the
     # one whose messages the workspace already files under it, else the most recent. The others get
@@ -615,7 +660,13 @@ def name_chats(data: dict, ws: Path | None) -> dict[str, str]:
             if cid != owner and cid not in pinned:
                 kind = (data["chats"][cid].get("kind") or "chat").lower()
                 out[cid] = f"{n} ({kind} {hashlib.sha1(cid.encode()).hexdigest()[:6]})"
-    return out
+    return out, stale
+
+
+def name_chats(data: dict, ws: Path | None) -> dict[str, str]:
+    """chat id -> the name to use: override, then the name the workspace already uses (while it still names
+    the real participants), then the rail guess."""
+    return _name_chats(data, ws)[0]
 
 
 # ---- queries ---------------------------------------------------------------------------
@@ -688,6 +739,39 @@ def chats(since_ms: int | None = None, ws: Path | None = None, path=None, channe
     return {"ok": True, **_meta(data), "self": data["self"].get("name"), "count": len(rows), "chats": rows}
 
 
+def relabel_folders(ws: Path, names: dict[str, str], dry_run: bool = False) -> list[dict]:
+    """Give the chat-day folders that record one of these chat ids its corrected name (#264): source.chat_name
+    and the "# Source:" line of teams.speakers.txt. Folders without a chat id are never touched."""
+    out: list[dict] = []
+    if not names:
+        return out
+    for sc in sorted(Path(ws).glob("*/teams.diarization.json")):
+        try:
+            data = json.loads(sc.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        src = data.get("source") or {}
+        cid, old = src.get("chat_id"), src.get("chat_name")
+        if src.get("kind") != "teams-chat" or cid not in names or not old or old == names[cid]:
+            continue
+        out.append({"folder": sc.parent.name, "chat_id": cid, "from": old, "to": names[cid]})
+        if dry_run:
+            continue
+        src["chat_name"] = names[cid]
+        sc.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        sp = sc.parent / "teams.speakers.txt"
+        try:
+            lines = sp.read_text(encoding="utf-8").split("\n")
+        except OSError:
+            continue
+        for i, line in enumerate(lines):
+            if line.startswith("# Source:") and f"({old})" in line:
+                lines[i] = line.replace(f"({old})", f"({names[cid]})", 1)
+                break
+        sp.write_text("\n".join(lines), encoding="utf-8")
+    return out
+
+
 def sync(ws: str | os.PathLike, since_ms: int | None = None, dry_run: bool = False, path=None,
          channels: bool = False, tz: str | None = None) -> dict:
     """Ingest cache messages the workspace does not have yet (by message id) into chat-day folders."""
@@ -696,14 +780,15 @@ def sync(ws: str | os.PathLike, since_ms: int | None = None, dry_run: bool = Fal
     if not ws.is_dir():
         raise CacheError(f"workspace {ws} is not a directory")
     data = load(path, channels=channels)
-    cname = name_chats(data, ws)
+    cname, stale = _name_chats(data, ws)
+    relabeled = relabel_folders(ws, {cid: cname[cid] for cid in stale}, dry_run=dry_run)
     have, _, _ = workspace_names(ws)
     edits = workspace_edits(ws)
     # new ids, plus known ones edited since they were ingested (#209): re-ingest replaces the text by id
     new = [m for m in data["messages"] if (since_ms is None or m["epoch_ms"] >= since_ms)
            and (m["message_id"] not in have or _edited_since(m, edits.get(m["message_id"])))]
     res = {"ok": True, **_meta(data), "workspace": str(ws), "new_messages": len(new), "folders": [],
-           "dry_run": dry_run}
+           "dry_run": dry_run, "relabeled": relabeled}
     if not new:
         return res
     res["edited_messages"] = sum(1 for m in new if m["message_id"] in have)

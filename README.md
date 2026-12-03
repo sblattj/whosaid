@@ -944,9 +944,13 @@ whosaid teams cache-status                 # where the cache is, when Teams last
 `--json` on each gives machine output; `--since` takes `90m`, `2h`, `3d`, `1w` or an ISO time.
 `sync` writes the same chat-day folders as `teams ingest` (scraper `teams-local-cache@1`) and
 passes only message ids the workspace does not have, so folders an earlier scrape wrote are
-merged into, not duplicated. Chat names come from the folders already in the workspace (matched
-by message id), else `[teams.chat_names]`, else the Teams left-rail name (topic, the other person
-for a 1:1, or the members' first names):
+merged into, not duplicated. Chat names come from `[teams.chat_names]`, else the folders already
+in the workspace (matched by chat id or message id) while that name still fits the chat's real
+participants, else the Teams left-rail name (topic, the other person for a 1:1, or the first names
+of the group's members from its roster, not only of those who posted). A 1:1's name must name the
+other person of its id, and an untitled group with a known roster is never named as one of its
+members or by its raw id; when a folder's name fails that, sync renames every folder recording that
+chat id (`source.chat_name` and the `# Source:` line) and reports them under `relabeled`:
 
 ```toml
 [teams]

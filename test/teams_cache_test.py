@@ -350,6 +350,99 @@ class Plumbing(unittest.TestCase):
         self.assertEqual(str(tc.cache_dir(p)), "/x/IndexedDB")
 
 
+class NamesMatchParticipants(unittest.TestCase):
+    """#264: a chat's folder title names its real participants: a 1:1 never keeps an inherited name for someone
+    else, and an untitled group is named from its roster, not for the one member who happened to post."""
+
+    QUIET = "19:quietgroup@thread.v2"  # Ann, Bob and Cat; only Bob has posted
+    SILENT = "19:silentgroup@thread.v2"  # Ann, Bob and Cat; only Ann has posted
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.ws = Path(self.tmp.name) / "ws"
+        self.ws.mkdir()
+        raw = raw_fixture()
+        for cid, who, t in ((self.QUIET, BOB, NOW - 5), (self.SILENT, SELF, NOW - 6)):
+            raw["conversations"].append({"id": cid, "type": "Chat",
+                                         "members": [{"id": SELF}, {"id": BOB}, {"id": CAT}]})
+            raw["replychains"].append({"conversationId": cid, "messageMap": {"a": msg(cid, t, who, "hey")}})
+        self.data = tc.decode(raw)
+        self.p = patch.object(tc, "load", lambda *a, **k: json.loads(json.dumps(self.data)))
+        self.p.start()
+
+    def tearDown(self):
+        self.p.stop()
+        self.tmp.cleanup()
+
+    def mids(self, cid):
+        return [m["message_id"] for m in self.data["messages"] if m["chat_id"] == cid]
+
+    def sidecar(self, folder, chat_name, mids, chat_id=None):
+        d = self.ws / folder
+        d.mkdir()
+        segs = [{"start": 0, "end": 0, "speaker": "Bob_Builder", "mid": str(m), "text": "x"} for m in mids]
+        (d / "teams.diarization.json").write_text(json.dumps({
+            "source": {"kind": "teams-chat", "chat_name": chat_name, "chat_id": chat_id, "day": "2020-01-01"},
+            "segments": segs, "roles": {}}))
+        (d / "teams.speakers.txt").write_text(f"# Source: ms-teams-chat ({chat_name}), scraped 2020-01-01\n")
+        return d
+
+    def test_one_on_one_drops_a_pinned_name_for_someone_else(self):
+        self.sidecar("2020-01-01-0900", "1:1 Ann/Cat", self.mids(DM)[:1], chat_id=DM)
+        self.assertEqual(tc.name_chats(self.data, self.ws)[DM], "Bob Builder")
+
+    def test_one_on_one_drops_a_voted_name_for_someone_else(self):
+        self.sidecar("2020-01-01-0900", "1:1 Ann/Cat", self.mids(DM)[:1])  # an old scraper folder, no chat id
+        self.assertEqual(tc.name_chats(self.data, self.ws)[DM], "Bob Builder")
+
+    def test_one_on_one_keeps_an_inherited_name_that_names_the_other_person(self):
+        self.sidecar("2020-01-01-0900", "Bob (work)", self.mids(DM)[:1], chat_id=DM)
+        self.assertEqual(tc.name_chats(self.data, self.ws)[DM], "Bob (work)")
+
+    def test_override_still_wins(self):
+        (self.ws / "whosaid.toml").write_text(f'[teams.chat_names]\n"{DM}" = "Cat\'s old phone"\n')
+        self.assertEqual(tc.name_chats(self.data, self.ws)[DM], "Cat's old phone")
+
+    def test_untitled_group_is_named_from_its_roster(self):
+        names = tc.name_chats(self.data, self.ws)
+        self.assertEqual(names[self.QUIET], "Bob, Cat")
+        self.assertEqual(names[DM], "Bob Builder", "the 1:1 keeps the bare person name")
+
+    def test_group_where_only_self_posted_is_not_named_by_its_id(self):
+        self.assertNotEqual(tc.name_chats(self.data, self.ws)[self.SILENT], self.SILENT)
+
+    def test_group_drops_an_inherited_single_person_name(self):
+        self.sidecar("2020-01-01-0900", "Bob Builder", self.mids(self.QUIET), chat_id=self.QUIET)
+        self.sidecar("2020-01-01-0901", f"{self.SILENT}", self.mids(self.SILENT), chat_id=self.SILENT)
+        names = tc.name_chats(self.data, self.ws)
+        self.assertEqual(names[self.QUIET], "Bob, Cat")
+        self.assertNotEqual(names[self.SILENT], self.SILENT)
+        self.assertEqual(names[DM], "Bob Builder")
+
+    def test_group_drops_a_suffixed_single_person_name(self):
+        self.sidecar("2020-01-01-0900", "Bob Builder (chat 1a2b3c)", self.mids(self.QUIET), chat_id=self.QUIET)
+        self.assertEqual(tc.name_chats(self.data, self.ws)[self.QUIET], "Bob, Cat")
+
+    def test_group_without_a_roster_keeps_its_inherited_name(self):
+        g = self.mids(GROUP)  # the fixture's GROUP has no members[] record
+        self.sidecar("2020-01-01-0900", "Bob Builder", g[:1], chat_id=GROUP)
+        self.assertEqual(tc.name_chats(self.data, self.ws)[GROUP], "Bob Builder")
+
+    def test_sync_relabels_id_matched_folders_only(self):
+        wrong = self.sidecar("2020-01-01-0900", "1:1 Ann/Cat", self.mids(DM)[:1], chat_id=DM)
+        no_id = self.sidecar("2020-01-01-0901", "1:1 Ann/Cat", [])
+        with patch.dict(os.environ, {"TZ": "UTC"}):
+            tc.sync(self.ws, None, tz="UTC")
+        src = json.loads((wrong / "teams.diarization.json").read_text())["source"]
+        self.assertEqual(src["chat_name"], "Bob Builder")
+        self.assertIn("(Bob Builder)", (wrong / "teams.speakers.txt").read_text())
+        self.assertEqual(json.loads((no_id / "teams.diarization.json").read_text())["source"]["chat_name"],
+                         "1:1 Ann/Cat")
+        titles = {json.loads(p.read_text())["source"]["chat_name"] for p in self.ws.glob("*/teams.diarization.json")
+                  if json.loads(p.read_text())["source"].get("chat_id") == DM}
+        self.assertEqual(titles, {"Bob Builder"})
+
+
 @unittest.skipUnless(os.environ.get("WHOSAID_TEAMS_CACHE_IT") == "1", "set WHOSAID_TEAMS_CACHE_IT=1 to read the real cache")
 class RealCache(unittest.TestCase):
     def test_reads(self):
