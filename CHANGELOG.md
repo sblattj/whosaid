@@ -8,6 +8,7 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ### Fixed
 - A `max_speakers` bound (a workspace `[diarize] max_speakers = 8` sets one on every ingest) no longer makes the speaker count worse than no bound. When the auto count saturated and the plateau recovery abstained, the bounded path counted every cluster with 3 or more substantive turns and folded none of them, so a 2-person call came out as 5 speakers with one person split over four labels. It now folds minor same-voice clusters the way the unbounded path does (`absorbed_minor` on the `bounded-substantive-count` fallback, named in the warning); `WHOSAID_COUNT_RECOVERY=legacy` keeps the old count (#262).
+- `whosaid search --speaker` (and `whosaid_search speaker=`) reads `_` in a speaker label as a space, so `Alice_Example` and `Alice Example` each find the person's turns in both meeting folders (`transcript.speakers.txt`) and Teams chat folders (`teams.speakers.txt`), in exact, meaning and hybrid mode. `_` and `%` in the filter are no longer SQL wildcards (#261)
 
 ## [1.59.1] - 2026-12-01
 

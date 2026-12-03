@@ -34,7 +34,8 @@ current directory when it holds _workspace.json or whosaid.toml):
                exact, meaning or both.
       meaning/hybrid fall back to exact (stderr: "engine: exact (fallback:
       <reason>)", exit 0) when no vectors exist or Ollama is down.
-      --speaker / --meeting are case-insensitive substring filters.
+      --speaker / --meeting are case-insensitive substring filters; --speaker reads '_' as
+      a space, so Alice_Example and Alice Example both match either label form (#261).
 
   context  <ws> <meeting-folder> <HH:MM:SS|MM:SS> [--before 60] [--after 120] [--json]
       The verbatim turns of one meeting inside [at-before, at+after], in time
@@ -396,11 +397,25 @@ def build(ws: Path, embed: bool = True, rebuild: bool = False, cfg: dict | None 
 
 # ---- query: exact -------------------------------------------------------------------
 
-def _filters(speaker: str | None, meeting: str | None) -> tuple[str, list]:
+_WS_RUN = re.compile(r"\s+")
+
+
+def speaker_key(label: str | None) -> str:
+    """A speaker label folded for the --speaker filter: lowercase, '_' read as a space, runs
+    of whitespace as one space. Meeting transcripts label a person Alice_Example while Teams
+    chat folders can label the same person Alice Example; both fold to 'alice example', so
+    either spelling of the filter finds both kinds of folder (#261)."""
+    return _WS_RUN.sub(" ", (label or "").replace("_", " ")).strip().lower()
+
+
+def _filters(conn: sqlite3.Connection, speaker: str | None, meeting: str | None) -> tuple[str, list]:
     where, params = "", []
-    if speaker:
-        where += " AND speaker LIKE ?"
-        params.append(f"%{speaker}%")
+    if speaker and speaker_key(speaker):
+        # a literal substring of the folded label: instr, not LIKE, so '_' and '%' in the
+        # filter are never wildcards
+        conn.create_function("speaker_key", 1, speaker_key, deterministic=True)
+        where += " AND instr(speaker_key(speaker), ?) > 0"
+        params.append(speaker_key(speaker))
     if meeting:
         where += " AND meeting LIKE ?"
         params.append(f"%{meeting}%")
@@ -419,7 +434,7 @@ def exact_hits(conn: sqlite3.Connection, q: str, k: int, speaker: str | None = N
     q = q.strip()
     if not q or k <= 0:
         return []
-    where, params = _filters(speaker, meeting)
+    where, params = _filters(conn, speaker, meeting)
     sql = (f"SELECT {SEG_COLS}, snippet(seg, 6, '»', '«', '…', {SNIPPET_TOKENS}), bm25(seg) "
            f"FROM seg WHERE seg MATCH ?{where} ORDER BY rank")
     attempts = [f"text : ({q})", q, f"text : ({_quote_tokens(q)})"]
@@ -518,7 +533,7 @@ def meaning_hits(conn: sqlite3.Connection, db: Path, cfg: dict, q: str, k: int,
     if not segs:
         raise SearchError("no embeddings match the current segments; run: whosaid index")
     qv = embed_texts(url, model, [q], QUERY_EMBED_TIMEOUT_S)[0]
-    spk_f = speaker.lower() if speaker else None
+    spk_f = speaker_key(speaker) or None
     mtg_f = meeting.lower() if meeting else None
     if np is not None and not isinstance(matrix, list):
         sims = matrix @ np.asarray(qv, dtype=np.float32)
@@ -532,7 +547,7 @@ def meaning_hits(conn: sqlite3.Connection, db: Path, cfg: dict, q: str, k: int,
         if sims[i] <= 0:      # descending order: nothing after this is related to the query
             break
         rid, m, src, spk, sec, ts, ln, txt = segs[i]
-        if spk_f and spk_f not in spk.lower():
+        if spk_f and spk_f not in speaker_key(spk):
             continue
         if mtg_f and mtg_f not in m.lower():
             continue
