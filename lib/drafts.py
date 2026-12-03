@@ -5,6 +5,7 @@ that wrote them, get their claims checked before the prose is written, and reach
 when the user stages them.
 
     whosaid drafts new --to "First Last" --topic <slug> [--page /abs/page.html ...] [--supersedes ID] [--new-chat]
+    whosaid drafts recipients ID [--to "A, B"] [--new-chat|--no-new-chat] [--thread-id ID]   unverified until verify
     whosaid drafts text ID (--file draft.md | -)          write the message
     whosaid drafts claims ID --file claims.json [--ws WS] write {claims, stakeholders, docs}; prints said turns
     whosaid drafts attach|detach ID /abs/page.html
@@ -225,7 +226,14 @@ def content_hash(m: dict) -> str:
     # Mentions are staged too, so they count; drafts without any hash exactly as before.
     if m.get("mentions"):
         h.update(b"mentions\0" + json.dumps(sorted(m["mentions"])).encode() + b"\0")
+    # #259: recipients count once write changed them away from the ones the draft started with
+    if m.get("recipients_original") and _recipients(m) != m["recipients_original"]:
+        h.update(b"recipients\0" + json.dumps(_recipients(m)).encode() + b"\0")
     return h.hexdigest()[:16]
+
+
+def _recipients(m: dict) -> dict:
+    return {"to": m.get("to") or "", "new_chat": bool(m.get("new_chat"))}
 
 
 def state(m: dict) -> str:
@@ -993,20 +1001,24 @@ def diff(draft_id: str, a: int | None = None, b: int | None = None) -> dict:
 
 def write(draft_id: str, text: str | None = None, claims: list | None = None, stakeholders: list | None = None,
           docs: list | None = None, pages: list[str] | None = None, remove_pages: list[str] | None = None,
-          force: bool = False, mentions: list[str] | None = None, thread_id: str | None = None) -> dict:
+          force: bool = False, mentions: list[str] | None = None, thread_id: str | None = None,
+          to: str | None = None, new_chat: bool | None = None) -> dict:
     """Replace the message text, mentions and/or the claims parts that are passed; add or remove pages.
     A changed text is kept as a new revision, tagged with the writing session. thread_id sets the
-    chat's Teams thread id ("" clears it)."""
+    chat's Teams thread id ("" clears it). to / new_chat change the recipients (#259): the draft reads
+    as stale until verified again, and the old chat's thread id is dropped unless thread_id is passed."""
     m = load(draft_id)
     # a sent draft takes a corrected text and its claims (for stage --edit, #209); Teams can't change a
     # sent message's attachments or mentions, so nothing else
-    edit_only = mentions is None and not pages and not remove_pages and thread_id is None
+    edit_only = (mentions is None and not pages and not remove_pages and thread_id is None
+                 and to is None and new_chat is None)
     if m["status"] not in OPEN and not (m["status"] == "sent" and edit_only):
         raise DraftsError(f"{draft_id} is {m['status']}" + (
             " (a sent draft takes only a corrected text, claims, stakeholders and docs, for stage --edit)"
             if m["status"] == "sent" else ""))
     guard(m, force)
     d = ddir(draft_id)
+    moved = _set_recipients(m, to, new_chat)
     for p in remove_pages or []:
         if p not in m["pages"]:
             raise DraftsError(f"not attached: {p} (attached: {', '.join(m['pages']) or 'none'})")
@@ -1020,6 +1032,10 @@ def write(draft_id: str, text: str | None = None, claims: list | None = None, st
         else:
             m.pop("thread_id", None)
             m.pop("thread_id_source", None)
+    elif moved and not m["new_chat"] and not m.get("group_name"):  # the new chat's id, as new() finds it
+        found = chat_thread_id(m, _voice_ws())
+        if found:
+            m["thread_id"], m["thread_id_source"] = found, "teams cache"
     if text is not None:
         text = text if text.endswith("\n") else text + "\n"
         md = d / "draft.md"
@@ -1050,6 +1066,37 @@ def write(draft_id: str, text: str | None = None, claims: list | None = None, st
 
 
 # ---- @mentions typed in the text: every @Name must be a real mention ------------------------
+
+def _set_recipients(m: dict, to: str | None, new_chat: bool | None) -> bool:
+    """#259: change TO and/or NEW_CHAT in place. True when they changed: the old chat's thread id is
+    dropped and the content hash moves, so the draft is unverified until the next verify."""
+    old = _recipients(m)
+    want = dict(old)
+    if to is not None:
+        want["to"] = to.strip()
+        if not want["to"]:
+            raise DraftsError('need the recipient, exactly as the chat list shows the name ("First Last")')
+    if new_chat is not None:
+        want["new_chat"] = bool(new_chat)
+    if want == old:
+        return False
+    if m["status"] == "staged":  # its text sits in the old chat's compose box; the next stage would --replace
+        raise DraftsError(f"{m['id']} is staged in {old['to']}: clear that compose box and run drafts unstage "
+                          f"{m['id']} first, then change the recipients")
+    if want["to"] != old["to"]:
+        check_group_name(m.get("group_name"), want["to"])
+        clash = [d["id"] for d in all_drafts()
+                 if d["status"] in OPEN and d["to"] == want["to"] and d["id"] != m["id"]]
+        if clash:
+            raise DraftsError(f"{want['to']} already has open draft(s) {', '.join(clash)}; Teams has one compose box "
+                              f"per chat: merge them (drafts merge) instead of moving {m['id']} there")
+    m.setdefault("recipients_original", old)
+    m["to"], m["new_chat"] = want["to"], want["new_chat"]
+    m.pop("thread_id", None)
+    m.pop("thread_id_source", None)
+    _event(m, "recipients", **{"from": old, "to": want})
+    return True
+
 
 def _chat_members(m: dict, ws=None) -> list[str]:
     """The people in the draft's chat: the names TO lists, plus the Teams desktop cache roster of its chat."""
@@ -3652,6 +3699,13 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("id")
     a.add_argument("thread_id", nargs="?", default="")
     a.add_argument("--force", action="store_true", help=force)
+    a = sub.add_parser("recipients", help="change who the draft goes to (#259); it is unverified until verified again")
+    a.add_argument("id")
+    a.add_argument("--to", help='the recipients, exactly as the chat list shows them ("First Last", "A, B and C")')
+    a.add_argument("--new-chat", action=argparse.BooleanOptionalAction, default=None,
+                   help="start a new chat (--no-new-chat: the existing one)")
+    a.add_argument("--thread-id", help="the new chat's Teams thread id; default: dropped, then from the Teams cache")
+    a.add_argument("--force", action="store_true", help=force)
     a = sub.add_parser("verify")
     a.add_argument("id")
     a.add_argument("--force", action="store_true", help=force)
@@ -3816,6 +3870,12 @@ def main(argv: list[str] | None = None) -> int:
         elif c == "mentions":
             write(args.id, mentions=args.names, force=args.force)
             print(", ".join(load(args.id).get("mentions") or []) or "(no mentions)")
+        elif c == "recipients":
+            if args.to is None and args.new_chat is None:
+                raise DraftsError("pass --to and/or --new-chat/--no-new-chat")
+            r = write(args.id, to=args.to, new_chat=args.new_chat, thread_id=args.thread_id, force=args.force)
+            m = load(args.id)
+            print(f"{m['id']}: to {m['to']}{' (new chat)' if m.get('new_chat') else ''}; {r['state']}")
         elif c == "thread-id":
             write(args.id, thread_id=args.thread_id, force=args.force)
             print(load(args.id).get("thread_id") or "(no thread id: the stager checks the chat title)")

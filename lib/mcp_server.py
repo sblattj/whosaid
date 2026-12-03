@@ -3569,7 +3569,10 @@ _DESC_DRAFT_WRITE = (
     "[{message_id, quote}], real turns, never a summary. stakeholders = [{name, speaker, why, searched: [topics], found}], docs = [{url, "
     "what}], mentions = [names], each replaced whole when passed. A changed text is kept as a new "
     "revision tagged with your session. pages = absolute page paths to add, remove_pages = ones to detach. thread_id = the chat's "
-    "Teams thread id (\"\" clears it; stage then checks the chat title). Write the claims "
+    "Teams thread id (\"\" clears it; stage then checks the chat title). to = the recipients, exactly as the "
+    "chat list shows them, and new_chat = start a new chat: either changes who the draft goes to in place (the "
+    "old chat's thread id is dropped unless thread_id is passed too; refused when another open draft already "
+    "goes there) and the draft is unverified until the next whosaid_draft_verify. Write the claims "
     "first and check each one before the text: a refuted claim must be marked dropped and left out "
     "of the text. Returns {ok, id, state, gate}; gate lists the claim and page gates verify would "
     "still refuse. verify also runs the voice lint on the text (one short paragraph, no greeting or "
@@ -3720,12 +3723,13 @@ def whosaid_draft_write(id: str, text: Optional[str] = None, claims: Optional[li
                         stakeholders: Optional[list[dict]] = None, docs: Optional[list[dict]] = None,
                         pages: Optional[list[str]] = None, remove_pages: Optional[list[str]] = None,
                         force: bool = False, mentions: Optional[list[str]] = None,
-                        thread_id: Optional[str] = None) -> dict:
+                        thread_id: Optional[str] = None, to: Optional[str] = None,
+                        new_chat: Optional[bool] = None) -> dict:
     """Replace the passed parts of one draft; returns its state and open gates."""
     import drafts
     return _drafts_call(drafts.write, id, text=text, claims=claims, stakeholders=stakeholders, docs=docs,
                         pages=pages, remove_pages=remove_pages, force=force, mentions=mentions,
-                        thread_id=thread_id)
+                        thread_id=thread_id, to=to, new_chat=new_chat)
 
 
 @mcp.tool(name="whosaid_draft_verify", description=_DESC_DRAFT_VERIFY, annotations=_DRAFT_WRITE_ANN)

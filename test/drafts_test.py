@@ -3134,6 +3134,129 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class RecipientsTest(DraftsBase):
+    """#259: write changes a draft's recipients (to, new_chat) in place; the draft is unverified until verified again."""
+
+    def test_to_change_makes_a_verified_draft_stale_until_verified(self):
+        did = self.ready(to="Alice Adams")
+        self.assertEqual(drafts.state(drafts.load(did)), "verified")
+        r = drafts.write(did, to="Alice Adams, Bob Brown")
+        m = drafts.load(did)
+        self.assertEqual(m["to"], "Alice Adams, Bob Brown")
+        self.assertEqual(r["state"], "stale, edited after verify")
+        ev = [h for h in m["history"] if h["event"] == "recipients"]
+        self.assertEqual(ev[-1]["from"], {"to": "Alice Adams", "new_chat": False})
+        self.assertEqual(drafts.verify(did)["state"], "verified")
+        self.assertEqual(drafts.state(drafts.load(did)), "verified")
+
+    def test_staged_draft_must_be_unstaged_before_a_recipient_change(self):
+        did = self.ready(to="Alice Adams")
+        drafts.stage([did])
+        self.assertEqual(drafts.load(did)["status"], "staged")
+        with self.assertRaises(drafts.DraftsError) as e:
+            drafts.write(did, to="Bob Brown")
+        self.assertIn("unstage", str(e.exception))
+        self.assertEqual(drafts.load(did)["to"], "Alice Adams")
+        drafts.unstage(did)
+        drafts.write(did, to="Bob Brown")
+        drafts.verify(did)
+        argv = drafts.stage([did], dry_run=True)["would_run"][0]["argv"]
+        self.assertEqual(argv[argv.index("--chat") + 1], "Bob Brown")
+        self.assertNotIn("--replace", argv, "a fresh stage into the new chat, not a replace")
+
+    def test_cache_finds_the_new_chats_thread_id(self):
+        did = self.ready(to="Alice Adams")
+        import teams_cache
+        names = {"19:ab@thread.v2": "Alice Adams and Bob Brown", "19:a@thread.v2": "Alice Adams"}
+        with patch.dict(os.environ, {"WHOSAID_TEAMS_CACHE": ""}), \
+                patch.object(teams_cache, "_leveldb", return_value=self.root), \
+                patch.object(teams_cache, "load", return_value={}), \
+                patch.object(teams_cache, "name_chats", return_value=names):
+            drafts.write(did, to="Alice Adams and Bob Brown")
+        m = drafts.load(did)
+        self.assertEqual((m.get("thread_id"), m.get("thread_id_source")), ("19:ab@thread.v2", "teams cache"))
+
+    def test_new_chat_change_makes_it_stale_and_changing_back_restores(self):
+        did = self.ready(to="Alice Adams")
+        drafts.write(did, new_chat=True)
+        m = drafts.load(did)
+        self.assertTrue(m["new_chat"])
+        self.assertEqual(drafts.state(m), "stale, edited after verify")
+        drafts.write(did, new_chat=False)
+        self.assertEqual(drafts.state(drafts.load(did)), "verified", "the verified recipients again")
+
+    def test_same_recipients_change_nothing(self):
+        did = self.ready(to="Alice Adams")
+        before = drafts.content_hash(drafts.load(did))
+        drafts.write(did, to="  Alice Adams ", new_chat=False)
+        m = drafts.load(did)
+        self.assertEqual(drafts.content_hash(m), before)
+        self.assertNotIn("recipients", [h["event"] for h in m["history"]])
+
+    def test_old_chats_thread_id_is_dropped_unless_a_new_one_is_passed(self):
+        did = self.ready(to="Alice Adams", thread_id="19:old@thread.v2")
+        drafts.write(did, to="Alice Adams, Bob Brown")
+        self.assertNotIn("thread_id", drafts.load(did))
+        drafts.write(did, to="Alice Adams, Bob Brown, Cy Cole", thread_id="19:new@thread.v2")
+        m = drafts.load(did)
+        self.assertEqual((m["thread_id"], m["thread_id_source"]), ("19:new@thread.v2", "given"))
+
+    def test_new_chat_drops_the_thread_id(self):
+        did = self.ready(to="Alice Adams", thread_id="19:old@thread.v2")
+        drafts.write(did, new_chat=True)
+        self.assertNotIn("thread_id", drafts.load(did))
+
+    def test_refused_when_another_open_draft_goes_to_the_new_recipients(self):
+        a = self.ready(to="Alice Adams")
+        drafts.new("Bob Brown", "other ask")
+        with self.assertRaises(drafts.DraftsError) as e:
+            drafts.write(a, to="Bob Brown")
+        self.assertIn("merge", str(e.exception))
+        self.assertEqual(drafts.load(a)["to"], "Alice Adams")
+
+    def test_empty_to_and_group_name_rules(self):
+        a = self.ready(to="Alice Adams, Bob Brown", group_name="Launch crew")
+        with self.assertRaises(drafts.DraftsError):
+            drafts.write(a, to="  ")
+        with self.assertRaises(drafts.DraftsError):
+            drafts.write(a, to="Alice Adams")  # a named new group needs two or more people
+        self.assertEqual(drafts.load(a)["to"], "Alice Adams, Bob Brown")
+
+    def test_sent_draft_refuses_a_recipient_change(self):
+        did = self.ready(to="Alice Adams")
+        m = drafts.load(did)
+        m["status"] = "sent"
+        drafts.save(m)
+        with self.assertRaises(drafts.DraftsError):
+            drafts.write(did, to="Bob Brown")
+
+    def test_unchanged_draft_hash_is_unchanged(self):
+        did = self.ready(to="Alice Adams")
+        m = drafts.load(did)
+        self.assertNotIn("recipients_original", m)
+        h = hashlib.sha256()
+        d = drafts.ddir(did)
+        for f in [str(d / "draft.md"), str(d / "claims.json"), *m.get("pages", [])]:
+            h.update(f.encode() + b"\0" + Path(f).read_bytes() + b"\0")
+        self.assertEqual(drafts.content_hash(m), h.hexdigest()[:16])
+
+    def test_cli_recipients(self):
+        did = self.ready(to="Alice Adams")
+        self.assertEqual(drafts.main(["recipients", did, "--to", "Alice Adams, Bob Brown", "--new-chat"]), 0)
+        m = drafts.load(did)
+        self.assertEqual((m["to"], m["new_chat"]), ("Alice Adams, Bob Brown", True))
+        self.assertEqual(drafts.main(["recipients", did, "--no-new-chat"]), 0)
+        self.assertFalse(drafts.load(did)["new_chat"])
+
+    def test_mcp_write_takes_to_and_new_chat(self):
+        did = self.ready(to="Alice Adams")
+        import mcp_server
+        r = mcp_server.whosaid_draft_write(id=did, to="Alice Adams, Bob Brown", new_chat=True)
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["state"], "stale, edited after verify")
+        self.assertIn("to = the recipients", mcp_server._DESC_DRAFT_WRITE)
+
+
 class AlwaysMergeTest(DraftsBase):
     """#246: open drafts to the same person always merge into one (the user reviews it before sending)."""
     ALWAYS_MERGE = None

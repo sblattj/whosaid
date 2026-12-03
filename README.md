@@ -627,6 +627,12 @@ whosaid drafts html                             # review page of every open draf
   you review it before sending. `[drafts] always_merge = false` in whosaid.toml lets `--new` make a
   second draft; `--supersedes ID` always does.
   `--mention NAME` records who to @mention; it is passed to the stager as `--mention`.
+- **Recipients can change in place.** `drafts recipients ID --to "Alice Adams, Bob Brown"
+  [--new-chat|--no-new-chat] [--thread-id ID]` (MCP: `whosaid_draft_write` with `to` / `new_chat`)
+  moves a draft to other people instead of a new draft plus a close. The draft is stale until the
+  next `verify`; the old chat's thread id is dropped (then found again from the Teams cache) unless
+  one is passed. It is refused on a sent draft, on a staged one (clear its compose box and `unstage`
+  first), and when another open draft already goes to the new recipients (merge instead).
 - **Every @Name in the text is a real mention.** `verify` reads each `@Name` in the prose (code spans,
   code blocks, mail addresses and URLs aside) that `mentions[]` doesn't cover and adds the full name
   it resolves to: a chat member by full name (the names in `to`, plus the Teams cache roster of the
