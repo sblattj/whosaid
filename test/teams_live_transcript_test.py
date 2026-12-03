@@ -284,6 +284,21 @@ class SourceOverFakeCdpTest(unittest.TestCase):
         self.assertIn("P2", {c[0] for c in f.calls})
         self.assertEqual(f.inputs(), [])
 
+    def test_call_page_that_stays_alive_after_the_call_ends_is_window_not_found(self):
+        """#265: the attached page keeps answering after the call ends, as neither a call nor an open
+        panel. The stream must look for the window again and say what --once says: window not found."""
+        ended = {"panel": False, "inCall": False, "rows": []}
+        f = FakeTeams([{"id": "P1", "title": "Sync call | Microsoft Teams", "eval": scripted([rows(("a", "one")), ended])}])
+        try:
+            evs = self.run_source(f, 4)
+            once = self.run_source(f, 1)
+        finally:
+            f.close()
+        self.assertEqual([e["status"] for e in once if "status" in e], ["window not found"])
+        self.assertEqual([e["status"] for e in evs if "status" in e], ["ok", "window not found"])
+        self.assertEqual([e["id"] for e in evs if "id" in e], ["a"])
+        self.assertEqual(f.inputs(), [])
+
     def test_without_a_title_a_non_call_page_is_not_taken(self):
         f = FakeTeams([{"id": "M", "title": "Microsoft Teams", "eval": scripted([{"panel": False, "inCall": False, "rows": []}])}])
         try:

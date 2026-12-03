@@ -29,7 +29,8 @@ Caveats (see the issue): speaker names are mostly absent (the author element is 
 often empty; speaker is "" then, and the recorder's diarization stays the source of truth); the list
 is virtualized (dedupe by id, gaps reported); the panel closes on rejoin (status "panel closed", run
 open-transcript); page ids change across rejoins, so the call window is found again by title (and a
-read-only probe for the call's hang-up control) on every reconnect, never cached by id.
+read-only probe for the call's hang-up control) on every reconnect, never cached by id; a page
+that outlives the call (no panel, no hang-up control) is dropped and the window found again (#265).
 
 Selectors: CHECKED = seen in a live Teams desktop call (the row, author and text data-tids, from the
 #242 prototype); UNVERIFIED = a guess until a live call confirms it (panel container, hang-up probe,
@@ -313,6 +314,11 @@ def run_source(port: int, title: str | None, interval: float, jsonl: bool, once:
                 except LiveError:
                     cdp.close()
                     cdp = None
+                # the page outlived the call (neither panel nor call left on it): find the window again,
+                # so the stream says what a fresh --once would (#265)
+                if cdp is not None and not (isinstance(read, dict) and (read.get("panel") or read.get("inCall"))):
+                    cdp.close()
+                    cdp, read = None, None
             if cdp is None:  # (re)connect: find the window again by title, never by a cached page id
                 try:
                     cdp, read = find_window(port, title, cdp_class)
