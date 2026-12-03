@@ -461,7 +461,13 @@ TRANSCRIBE FLAGS
                        varying-attendance team needs no exact --speakers count.
       --anchor-threshold F  Cosine ≥ F is required before --expected-speakers pins a
                        turn to a known voice. Default 0.70 (WHOSAID_ANCHOR_THRESHOLD).
-  -j, --jobs N         Parallel diarization workers for long audio (default: auto).
+      --attendees NAMES  The meeting's attendees, e.g. --attendees "Alice Liddell,Bob Builder".
+                       Default: read from the Teams/Outlook calendar cache by the
+                       recording's start time. An enrolled voice that was not invited
+                       needs the absorb bar (0.85) to name a speaker, and an unnamed
+                       speaker gets a suggested attendee in the cards (never a name).
+      --no-calendar    Skip the calendar attendee lookup (WHOSAID_CALENDAR_ATTENDEES=off).
+  -j, --jobs N        Parallel diarization workers for long audio (default: auto).
       --chunk-seconds S Window length for parallel diarization (default: auto).
       --no-chunk       Diarize with sherpa's whole-file clustering (no chunking, no count estimator).
       --absorb-threshold F  Cosine ≥ F folds a still-unnamed cluster into a known
@@ -2245,6 +2251,7 @@ cmd_transcribe() {
   local MIN_SPEAKERS=""
   local MAX_SPEAKERS=""
   local EXPECTED_SPEAKERS=()
+  local ATTENDEES=() NO_CALENDAR=0
   local ANCHOR_THRESHOLD=""
   local ME="${WHOSAID_OWNER:-}"
   local VOCAB=() CORRECTIONS=()
@@ -2268,6 +2275,8 @@ cmd_transcribe() {
       --min-speakers) MIN_SPEAKERS="$2"; shift 2 ;;
       --max-speakers) MAX_SPEAKERS="$2"; shift 2 ;;
       --expected-speakers) EXPECTED_SPEAKERS+=("$2"); shift 2 ;;
+      --attendees)  ATTENDEES+=("$2"); shift 2 ;;
+      --no-calendar) NO_CALENDAR=1; shift ;;
       --anchor-threshold) ANCHOR_THRESHOLD="$2"; shift 2 ;;
       --me)         ME="$2"; shift 2 ;;
       -j|--jobs)    JOBS="$2"; shift 2 ;;
@@ -2383,6 +2392,11 @@ cmd_transcribe() {
           local exp=""
           for exp in "${EXPECTED_SPEAKERS[@]}"; do dargs+=(--expected-speakers "$exp"); done
         fi
+        if [[ ${#ATTENDEES[@]} -gt 0 ]]; then
+          local att=""
+          for att in "${ATTENDEES[@]}"; do dargs+=(--attendees "$att"); done
+        fi
+        [[ "$NO_CALENDAR" == "1" ]] && dargs+=(--no-calendar)
         [[ -n "$ANCHOR_THRESHOLD" ]] && dargs+=(--anchor-threshold "$ANCHOR_THRESHOLD")
         [[ -n "$ME" ]] && dargs+=(--me "$ME")
         [[ -n "$JOBS" ]] && dargs+=(--jobs "$JOBS")
@@ -2717,9 +2731,9 @@ cmd_ingest() {
       -o|--outdir) log "ingest: -o/--outdir is not allowed — ingest places each meeting itself"; exit 1 ;;
       -n|--name)   log "ingest: -n/--name is not allowed — ingest names its outputs 'transcript'"; exit 1 ;;
       # transcribe flags that pass straight through
-      -m|--model|-l|--lang|-f|--format|--speakers|--min-speakers|--max-speakers|--expected-speakers|--anchor-threshold|-j|--jobs|--chunk-seconds|--absorb-threshold|--placed-absorb-threshold|--match-threshold|--ref-threshold|--me|--vocabulary|--correct)
+      -m|--model|-l|--lang|-f|--format|--speakers|--min-speakers|--max-speakers|--expected-speakers|--attendees|--anchor-threshold|-j|--jobs|--chunk-seconds|--absorb-threshold|--placed-absorb-threshold|--match-threshold|--ref-threshold|--me|--vocabulary|--correct)
                       passthrough+=("$1" "$2"); shift 2 ;;
-      --accurate|--fast|--diarize|--no-diarize|--no-chunk)
+      --accurate|--fast|--diarize|--no-diarize|--no-chunk|--no-calendar)
                       passthrough+=("$1"); shift ;;
       --)            shift; while [[ $# -gt 0 ]]; do AUDIO+=("$1"); shift; done ;;
       -h|--help)     cmd_help; exit 0 ;;

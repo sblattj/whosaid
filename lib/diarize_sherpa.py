@@ -1376,8 +1376,20 @@ def render_outputs(outdir: Path, base: str, segs: list, speakers: list, names: d
                    turns: list, snippets_n: int, detect_mode: str,
                    emb_name: str = EMB_NAME, count_warning: str | None = None,
                    roles: dict | None = None, local_names: set | None = None,
-                   uncounted: list | None = None) -> None:
-    """Write RTTM, the speaker-labeled transcript, and the human-facing speaker cards."""
+                   uncounted: list | None = None, suggestions: dict | None = None,
+                   attendees: list | None = None) -> None:
+    """Write RTTM, the speaker-labeled transcript, and the human-facing speaker cards.
+
+    `attendees` (calendar) and `suggestions` (suggest_names) only add header lines and a
+    card note (#260); a suggested name never labels a turn or the RTTM."""
+    suggestions = suggestions or {}
+
+    def hint(sp: str) -> str:
+        sg = suggestions.get(sp)
+        if not sg:
+            return ""
+        who = f"{sg['name']}?" if sg.get("name") else "one of " + ", ".join(sg["candidates"])
+        return f"{who} ({sg['why']})"
     talk = {sp: 0.0 for sp in speakers}
     nturns = {sp: 0 for sp in speakers}
     for s in segs:
@@ -1409,6 +1421,12 @@ def render_outputs(outdir: Path, base: str, segs: list, speakers: list, names: d
             if roles:  # per-speaker role tags (registry "role"); one line each
                 for nm in sorted(roles):
                     f.write(f"# Role: {nm} = {roles[nm]}\n")
+            if attendees:
+                f.write(f"# Attendees (calendar): {', '.join(person_label(a) for a in attendees)}\n")
+            shown = [sp for sp in counted if hint(sp)]
+            if shown:  # #260: a likely name for the reader, never a label on the turns below
+                f.write("# Suggested names (unconfirmed; turns keep SPEAKER_NN): "
+                        + "; ".join(f"{sp} -> {hint(sp)}" for sp in shown) + "\n")
             f.write("\n")
             for sp, start, texts in turns:
                 f.write(f"[{hms(start)}] {names[sp]}: {' '.join(texts)}\n\n")
@@ -1450,7 +1468,8 @@ def render_outputs(outdir: Path, base: str, segs: list, speakers: list, names: d
         g_talk = sum(talk[sp] for sp in clusters)
         role_tag = f"  [{roles[fn]}]" if roles and fn in roles else ""
         if fn in clusters:            # unnamed: final name IS the cluster id
-            label = f"{fn}  (UNIDENTIFIED)"
+            label = (f"{fn}  (UNIDENTIFIED; suggested: {hint(fn)})" if hint(fn)
+                     else f"{fn}  (UNIDENTIFIED)")
         elif fn in (local_names or set()):
             label = f"{fn}{role_tag}  (transcript-only label; registry untouched)"
         elif len(clusters) > 1:
@@ -1500,12 +1519,160 @@ PLACED_ABSORB_TURN_FLOOR = 0.40
 PLACED_ABSORB_SIBLING_MARGIN = 0.035
 
 
+# ---- meeting attendees from the calendar (#260) ---------------------------------------------
+# The calendar says who was invited. That narrows which enrolled voices may name a cluster
+# (name_clusters `attendees`) and lets an anonymous cluster carry a SUGGESTION: an attendee
+# with no placed voice. A suggestion is shown in the cards, the speakers.txt header and the
+# sidecar; it never labels a turn, so a reader sees "probably Bob" instead of guessing.
+
+RECORDING_STAMP_RE = re.compile(r"(\d{8}T\d{6}Z)")
+# An enrolled attendee scoring at least this against an anonymous cluster is preferred over
+# an unenrolled one when several attendees are unplaced. Below the naming bar on purpose:
+# it only orders suggestions.
+SUGGEST_MIN_SIM = 0.40
+# How early a recording may start before the event (same lead as teams_calendar).
+ATTENDEE_LEAD_MIN = 10
+
+
+def person_key(name: str) -> str:
+    """Compare form of a person's name: 'Bob Builder', 'bob_builder' -> 'bob builder'."""
+    return " ".join(str(name).replace("_", " ").split()).casefold()
+
+
+def person_label(name: str) -> str:
+    """Label form used for speakers (registry style): 'Bob Builder' -> 'Bob_Builder'."""
+    return "_".join(str(name).replace("_", " ").split())
+
+
+def recording_time_ms(audio: str, creation_time: str | None = None) -> int | None:
+    """When the recording started, epoch ms: the UTC stamp whosaid record puts in the file
+    name (20260105T100058Z-teams.m4a), else the container creation_time, else None."""
+    from datetime import datetime, timezone
+    m = RECORDING_STAMP_RE.search(Path(audio).name)
+    if m:
+        dt = datetime.strptime(m.group(1), "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+        return int(dt.timestamp() * 1000)
+    if creation_time:
+        try:
+            dt = datetime.fromisoformat(creation_time.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return int(dt.timestamp() * 1000)
+    return None
+
+
+def attendees_at(events: list, t_ms: int) -> list | None:
+    """Attendee names (organizer included, each once, invite order) of the event the
+    recording started in: start - ATTENDEE_LEAD_MIN <= t < end, cancelled skipped, the
+    nearest start winning a tie. None when no event covers t."""
+    lead = ATTENDEE_LEAD_MIN * 60000
+    hits = [ev for ev in events if not ev.get("cancelled")
+            and ev["start_ms"] - lead <= t_ms < max(ev["end_ms"], ev["start_ms"] + 60000)]
+    if not hits:
+        return None
+    ev = min(hits, key=lambda e: abs(e["start_ms"] - t_ms))
+    out, seen = [], set()
+    for nm in [a.get("name") for a in ev.get("attendees") or []] + [ev.get("organizer")]:
+        if nm and person_key(nm) not in seen:
+            seen.add(person_key(nm))
+            out.append(nm)
+    return out or None
+
+
+def calendar_attendees(audio: str, creation_time: str | None = None) -> list | None:
+    """Attendees of the calendar event this recording falls in, from the local Teams/Outlook
+    calendar cache (teams_calendar). None when the time is unknown, there's no cache, no
+    event matches, or WHOSAID_CALENDAR_ATTENDEES=off. Never raises: naming works without it."""
+    if os.environ.get("WHOSAID_CALENDAR_ATTENDEES", "").strip().lower() in ("0", "off", "no", "false"):
+        return None
+    t_ms = recording_time_ms(audio, creation_time)
+    if t_ms is None:
+        return None
+    try:
+        try:
+            import teams_calendar
+        except ImportError:  # installed as the whosaid package
+            from . import teams_calendar
+        events = teams_calendar.load().get("events") or []
+    except Exception as e:  # no cache, unreadable store: name without the calendar
+        log(f"calendar attendees: not available ({type(e).__name__})")
+        return None
+    return attendees_at(events, t_ms)
+
+
+def meeting_attendees(args, audio: str, creation_time: str | None = None,
+                      stored: list | None = None) -> list | None:
+    """--attendees wins, then attendees already stored in the sidecar, then the calendar."""
+    given = [n.strip() for spec in (getattr(args, "attendees", None) or []) for n in spec.split(",")
+             if n.strip()]
+    if given:
+        return given
+    if stored:
+        return list(stored)
+    if getattr(args, "no_calendar", False) or not audio:
+        return None
+    got = calendar_attendees(audio, creation_time)
+    if got:
+        log(f"calendar attendees: {', '.join(got)}")
+    return got
+
+
+def suggest_names(names: dict, cluster_emb: dict, registry_entries: list,
+                  attendees: list | None, counted: list | None = None) -> dict:
+    """{SPEAKER_NN: {"name", "candidates", "why", "similarity"?}} for anonymous clusters.
+
+    Candidates are the attendees whose voice is NOT placed in this meeting. One candidate:
+    it is the suggestion. Several: an enrolled one scoring >= SUGGEST_MIN_SIM against the
+    cluster (best first) is suggested; otherwise `name` is None and all are listed. No
+    attendees, or every attendee placed: no suggestion (a voice that was not invited is
+    never suggested). Suggestions never change `names`."""
+    if not attendees:
+        return {}
+    placed = {person_key(nm) for sp, nm in names.items() if nm != sp}
+    cands = [person_label(a) for a in attendees if person_key(a) not in placed]
+    if not cands:
+        return {}
+
+    def unit(v):
+        v = np.asarray(v, dtype=np.float32)
+        return v / (np.linalg.norm(v) + 1e-9)
+    prints = {}
+    for e in registry_entries or []:
+        k = person_key(e["name"])
+        if any(person_key(c) == k for c in cands):
+            prints.setdefault(k, []).append(unit(e["embedding"]))
+    out = {}
+    for sp in (counted if counted is not None else list(cluster_emb)):
+        if names.get(sp, sp) != sp or sp not in cluster_emb:
+            continue
+        ce = unit(cluster_emb[sp])
+        scored = sorted(((max(float(np.dot(ce, v)) for v in prints[person_key(c)]), c)
+                         for c in cands if person_key(c) in prints), reverse=True)
+        if len(cands) == 1:
+            rec = {"name": cands[0], "candidates": cands,
+                   "why": "the only calendar attendee without a placed voice"}
+        elif scored and scored[0][0] >= SUGGEST_MIN_SIM:
+            rec = {"name": scored[0][1], "candidates": cands,
+                   "why": "closest enrolled calendar attendee, below the naming bar"}
+        else:
+            rec = {"name": None, "candidates": cands,
+                   "why": "calendar attendees without a placed voice"}
+        sims = {c: round(s, 4) for s, c in scored}
+        if rec["name"] in sims:
+            rec["similarity"] = sims[rec["name"]]
+        out[sp] = rec
+    return out
+
+
 def name_clusters(cluster_emb: dict, ref_threshold: float, absorb_threshold: float,
                   registry_entries: list, ref_voices: list | None = None,
                   names: dict | None = None, report: list | None = None,
                   placed_absorb_threshold: float = DEFAULT_PLACED_ABSORB_THRESHOLD,
                   turn_emb: dict | None = None,
-                  turn_spans: dict | None = None) -> dict:
+                  turn_spans: dict | None = None,
+                  attendees: list | None = None) -> dict:
     """Assign real names to anonymous clusters in three passes and return the
     {SPEAKER_NN: name-or-self} map. Shared by the transcribe path and
     `relabel --auto` so both name clusters identically.
@@ -1630,6 +1797,13 @@ def name_clusters(cluster_emb: dict, ref_threshold: float, absorb_threshold: flo
     `turn_emb`         : optional {SPEAKER_NN: [per-turn embedding, ...]} for the
                          purity gate; absent => placed absorb falls back to
                          absorb_threshold.
+    `attendees`        : optional meeting attendee names from the calendar (#260). When
+                         given, a registry voice that is NOT an attendee needs
+                         max(ref_threshold, absorb_threshold) in pass 1 instead of
+                         ref_threshold, so an uninvited voice can't take a stranger's
+                         cluster on a middling score, while a near-certain match (someone
+                         who joined without an invite) still names. Records carry
+                         `attendee: True|False`. --ref clips are explicit and unaffected.
     `turn_spans`       : optional {SPEAKER_NN: [(start, end), ...]} parallel to
                          `turn_emb`; when given, absorb records that computed a purity
                          also carry `turns`, the per-turn inputs behind it (start, end,
@@ -1653,6 +1827,15 @@ def name_clusters(cluster_emb: dict, ref_threshold: float, absorb_threshold: flo
         return v / (np.linalg.norm(v) + 1e-9)
 
     known = [(e["name"], unit(e["embedding"])) for e in registry_entries]
+    invited = {person_key(a) for a in attendees} if attendees else None
+
+    def gate(voice):
+        """Pass-1 bar for `voice`, plus record fields saying whether it was invited."""
+        if invited is None:
+            return ref_threshold, {}
+        if person_key(voice) in invited:
+            return ref_threshold, {"attendee": True}
+        return max(ref_threshold, absorb_threshold), {"attendee": False}
 
     def blocker(cluster, voice, sim):
         """Margin gate: the placed voice (other than `voice`) this cluster scores at
@@ -1692,14 +1875,17 @@ def name_clusters(cluster_emb: dict, ref_threshold: float, absorb_threshold: flo
             break
         if entry_name in assigned or names.get(best, best) != best:
             continue
+        bar, inv = gate(entry_name)
+        if sim < bar:  # an uninvited voice below the strict bar (#260): left for the near-miss record
+            continue
         by = blocker(best, entry_name, sim)
         if by is not None:
             blocked_pairs.add((entry_name, best))
-            record(best, entry_name, sim, ref_threshold, False, "registry", blocked_by=by)
+            record(best, entry_name, sim, bar, False, "registry", blocked_by=by, **inv)
             log(f"  registry: {best} -/-> {entry_name} (sim {sim:.3f}) blocked: "
                 f"scores at least as high against {by}, already placed")
             continue
-        record(best, entry_name, sim, ref_threshold, True, "registry")
+        record(best, entry_name, sim, bar, True, "registry", **inv)
         names[best] = entry_name
         assigned.add(entry_name)
         registry_named.add(entry_name)
@@ -1712,9 +1898,10 @@ def name_clusters(cluster_emb: dict, ref_threshold: float, absorb_threshold: flo
         if not left:
             continue
         best = max(left, key=left.get)
-        record(best, entry_name, left[best], ref_threshold, False, "registry")
+        bar, inv = gate(entry_name)
+        record(best, entry_name, left[best], bar, False, "registry", **inv)
         log(f"  registry: {entry_name} best {best} sim {left[best]:.3f} "
-            f"< {ref_threshold}, left unnamed")
+            f"< {bar}{'' if inv.get('attendee', True) else ' (not an attendee)'}, left unnamed")
 
     # Pass 2: --ref clips (still-unnamed only; skip a name the registry already used),
     # assigned globally best-first like pass 1. Taking refs in argument order let a
@@ -2348,9 +2535,14 @@ def do_relabel(args) -> None:
         registry_matches: list = []
         # No turn_emb here: the sidecar keeps only centroids, so the purity gate
         # cannot run and placed absorb falls back to --absorb-threshold (#77).
+        attendees = meeting_attendees(args, (data.get("source") or {}).get("path") or "",
+                                      (data.get("source") or {}).get("creation_time"),
+                                      stored=data.get("attendees"))
+        data["attendees"] = attendees
         name_clusters(cluster_emb, args.ref_threshold, args.absorb_threshold,
                       registry_entries, ref_voices, names, report=registry_matches,
-                      placed_absorb_threshold=args.placed_absorb_threshold)
+                      placed_absorb_threshold=args.placed_absorb_threshold,
+                      attendees=attendees)
         # name_clusters only reports THIS run's decisions; keep the earlier matched
         # records for names that survived untouched, so the next --auto still knows
         # which names came from which pass (the provenance the drop rule reads).
@@ -2402,6 +2594,13 @@ def do_relabel(args) -> None:
     else:
         data.pop("roles", None)  # never leave a stale roles map behind
     data["local_labels"] = local_labels
+    attendees = data.get("attendees")
+    suggestions = suggest_names(names, cluster_emb,
+                                [] if args.no_registry else
+                                [x for x in load_registry().get("speakers", [])
+                                 if x.get("model") == emb_model and x.get("embedding")],
+                                attendees, counted=[sp for sp in speakers if sp not in uncounted])
+    data["suggestions"] = suggestions
     # #216: replay the transcribe run's backchannel decisions (no audio here).
     bc: dict = {}
     turns = build_turns(segs, data.get("whisper_json"), stored=data.get("backchannel"), decisions_out=bc)
@@ -2413,7 +2612,7 @@ def do_relabel(args) -> None:
                    detect_mode, emb_name=emb_model,
                    count_warning=data.get("count_warning"), roles=roles or None,
                    local_names={v["name"] for v in local_labels.values()},
-                   uncounted=uncounted)
+                   uncounted=uncounted, suggestions=suggestions, attendees=attendees)
     print(json.dumps({"num_speakers": num_counted, "uncounted": uncounted,
                       "clusters": names, "relabeled": True,
                       "count_estimate": data.get("count_estimate"),
@@ -2507,6 +2706,14 @@ def main() -> None:
                          "registry print instead of replacing it (same similarity guard)")
     ap.add_argument("--note", default=None, metavar="TEXT",
                     help="with --no-save: short provenance note stored with each local label")
+    ap.add_argument("--attendees", action="append", default=[], metavar="NAME[,NAME...]",
+                    help="the meeting's attendees (comma-separated and/or repeatable). Default: "
+                         "looked up in the local Teams/Outlook calendar cache by the recording's "
+                         "start time. An enrolled voice that is not an attendee then needs "
+                         "--absorb-threshold to name a cluster, and an unnamed cluster gets a "
+                         "suggested attendee (never a name). #260")
+    ap.add_argument("--no-calendar", action="store_true",
+                    help="don't look up attendees in the calendar (also WHOSAID_CALENDAR_ATTENDEES=off)")
     ap.add_argument("--no-registry", action="store_true",
                     help="do not auto-name clusters from the local speaker registry")
     ap.add_argument("--snippets", type=int, default=3,
@@ -2754,10 +2961,12 @@ def main() -> None:
                     "matched": True, "pass": "anchor", "turns": int(stat["turns"]),
                 })
 
+    attendees = meeting_attendees(args, args.audio, probe_creation_time(args.audio))
     name_clusters(cluster_emb, args.ref_threshold, args.absorb_threshold,
                   registry_entries, ref_voices, names, report=registry_matches,
                   placed_absorb_threshold=args.placed_absorb_threshold,
-                  turn_emb=turn_emb or None, turn_spans=turn_spans or None)
+                  turn_emb=turn_emb or None, turn_spans=turn_spans or None,
+                  attendees=attendees)
 
     # ---- persist identified speakers to the local registry (--save-speaker) ----
     local_labels: dict = {}
@@ -2831,6 +3040,8 @@ def main() -> None:
     uncounted = uncounted_clusters(segs, names, speakers,
                                    always=(count_estimate or {}).get("guest_labels"))
     num_counted = len(speakers) - len(uncounted)
+    suggestions = suggest_names(names, cluster_emb, registry_entries, attendees,
+                                counted=[sp for sp in speakers if sp not in uncounted])
 
     # ---- render RTTM + speaker-labeled transcript + snippet cards ----
     bc: dict = {}
@@ -2842,7 +3053,7 @@ def main() -> None:
     render_outputs(outdir, base, segs, speakers, names, turns, args.snippets, detect_mode,
                    count_warning=count_warning, roles=roles or None,
                    local_names={v["name"] for v in local_labels.values()},
-                   uncounted=uncounted)
+                   uncounted=uncounted, suggestions=suggestions, attendees=attendees)
 
     # ---- sidecar: segments + voiceprints so `whosaid relabel` is instant later ----
     sidecar = outdir / f"{base}.diarization.json"
@@ -2859,6 +3070,8 @@ def main() -> None:
         "channels": channels,
         "fold_evidence": fold_evidence,
         "registry_matches": registry_matches,
+        "attendees": attendees,
+        "suggestions": suggestions,
         "source": source_metadata(args.audio),
         "detect_mode": detect_mode,
         "count_warning": count_warning,
@@ -2891,6 +3104,7 @@ def main() -> None:
         "anchors": (anchor_info["names"] if anchor_info else None),
         "speakers": [names[sp] for sp in speakers],
         "clusters": {sp: names[sp] for sp in speakers},
+        "suggestions": suggestions,
         "registry_matches": registry_matches,
         "source": source_metadata(args.audio),
         "turns": len(segs),
