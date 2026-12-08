@@ -199,10 +199,15 @@ class SendBase(unittest.TestCase):
         self.fakes.append(f)
         return f
 
-    def staged(self, tid=TID, to="Ann Lee", mentions=("Ann Lee",)) -> str:
+    def staged(self, tid=TID, to="Ann Lee", mentions=("Ann Lee",), draft_id=None) -> str:
         """A draft verified and recorded staged into chat tid, as `drafts stage` leaves it."""
         r = drafts.new(to, "dns-records", pages=[str(self.page)], mentions=list(mentions))
         did = r["id"]
+        if draft_id is not None:
+            m = drafts.load(did)
+            drafts.ddir(did).rename(drafts.ddir(draft_id))
+            m["id"] = did = draft_id
+            drafts.save(m)
         drafts.write(did, text=MD, claims=CLAIMS["claims"], stakeholders=CLAIMS["stakeholders"], docs=[])
         v = drafts.verify(did, voice="off", reason="test")
         self.assertTrue(v.get("verified") or drafts.state(drafts.load(did)) == "verified", v)
@@ -355,21 +360,48 @@ class Refusals(SendBase):
         self.assertEqual(f.calls, [])
         self.assertEqual(self.log(), [])
 
-    def test_approval_words_must_plainly_say_send(self):
-        did = self.staged()
-        for i, (words, want) in enumerate((("A", "don't say send"), ("901a", "don't say send"), ("yes", "don't say send"),
-                                           ("sending later", "don't say send"), ("don't send", "hedge or negate"),
-                                           ("send if it looks fine", "hedge or negate"), ("wait, then send", "hedge or negate"),
-                                           ("do not send it", "hedge or negate"), ("no, send nothing", "hedge or negate"))):
-            f = self.fake()
-            r = self.send(f, did, words=words, decision=f"D-w{i}")
-            self.assertEqual(r["exit"], 1, (words, r))
-            self.assertIn(want, r["error"], words)
-            self.assertEqual(f.calls, [], words)
+    def test_plain_approval_forms(self):
+        did = self.staged(to="My notes")
+        fake = self.fake()
+        for words in ("send", "send it", "send now", "send 3", "send 20261201", "send draft 3",
+                      "yes send it", "please send", "Send 20261201 to my notes", "SEND",
+                      "  PLEASE \t SEND  DRAFT  3\n to    MY NOTES ", f"send {did}",
+                      f"yes send {did} to My notes"):
+            with self.subTest(words=words):
+                r = self.send(fake, did, words=words, dry_run=True)
+                self.assertEqual((r["result"], r["sent"], r["exit"]), ("dry-run", False, 0), r)
+        fake.no_input(self)
         self.assertEqual(self.log(), [])
-        f = self.fake()
-        r = self.send(f, did, words="Send 20261201 to my notes", decision="D-w-ok", dry_run=True)
-        self.assertEqual(r["exit"], 0, r)
+
+    def test_approval_with_exact_draft_id_and_destination(self):
+        fake = self.fake()
+        for topic, to, destination in (("notes-after-standup", "Hold Music Team", "Hold Music Team"),
+                                       ("wait-list", "Wait List", "wait list"),
+                                       ("if-cfg", "Fixture O’Neil", "Fixture O´tHER"),
+                                       ("quote-test", "Fixture “Docs”", 'fixture "docs"')):
+            with self.subTest(topic=topic):
+                did = self.staged(to=to, draft_id=f"20261208-0420-{topic}")
+                for words in (f"send {did}", f"send {did} to {to}"):
+                    self.assertEqual(self.send(fake, did, words=words, dry_run=True)["exit"], 0, words)
+                words = f"send 3 to {destination}"
+                r = self.send(fake, did, words=words, dry_run=True)
+                self.assertEqual(r["exit"], 1 if topic == "if-cfg" else 0, r)
+                if topic == "if-cfg":
+                    r = self.send(fake, did, words="send now to Fixture O´Neil", dry_run=True)
+                    self.assertEqual(r["exit"], 0, r)
+                for words in (f"send {did}-extra", f"send draft {did}", f"send 3 to the {to} chat"):
+                    self.assertEqual(self.send(fake, did, words=words, dry_run=True)["exit"], 1, words)
+        fake.no_input(self)
+        self.assertEqual(self.log(), [])
+
+    def test_question_mark_refuses_even_after_exact_destination(self):
+        did = self.staged(to="Fixture Questions?")
+        fake = self.fake()
+        self.assertEqual(self.send(fake, did, words="send it", dry_run=True)["exit"], 0)
+        out = self.send(fake, did, words="send it to Fixture Questions?")
+        self.assertEqual((out["exit"], out["sent"]), (1, False), out)
+        fake.no_input(self)
+        self.assertEqual(self.log(), [])
 
     def test_not_staged_with_current_content(self):
         did = self.staged()
@@ -493,17 +525,31 @@ class Refusals(SendBase):
         fake.no_input(self)
         self.assertEqual(self.log(), [])
 
-    def test_non_immediate_words_refuse(self):
-        did = self.staged()
+    def test_other_approval_words_refuse(self):
+        did = self.staged(to="My notes")
         fake = self.fake()
-        for words in ("don’t send", "cancel the send", "send it tomorrow", "send after Bob replies",
-                      "send once approved", "send when ready", "not yet", "send it if the chat matches",
-                      "send it next week", "send it in 5 minutes", "send at 3 pm", "send it Monday"):
+        for words in (
+            "A", "901a", "yes", "sending later", "wait, then send", "no, send nothing",
+            "don't send", "don’t send", "don´t send", "don`t send", "dont send", "do not send",
+            "DO NOT SEND", "do not send it", "cancel the send", "send it tomorrow", "tomorrow",
+            "send after Bob replies", "send if", "send if ok", "send if it looks fine", "send once",
+            "send once approved", "send when", "send when ready", "not yet", "not yet, send later",
+            "send later", "should I send?", "send?", "shall I send it?", "can you send it?", "send now?",
+            "send it... or not", "never mind, send it", "send it, actually no", "hmm, send?",
+            "send it eventually", "send it soon", "send it in a bit", "send it in an hour",
+            "send it tmrw", "send it at noon", "send on Friday", "send it on 12/9", "hold off, send it",
+            "send it pending review", "pending", "don't  send", "do n't send", "no send",
+            "send it, unless Bob objects", "send it except the link", "maybe send", "I'd send it",
+            "I would not send it", "send it - wait", "wait", "send it next week", "send it in 5 minutes",
+            "send at 3 pm", "send it Monday", "Send it.", "yes, send it!", "send it please", "send it now",
+            "send now please", "ok send it", "go ahead and send it", "send 1 👍", "send it, thanks",
+            "yes please send", "send it to Ann", "send it to Bob, not Ann Lee", "send it to my notes?",
+        ):
             with self.subTest(words=words):
                 out = self.send(fake, did, words=words, dry_run=True)
                 self.assertEqual((out["exit"], out["sent"]), (1, False), out)
-                self.assertIn("Type plain send and the draft", out["error"])
-        fake.no_input(self)
+                self.assertIn("Use send, send it, send now, send N, send draft N", out["error"])
+        self.assertEqual(fake.calls, [])
         self.assertEqual(self.log(), [])
 
     def test_decision_id_is_normalized_before_logging_and_reuse(self):
@@ -524,8 +570,34 @@ class Refusals(SendBase):
         fake = self.fake()
         out = self.send(fake, did)
         self.assertEqual((out["exit"], out["sent"]), (1, False), out)
-        self.assertIn("unreadable record", out["error"])
+        self.assertIn("unreadable or incomplete attempt on line 1", out["error"])
         fake.no_input(self)
+
+    def test_torn_log_scopes_refusals_to_draft_or_decision(self):
+        first = self.staged()
+        log = drafts.root() / ".send-log.jsonl"
+        for i, prefix in enumerate((
+            f'{{"event":"attempt","id":"{first}","decision_id":"D-1","approval":',
+            f'{{"approval":{{"decision_id":"D-1"}},"event":"attempt","id":"{first}","pid":',
+        )):
+            with self.subTest(prefix=prefix):
+                other = self.staged(to=f"Fixture Other {i}")
+                log.write_bytes(b"\n\x00\n\xff\n" + prefix.encode() + b"\xff")
+                fake = self.fake()
+                for did, decision in ((first, "D-2"), (other, "D-1")):
+                    r = self.send(fake, did, decision=decision, dry_run=True)
+                    self.assertEqual((r["exit"], r["sent"]), (1, False), r)
+                    self.assertIn("line 4", r["error"])
+                    self.assertIn("back up .send-log.jsonl", r["error"])
+                self.assertEqual(fake.calls, [])
+                self.assertEqual(self.send(fake, other, decision="D-2")["exit"], 0)
+                fake.one_press(self)
+                rows = log.read_bytes().split(b"\n")
+                self.assertEqual(json.loads(rows[4])["event"], "attempt")
+                self.assertEqual(json.loads(rows[5])["event"], "sent")
+                # A normal row after the torn one still protects its decision.
+                r = self.send(fake, first, decision="D-2", dry_run=True)
+                self.assertIn("already approved", r["error"])
 
     def test_complete_log_record_without_newline_stays_separate(self):
         did = self.staged()
@@ -633,6 +705,89 @@ sender.append_log = fail_outcome
         self.assert_unconfirmed(out, did, fake)
         self.assertEqual([row["event"] for row in self.log()], ["attempt"])
         self.assertIn("cannot write outcome", out["error"])
+
+    def test_failed_save_clears_only_its_own_attempt_before_press(self):
+        did = self.staged()
+        fake = self.fake()
+        with self.fault_in_sender("""
+def fail_save(draft):
+    raise OSError("fixture: cannot save draft")
+sender.drafts.save = fail_save
+"""):
+            out = self.send(fake, did)
+        self.assertEqual((out["exit"], out["sent"]), (1, False), out)
+        self.assertIn("Draft save failed. Nothing was pressed. The attempt was cleared", out["error"])
+        fake.no_input(self)
+        attempt, abort = self.log()
+        self.assertEqual((attempt["event"], abort["event"]), ("attempt", "aborted"))
+        self.assertEqual(attempt["attempt_id"], abort["attempt_id"])
+        other = self.staged(to="Fixture Other")
+        out = self.send(fake, other)
+        self.assertEqual((out["exit"], out["sent"]), (1, False), out)
+        self.assertIn("already approved the send of draft", out["error"])
+        fake.no_input(self)
+        self.assertEqual(self.send(fake, did)["exit"], 0)
+        fake.one_press(self)
+
+    def test_failed_save_and_abort_give_manual_repair_steps(self):
+        did = self.staged()
+        fake = self.fake()
+        with self.fault_in_sender("""
+append = sender.append_log
+def fail_abort(record):
+    if record["event"] == "aborted":
+        raise OSError("fixture: cannot record abort")
+    append(record)
+def fail_save(draft):
+    raise OSError("fixture: cannot save draft")
+sender.append_log = fail_abort
+sender.drafts.save = fail_save
+"""):
+            out = self.send(fake, did)
+        self.assertEqual((out["exit"], out["sent"]), (1, False), out)
+        self.assertIn("Draft save failed. Nothing was pressed", out["error"])
+        self.assertIn(self.log()[0]["attempt_id"], out["error"])
+        self.assertIn("back up .send-log.jsonl", out["error"])
+        self.assertNotIn("check the chat", out["error"])
+        fake.no_input(self)
+
+    def test_term_and_hup_emit_json_for_wrapper_and_child(self):
+        for direct in (False, True):
+            for sig in (signal.SIGTERM, signal.SIGHUP):
+                with self.subTest(direct=direct, sig=sig):
+                    did = self.staged(to=f"Fixture {int(direct)} {sig.name}")
+                    fake = self.fake(sends_ok=False)
+                    lock = self.root / "fixture-parent-lock"
+                    lock.touch()
+                    cmd = ([sys.executable, SENDER] if direct else [str(ROOT / "whosaid"), "drafts", "send"])
+                    cmd += [did, "--approved-by", "Tester", "--approval-words", "send it",
+                            "--decision-id", f"D-{int(direct)}-{sig.name}",
+                            "--expect-hash", drafts.content_hash(drafts.load(did)), "--expect-thread-id", TID,
+                            "--cdp-port", str(fake.port)]
+                    press = fake.press_send
+                    reached = threading.Event()
+
+                    def mark_pressed():
+                        press()
+                        reached.set()
+
+                    fake.press_send = mark_pressed
+                    env = {**os.environ, "WHOSAID_PYTHON": sys.executable, "TEAMS_OUTBOX_LOCK": str(lock),
+                           "WHOSAID_SENDER_CONFIRM": "30"}
+                    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env) as p:
+                        try:
+                            self.assertTrue(reached.wait(15), "the fake did not receive the press")
+                            os.kill(p.pid, sig)
+                            stdout, stderr = p.communicate(timeout=15)
+                        finally:
+                            if p.poll() is None:
+                                p.kill()
+                        self.assertEqual(p.returncode, 3, (stdout, stderr))
+                    lines = stdout.splitlines()
+                    self.assertEqual(len(lines), 1, stdout)
+                    out = json.loads(lines[0])
+                    self.assertIn(sig.name, out["error"])
+                    self.assert_unconfirmed(out, did, fake)
 
     def test_child_killed_after_press(self):
         did = self.staged()
@@ -750,9 +905,26 @@ for name in ("check_current_draft", "read_log", "append_log"):
         self.assertEqual((out["exit"], out["sent"]), (0, True), out)
         operations = trace.read_text().splitlines()
         self.assertEqual(operations[operations.index("title") + 1:operations.index("press")],
-                         ["check_current_draft", "read_log", "compose_state", "footer_chip_names",
-                          "send_hit", "append_log"], operations)
+                         ["check_current_draft", "compose_state", "footer_chip_names", "send_hit",
+                          "read_log", "append_log"], operations)
         fake.one_press(self)
+
+    def test_attempt_added_during_final_button_check_refuses(self):
+        did = self.staged()
+        fake = self.fake()
+        evaluate = fake.evaluate
+
+        def add_attempt(expr, session):
+            if expr.startswith("/*op:send_hit*/"):
+                dsend.append_log({"event": "attempt", "id": did, "decision_id": "D-1"})
+            return evaluate(expr, session)
+
+        fake.evaluate = add_attempt
+        out = self.send(fake, did)
+        self.assertEqual((out["exit"], out["sent"]), (1, False), out)
+        self.assertIn("already had a send attempt", out["error"])
+        fake.no_input(self)
+        self.assertEqual(len(self.log()), 1)
 
     def test_current_draft_rechecks_stamps_and_payload(self):
         did = self.staged()

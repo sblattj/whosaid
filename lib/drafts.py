@@ -97,9 +97,11 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -3391,9 +3393,9 @@ def send_log(draft_id: str | None = None) -> list[dict]:
     p = root() / ".send-log.jsonl"
     out = []
     if p.exists():
-        for line in p.read_text(encoding="utf-8").splitlines():
+        for line in p.read_bytes().split(b"\n"):
             try:
-                d = json.loads(line)
+                d = json.loads(line.decode("utf-8"))
             except ValueError:
                 continue
             if isinstance(d, dict) and (draft_id is None or d.get("id") == draft_id):
@@ -3408,6 +3410,23 @@ def send_error(error: str, *, exit_code: int = 1, draft_id: str | None = None) -
                 "error": f"{error}. Delivery is unconfirmed. Check the chat before taking any further action",
                 "exit": 3}
     return {**scope, "ok": False, "sent": False, "result": "not_sent", "error": error, "exit": exit_code}
+
+
+class SendInterrupted(Exception):
+    pass
+
+
+@contextmanager
+def send_signal_handlers():
+    def interrupt(signum, _frame):
+        raise SendInterrupted(f"Interrupted by {signal.Signals(signum).name}")
+
+    handlers = {sig: signal.signal(sig, interrupt) for sig in (signal.SIGTERM, signal.SIGHUP)}
+    try:
+        yield
+    finally:
+        for sig, previous in handlers.items():
+            signal.signal(sig, previous)
 
 
 def send(draft_id: str, approved_by: str | None = None, approval_words: str | None = None,
@@ -3448,11 +3467,11 @@ def send(draft_id: str, approved_by: str | None = None, approval_words: str | No
         with child:
             try:
                 stdout, stderr = child.communicate(timeout=300)
-            except (OSError, subprocess.TimeoutExpired, KeyboardInterrupt):
+            except (OSError, subprocess.TimeoutExpired, KeyboardInterrupt, SendInterrupted) as exc:
                 # The launcher can have an orphaned child. An empty log does not prove no dispatch.
                 child.kill()
-                return send_error("The sender stopped without a delivery result", exit_code=1 if dry_run else 3,
-                                  draft_id=draft_id)
+                reason = str(exc) if isinstance(exc, SendInterrupted) else "The sender stopped without a delivery result"
+                return send_error(reason, exit_code=1 if dry_run else 3, draft_id=draft_id)
     finally:
         release_lock()
 
@@ -4055,9 +4074,13 @@ def main(argv: list[str] | None = None) -> int:
             except ValueError:
                 r = send_error("--expect-mentions needs a JSON array of names", exit_code=2)
             else:
-                r = send(args.id, args.approved_by, args.approval_words, args.decision_id, args.approval_file,
-                         args.expect_hash, args.dry_run, args.tab, args.cdp_port, args.ws,
-                         expect_thread_id=args.expect_thread_id, expect_mentions=mentions)
+                try:
+                    with send_signal_handlers():
+                        r = send(args.id, args.approved_by, args.approval_words, args.decision_id, args.approval_file,
+                                 args.expect_hash, args.dry_run, args.tab, args.cdp_port, args.ws,
+                                 expect_thread_id=args.expect_thread_id, expect_mentions=mentions)
+                except SendInterrupted as exc:
+                    r = send_error(str(exc), exit_code=1 if args.dry_run else 3, draft_id=args.id)
             if r.get("error"):
                 print(f"send: {r['error']}", file=sys.stderr)
             print(json.dumps(r))

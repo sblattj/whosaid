@@ -146,6 +146,31 @@ class SendAgainstFixtureDom(unittest.TestCase):
     def test_struck_text_refuses(self):
         self.check_unstaged_markup("ed.querySelector('p').style.textDecoration='line-through'")
 
+    def test_bold_span_refuses(self):
+        self.check_unstaged_markup(
+            "const p=ed.querySelector('p'), span=document.createElement('span');"
+            "span.style.fontWeight='bold'; span.append(p.firstChild); p.prepend(span)"
+        )
+
+    def test_colored_span_refuses(self):
+        self.check_unstaged_markup(
+            "const p=ed.querySelector('p'), span=document.createElement('span');"
+            "span.style.color='red'; span.append(p.firstChild); p.prepend(span)"
+        )
+
+    def test_span_styled_by_class_refuses(self):
+        self.check_unstaged_markup(
+            "const p=ed.querySelector('p'), span=document.createElement('span'), css=document.createElement('style');"
+            "css.textContent='p { color: blue; } .fixture-accent { color: red; }'; document.head.append(css);"
+            "span.className='fixture-accent'; span.append(p.firstChild); p.prepend(span)"
+        )
+
+    def test_reply_card_outside_editor_refuses(self):
+        self.check_unstaged_markup(
+            "const card=document.createElement('div'); card.dataset.tid='quoted-reply-card';"
+            "card.textContent='Fixture quoted reply'; ed.before(card)"
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

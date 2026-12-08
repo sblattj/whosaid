@@ -19,8 +19,8 @@ dry runs included). With it set, the send still refuses (exit 1, no input dispat
     and its exact recorded Teams thread. A decision id already used for another draft is refused;
   - two or more mentions require the approved list in order; a snapshot receipt also matches the Teams app,
     destination, body and ordered attachments;
-  - the draft id has never had a send attempt (the send log has no `attempt` line for it, even one whose
-    outcome never got written because the process died): at most one send per draft, ever;
+  - the draft id has no prior attempt, except one recorded as aborted before a press. An attempt
+    with no recorded outcome still blocks sending;
   - the draft has a recorded Teams thread id of a real chat (19:...@thread.v2/.skype/.tacv2,
     19:...@unq.gbl.spaces, 48:notes): a new chat that hasn't been created yet has none, and anything that
     isn't one of those shapes (a preview or placeholder id) is refused;
@@ -32,10 +32,9 @@ dry runs included). With it set, the send still refuses (exit 1, no input dispat
 It never opens, navigates, activates or raises a tab, and never dispatches a key event or inserted text:
 its CDP wrapper refuses every Input.* call except the one mouse press on Send, armed once.
 
-Order under the sender's own file lock: re-read the draft and send log, read the compose box again,
-hit test the Send button, then append an `attempt` line (with the approval record) is appended to the send log
-(<drafts dir>/.send-log.jsonl, default ~/.drafts/.send-log.jsonl) and fsynced, then ONE mouse press
-(pressed + released) on Send. It then waits (WHOSAID_SENDER_CONFIRM seconds, default 15) for the compose
+Order under the sender's own file lock: re-read the draft, read the compose box again, hit test
+the Send button, re-read the send log, append and sync an `attempt` line with the approval record
+in <drafts dir>/.send-log.jsonl, save the draft, then press Send once (pressed + released). It then waits (WHOSAID_SENDER_CONFIRM seconds, default 15) for the compose
 box to empty and the message to show up as yours, logs `sent` (or `unconfirmed`) and marks the draft sent
 (history event "sent", how "send" or "send-unconfirmed", with the approval). --dry-run runs every check,
 dispatches no input and writes nothing (no attempt line, the decision id stays unused).
@@ -68,7 +67,7 @@ import re
 import sys
 import time
 import urllib.request
-import unicodedata
+import uuid
 from contextlib import contextmanager
 from html.parser import HTMLParser
 from pathlib import Path
@@ -78,16 +77,13 @@ import drafts  # noqa: E402
 import drafts_stager as ds  # noqa: E402
 
 SWITCH = "WHOSAID_DRAFTS_SEND"
-# Real chat ids only (fail closed): group/meeting chats, 1:1 chats, the self-chat.
-# The approver's quoted words must say send, plainly: a bare option letter ("A", "901a"), a yes, or a
-# hedged or negated phrase ("don't send", "send if it looks fine", "wait, then send") is not a send.
-SEND_WORD = re.compile(r"\bsend\b", re.I)
-NOT_PLAIN = re.compile(
-    r"\b(?:don'?t|never|not|no|stop|wait|hold|cancel(?:l?ed|l?ing)?|delay|postpone|schedule|"
-    r"later|tomorrow|tonight|unless|if|maybe|after|before|until|when|once|pending|"
-    r"next\s+(?:week|month|year)|(?:mon|tues|wednes|thurs|fri|satur|sun)day|"
-    r"in\s+\d+\s+(?:minutes?|hours?|days?|weeks?)|at\s+\d{1,2}(?::\d{2}|\s*[ap]\.?m))\b|n't\b", re.I)
-QUOTES = str.maketrans({"’": "'", "‘": "'", "ʼ": "'", "‛": "'", "“": '"', "”": '"', "‟": '"'})
+APPROVAL_WORDS = ("Use send, send it, send now, send N, send draft N, or send <exact draft ID>. "
+                  "You can prefix yes or please and append to <exact staged destination>")
+QUOTES = str.maketrans({"’": "'", "‘": "'", "ʼ": "'", "‛": "'", "´": "'", "`": "'",
+                       "“": '"', "”": '"', "‟": '"', "„": '"'})
+LOG_REPAIR = ("Stop draft senders and back up .send-log.jsonl in the drafts directory. "
+              "Restore the indicated record from a backup or remove that line only if you have "
+              "confirmed nothing was pressed. See the send log repair steps in the README")
 REAL_THREAD = re.compile(r"^(?:19:[^\s@]+@(?:thread\.(?:v2|skype|tacv2)|unq\.gbl\.spaces)|48:notes)$")
 EXIT_UNCONFIRMED = 3
 SNAPSHOT_FIELDS = ("app", "destination", "bodyHash", "attachments", "adapterHash", "body_file")
@@ -100,16 +96,27 @@ JS_SEND_TARGETS = (_FOOT + ds._XY + f"const f=FOOT();if(!f)return [];return [...
 MARKUP_TAGS = {"b": "strong", "strong": "strong", "i": "em", "em": "em", "code": "code", "pre": "pre",
                "ul": "ul", "ol": "ol", "li": "li", **{f"h{n}": f"h{n}" for n in range(1, 7)}}
 JS_COMPOSE_STATE = (
-    f"const e=ED();if(!e)return null;const ms={json.dumps(ds.MENTION_SEL)}, tags={json.dumps(MARKUP_TAGS)};"
+    _FOOT + f"const e=ED();if(!e)return null;const ms={json.dumps(ds.MENTION_SEL)}, tags={json.dumps(MARKUP_TAGS)};"
     """
     const nodes=[...e.querySelectorAll('*')], ments=nodes.filter(n=>n.matches(ms));
     const neutral=new Set(['p','div','span','br','a']), markup=[], unexpected=[];
+    const footer=FOOT();
+    if(footer?.querySelector('[data-tid="quoted-reply"],[data-tid="quoted-reply-card"]')){
+      unexpected.push('quoted reply');
+    }
     for(const n of [e,...nodes]){
       const tag=n.localName, style=getComputedStyle(n);
       if((style.textDecorationLine+' '+style.textDecoration).includes('line-through')){
         unexpected.push('strikethrough');
       }
       if(n===e)continue;
+      if(tag==='span'){
+        const parentStyle=getComputedStyle(n.parentElement);
+        if(n.style.length || (!n.closest(ms) && ['fontWeight','fontStyle','color'].some(
+            key=>style[key] && parentStyle[key] && style[key]!==parentStyle[key]))){
+          unexpected.push('styled span');
+        }
+      }
       if(!neutral.has(tag)&&!Object.hasOwn(tags,tag)){
         unexpected.push(tag);
       }else if(Object.hasOwn(tags,tag)&&!n.closest(ms)){
@@ -152,43 +159,91 @@ def sender_lock():
         yield
 
 
-def read_log() -> list[dict | None]:
+def log_prefix(text: str, decoder: json.JSONDecoder, *, approval=True) -> dict:
+    """Recover only complete JSON fields before a torn record's first parse error."""
+    remaining = text.lstrip().removeprefix("{").lstrip()
+    fields = {}
+    while remaining.startswith('"'):
+        key = None
+        try:
+            key, end = decoder.raw_decode(remaining)
+            remaining = remaining[end:].lstrip()
+            if not remaining.startswith(":"):
+                break
+            remaining = remaining[1:].lstrip()
+            value, end = decoder.raw_decode(remaining)
+        except ValueError:
+            if approval and key == "approval" and remaining.startswith("{"):
+                fields[key] = log_prefix(remaining, decoder, approval=False)
+            break
+        fields[key] = value
+        remaining = remaining[end:].lstrip()
+        if not remaining.startswith(","):
+            break
+        remaining = remaining[1:].lstrip()
+    return fields
+
+
+def read_log() -> list[dict]:
     try:
-        lines = log_path().read_bytes().splitlines()
+        lines = log_path().read_bytes().split(b"\n")
     except FileNotFoundError:
         return []
+    decoder = json.JSONDecoder()
     out = []
-    for line in lines:
+    for number, line in enumerate(lines, 1):
         try:
-            d = json.loads(line)
-        except ValueError:
-            d = None
-        out.append(d if isinstance(d, dict) else None)
+            text = line.decode("utf-8").strip()
+        except UnicodeDecodeError as exc:
+            text = line[:exc.start].decode("utf-8").lstrip()
+            if text.startswith("{"):
+                out.append({**log_prefix(text, decoder), "_damaged_line": number})
+            continue
+        # A sender record starts with "{". Blank lines and non-JSON debris cannot be an append prefix.
+        while text.startswith("{"):
+            try:
+                row, end = decoder.raw_decode(text)
+            except ValueError:
+                out.append({**log_prefix(text, decoder), "_damaged_line": number})
+                break
+            out.append({**row, "_line": number})
+            # Older logs can have two records on one line.
+            text = text[end:].lstrip()
     return out
 
 
-def log_refusals(draft_id: str, decision_id: str, log: list[dict | None]) -> list[str]:
+def log_refusals(draft_id: str, decision_id: str, log: list[dict]) -> list[str]:
     why = []
+    aborted = {(r.get("id"), r["attempt_id"]) for r in log
+               if r.get("event") == "aborted" and "_damaged_line" not in r
+               and isinstance(r.get("id"), str) and isinstance(r.get("attempt_id"), str)}
     for row in log:
-        if row is None or row.get("event") not in ("attempt", "sent", "unconfirmed"):
-            why.append("the send log contains an unreadable record that could be an attempt. Reconcile the log")
+        event = row.get("event")
+        if event in ("sent", "unconfirmed", "aborted"):
             continue
-        if row["event"] != "attempt":
+        logged_id = row.get("id")
+        approval = row.get("approval")
+        used = row.get("decision_id") or (approval.get("decision_id") if isinstance(approval, dict) else None)
+        used = used.strip() if isinstance(used, str) else None
+        logged_id = logged_id if isinstance(logged_id, str) else None
+        damaged = row.get("_damaged_line")
+        if damaged or event != "attempt" or not logged_id or not used:
+            if logged_id in (None, "", draft_id) or used in (None, "", decision_id):
+                line = damaged or row.get("_line")
+                why.append(f"the send log contains an unreadable or incomplete attempt on line {line}. {LOG_REPAIR}")
             continue
-        if row.get("id") == draft_id:
-            outcomes = [x["event"] for x in log if x and x.get("id") == draft_id
-                        and x.get("event") in ("sent", "unconfirmed")]
+        if logged_id == draft_id:
+            token = row.get("attempt_id")
+            if isinstance(token, str) and (logged_id, token) in aborted:
+                continue
+            outcomes = [r["event"] for r in log if r.get("id") == draft_id
+                        and "_damaged_line" not in r and r.get("event") in ("sent", "unconfirmed")]
             why.append(f"draft {draft_id} already had a send attempt at {row.get('at')} "
                        f"(outcome: {outcomes[-1] if outcomes else 'never logged; check the chat'}); "
                        "a draft is sent at most once")
-        else:
-            approval = row.get("approval")
-            used = approval.get("decision_id") if isinstance(approval, dict) else None
-            if not isinstance(used, str) or not used.strip() or not isinstance(row.get("id"), str):
-                why.append("the send log contains an incomplete attempt. Reconcile the log")
-            elif used.strip() == decision_id:
-                why.append(f"decision id {decision_id!r} already approved the send of draft {row['id']}; "
-                           "one decision, one draft")
+        elif used == decision_id:
+            why.append(f"decision id {decision_id!r} already approved the send of draft {logged_id}; "
+                       "one decision, one draft")
     return why
 
 
@@ -200,7 +255,7 @@ def append_log(rec: dict) -> None:
             f.seek(-1, os.SEEK_END)
             if f.read(1) != b"\n":
                 f.write(b"\n")
-        f.write((json.dumps(rec, sort_keys=True) + "\n").encode())
+        f.write((json.dumps(rec) + "\n").encode())
         f.flush()
         os.fsync(f.fileno())
 
@@ -291,7 +346,24 @@ def check_current_draft(m: dict, appr: dict, want: dict) -> dict:
     return current
 
 
-def preflight(draft_id: str, appr: dict, ws, log: list[dict | None]) -> tuple[dict, list[str]]:
+def plain_approval(words: str, m: dict) -> bool:
+    def normalize(value: str) -> str:
+        return " ".join(value.translate(QUOTES).casefold().split())
+
+    words = normalize(words)
+    if words.endswith("?"):
+        return False
+    suffix = " to " + normalize(m["to"])
+    words = words.removesuffix(suffix)
+    for prefix in ("yes ", "please "):
+        if words.startswith(prefix):
+            words = words.removeprefix(prefix)
+            break
+    return (words in ("send", "send it", "send now", "send " + normalize(m["id"]))
+            or re.fullmatch(r"send (?:draft )?[0-9]+", words) is not None)
+
+
+def preflight(draft_id: str, appr: dict, ws, log: list[dict]) -> tuple[dict, list[str]]:
     """Everything that can be refused before touching a browser. Returns (draft, refusals)."""
     m = drafts.load(draft_id)
     why: list[str] = []
@@ -301,18 +373,8 @@ def preflight(draft_id: str, appr: dict, ws, log: list[dict | None]) -> tuple[di
         if not isinstance(v, str) or not v.strip():
             why.append(f"the approval record needs {label}, non-blank")
     w = appr.get("words")
-    if isinstance(w, str) and w.strip():
-        words = unicodedata.normalize("NFKC", w).translate(QUOTES).strip()
-        destination = unicodedata.normalize("NFKC", m["to"]).translate(QUOTES)
-        suffix = " to " + destination
-        # A name shown on the draft is not an instruction, e.g. "send it to Tomorrow".
-        if words.casefold().endswith(suffix.casefold()):
-            words = words[:-len(suffix)]
-        if not SEND_WORD.search(words):
-            why.append("the approver's words don't say send. Type plain send and the draft")
-        elif NOT_PLAIN.search(words):
-            why.append("the approver's words hedge or negate, cancel, delay, or condition the send. "
-                       "Type plain send and the draft")
+    if not isinstance(w, str) or not plain_approval(w, m):
+        why.append(f"the approver's words are not a plain approval. {APPROVAL_WORDS}")
     st = drafts.state(m)
     h = drafts.content_hash(m) if m.get("status") in drafts.OPEN else None
     if st != "staged":
@@ -533,23 +595,39 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
             title = await c.ev(ds.op("title", "return document.title"))
             base = {"id": m["id"], "chat": m["to"], "thread_id": tid, "hash": h, "target": target, "title": title}
             m = check_current_draft(m, appr, want)
-            why = log_refusals(m["id"], appr["decision_id"], read_log())
-            if why:
-                raise SendRefused("; ".join(why))
-            rec = {"event": "attempt", "id": m["id"], "at": drafts.now(), "pid": os.getpid(), "chat": m["to"],
+            rec = {"event": "attempt", "id": m["id"], "decision_id": appr["decision_id"],
+                   "attempt_id": uuid.uuid4().hex, "at": drafts.now(), "pid": os.getpid(), "chat": m["to"],
                    "thread_id": tid, "hash": h, "approval": appr}
             drafts._event(m, "send-attempt", approval=appr, hash=h)
             # Keep the final page checks adjacent to dispatch. All draft reads and hashing are above.
+            # Recheck the attempts after the page checks, immediately before writing one.
             why = await diff()
             if why:
                 raise SendRefused("the compose box changed: " + "; ".join(why))
             if not await c.ev(ds.op("send_hit", JS_SEND_HIT, x=btn["x"], y=btn["y"], tid=tid)):
                 raise SendRefused("the Send control no longer matches the approved chat or is covered. "
                                   "Check the chat and get fresh approval")
+            why = log_refusals(m["id"], appr["decision_id"], read_log())
+            if why:
+                raise SendRefused("; ".join(why))
             if a.dry_run:
                 return {**base, "ok": True, "result": "dry-run", "sent": False, "would_press": btn}
-            append_log(rec)
-            drafts.save(m)
+            try:
+                append_log(rec)
+            except OSError as exc:
+                raise SendRefused(f"Could not write the send attempt. Nothing was pressed. {LOG_REPAIR}: {exc}") from exc
+            try:
+                drafts.save(m)
+            except (OSError, drafts.SendInterrupted) as exc:
+                try:
+                    append_log({"event": "aborted", "id": m["id"], "attempt_id": rec["attempt_id"],
+                                "at": drafts.now(), "reason": "draft save failed before press"})
+                except OSError as log_error:
+                    raise SendRefused(f"Draft save failed. Nothing was pressed. Restore writable storage. "
+                                      f"Remove the attempt with attempt_id {rec['attempt_id']} using the repair "
+                                      f"steps. {LOG_REPAIR}: {exc}; could not record the abort: {log_error}") from exc
+                raise SendRefused(f"Draft save failed. Nothing was pressed. The attempt was cleared. "
+                                  f"Fix the save error, then retry: {exc}") from exc
             attempt.update(base, attempt_at=rec["at"], approval=appr)
             await c.press(btn["x"], btn["y"])
             out = await confirm(c, want["markdown"])
@@ -655,7 +733,7 @@ def main(argv: list[str] | None = None) -> int:
         if not (lock and os.path.exists(lock)):
             raise SendRefused("refusing to run outside the outbox: TEAMS_OUTBOX_LOCK is unset or missing "
                               "(use `whosaid drafts send`)", 2)
-        with sender_lock():
+        with drafts.send_signal_handlers(), sender_lock():
             out = send_locked(a, attempt)
     except SystemExit as exc:
         if exc.code:

@@ -514,23 +514,51 @@ whosaid drafts html                             # review page of every open draf
   approver, words and decision ID are non-blank. Drafts with multiple mentions also require the
   approved `mentions` array in order from `drafts show ID --json`. Pass it as JSON with
   `--expect-mentions`, as the MCP argument `expect_mentions`, or as `mentions` in the approval file.
-  The words plainly say send, for example "send it" or "send 20261201 to my notes". A bare yes, a
-  cancellation, a delay, or a condition such as "send if it looks fine" is refused. The trimmed
-  decision ID hasn't approved another draft; the draft never had a send attempt; its recorded thread
-  id is a real chat (`19:...@thread.v2`, `19:...@unq.gbl.spaces`, `48:notes`, so a chat not created
-  yet is refused); exactly one visible Teams page has that chat's compose box open (proven by the
-  thread id on its Send button); and the box matches the staged text (whitespace aside), formatting,
-  links, mentions and attachment chips. Stage first. The sender holds its own file lock across the
-  final checks and dispatch. It appends an `attempt` line with the approval to
-  `<drafts dir>/.send-log.jsonl` and syncs it before one click on Send. It then looks for an
-  empty compose box and the message posted as yours. A durable attempt blocks retries even after
-  a crash. `--dry-run` runs the checks without input or attempt records.
+  Approval words must use one of these forms:
+
+  - `send`, `send it`, `send now`, `send N`, `send draft N`, or `send <exact draft ID>`. In these forms `N` is a number.
+  - You can prefix one `yes` or `please` and append ` to <exact staged destination>`. For example, `yes send it`
+    and, for a draft staged to My notes, `Send 20261201 to my notes`. Matching ignores case and
+    differences in whitespace and normalizes quote characters. Other phrasing, including a trailing
+    question mark, is refused.
+
+  The trimmed decision ID must never have approved a different draft. The draft must have no
+  previous send attempt unless that attempt was recorded as aborted before a press. The recorded thread ID must be a real chat
+  (a `19:` chat ID ending in `@thread.v2` or `@unq.gbl.spaces`, for example, or `48:notes`).
+  Exactly one visible Teams page must have
+  that chat's compose box open, as proven by the thread ID on its Send button. The box must match
+  the staged text (whitespace aside), formatting, links, mentions and attachment chips.
+  The sender holds its own file lock, verifies the compose box and Send button, then reads the send
+  log again. It appends an `attempt` line with the approval to `<drafts dir>/.send-log.jsonl` and
+  syncs it before saving the draft and pressing Send once. It then looks for an empty compose box
+  and the message posted as yours. A durable attempt blocks retries after a crash. If saving the
+  draft fails before the press, the sender reports that nothing was pressed and records an abort
+  to let you retry after fixing storage. `--dry-run` runs the checks without input or attempt records.
+
   The CLI prints a final JSON line. Confirmed sends return exit 0 and `sent: true`. Refusals before
   any press return exit 1 or 2 and `sent: false`. An error after dispatch begins or a missing
-  sender result returns exit 3 with `result: "unconfirmed"` and `sent: null`. Check the chat
-  before taking further action. A snapshot receipt additionally binds `app: "teams"`,
-  `destination`, `bodyHash` (SHA-256 of the UTF-8 draft text), and ordered `attachments`
+  sender result returns exit 3 with `result: "unconfirmed"` and `sent: null`, including if the
+  CLI catches SIGTERM or SIGHUP while delivery is uncertain. Check the chat before taking further
+  action. A snapshot receipt additionally binds `app: "teams"`, `destination`,
+  `bodyHash` (SHA-256 of the UTF-8 draft text), and ordered `attachments`
   (each with `name` and SHA-256 `hash`).
+
+  **Repairing the send log**
+
+  1. Stop any running draft senders and pause callers that could start another. Leave `.send.lock`
+     in place. The drafts directory is `WHOSAID_DRAFTS_DIR` if set, otherwise `~/.drafts`.
+     From that directory, make a backup with `cp -p .send-log.jsonl ".send-log.jsonl.bak.$(date +%Y%m%d%H%M%S)"`.
+  2. Locate the line number in the refusal or the `attempt_id` in a draft-save error. An unreadable
+     attempt blocks any draft or decision it could belong to. Restore that line from a known
+     complete copy if available. If you have confirmed nothing was pressed, you can remove just
+     that line using an editor that preserves the remaining lines. A reported draft-save failure
+     before the press is one such case. Keep the backup and all other records.
+  3. If the press may have happened, check the chat and retain the attempt record. When you
+     can identify the draft and decision, restore a complete attempt record to protect them from
+     retry. The minimum record is `{"event":"attempt","id":"DRAFT_ID","decision_id":"DECISION_ID"}`
+     with the actual IDs. Keep an ambiguous line in place if you can't establish which attempt it represents.
+     Once repaired, use `drafts send` with the original approval arguments and `--dry-run` to verify
+     the log and staged draft before resuming callers.
 - **Correcting a message you already sent (#209).** A draft marked sent keeps the id of the
   message it went out as. Write the corrected message (`drafts text`, plus `drafts claims` for
   anything new, such as a link), `drafts verify` it like any draft, then `drafts stage <id> --edit`
