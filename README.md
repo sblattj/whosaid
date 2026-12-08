@@ -519,8 +519,8 @@ whosaid drafts html                             # review page of every open draf
   - `send`, `send it`, `send now`, `send N`, `send draft N`, or `send <exact draft ID>`. In these forms `N` is a number.
   - You can prefix one `yes` or `please` and append ` to <exact staged destination>`. For example, `yes send it`
     and, for a draft staged to My notes, `Send 20261201 to my notes`. Matching ignores case and
-    differences in whitespace and normalizes quote characters. Other phrasing, including a trailing
-    question mark, is refused.
+    differences in whitespace and normalizes quote characters and canonically equivalent Unicode
+    spellings. Other phrasing, including a trailing question mark, is refused.
 
   The trimmed decision ID must never have approved a different draft. The draft must have no
   previous send attempt unless that attempt was recorded as aborted before a press. The recorded thread ID must be a real chat
@@ -548,9 +548,10 @@ whosaid drafts html                             # review page of every open draf
   1. Stop any running draft senders and pause callers that could start another. Leave `.send.lock`
      in place. The drafts directory is `WHOSAID_DRAFTS_DIR` if set, otherwise `~/.drafts`.
      From that directory, make a backup with `cp -p .send-log.jsonl ".send-log.jsonl.bak.$(date +%Y%m%d%H%M%S)"`.
-  2. Locate the line number in the refusal or the `attempt_id` in a draft-save error. An unreadable
-     attempt blocks any draft or decision it could belong to. Restore that line from a known
-     complete copy if available. If you have confirmed nothing was pressed, you can remove just
+  2. Locate the line number in the refusal or the `attempt_id` in a draft-save error. Use UTF-8
+     and keep one JSON record per line. An unreadable line blocks all sends unless it is a single
+     torn record with both IDs intact. In that case it blocks that draft and decision. Restore the
+     line from a known complete copy if available. If you have confirmed nothing was pressed, you can remove just
      that line using an editor that preserves the remaining lines. A reported draft-save failure
      before the press is one such case. Keep the backup and all other records.
   3. If the press may have happened, check the chat and retain the attempt record. When you

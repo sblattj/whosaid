@@ -394,6 +394,18 @@ class Refusals(SendBase):
         fake.no_input(self)
         self.assertEqual(self.log(), [])
 
+    def test_canonically_equivalent_destination(self):
+        fake = self.fake()
+        for stored, spoken in (("Café Fixture", "Cafe\u0301 Fixture"),
+                               ("Cafe\u0301 Other", "Café Other")):
+            with self.subTest(destination=stored):
+                did = self.staged(to=stored)
+                out = self.send(fake, did, words=f"send it to {spoken}", dry_run=True)
+                self.assertEqual((out["exit"], out["result"]), (0, "dry-run"), out)
+                out = self.send(fake, did, words=f"send it to {spoken}?", dry_run=True)
+                self.assertEqual((out["exit"], out["sent"]), (1, False), out)
+        fake.no_input(self)
+
     def test_question_mark_refuses_even_after_exact_destination(self):
         did = self.staged(to="Fixture Questions?")
         fake = self.fake()
@@ -579,22 +591,23 @@ class Refusals(SendBase):
         for i, prefix in enumerate((
             f'{{"event":"attempt","id":"{first}","decision_id":"D-1","approval":',
             f'{{"approval":{{"decision_id":"D-1"}},"event":"attempt","id":"{first}","pid":',
+            f'{{"event":"sent","id":"{first}","decision_id":"D-1","mess',
         )):
             with self.subTest(prefix=prefix):
                 other = self.staged(to=f"Fixture Other {i}")
-                log.write_bytes(b"\n\x00\n\xff\n" + prefix.encode() + b"\xff")
+                log.write_bytes(b"\n\x00\n" + prefix.encode())
                 fake = self.fake()
                 for did, decision in ((first, "D-2"), (other, "D-1")):
                     r = self.send(fake, did, decision=decision, dry_run=True)
                     self.assertEqual((r["exit"], r["sent"]), (1, False), r)
-                    self.assertIn("line 4", r["error"])
+                    self.assertIn("line 3", r["error"])
                     self.assertIn("back up .send-log.jsonl", r["error"])
                 self.assertEqual(fake.calls, [])
                 self.assertEqual(self.send(fake, other, decision="D-2")["exit"], 0)
                 fake.one_press(self)
                 rows = log.read_bytes().split(b"\n")
-                self.assertEqual(json.loads(rows[4])["event"], "attempt")
-                self.assertEqual(json.loads(rows[5])["event"], "sent")
+                self.assertEqual(json.loads(rows[3])["event"], "attempt")
+                self.assertEqual(json.loads(rows[4])["event"], "sent")
                 # A normal row after the torn one still protects its decision.
                 r = self.send(fake, first, decision="D-2", dry_run=True)
                 self.assertIn("already approved", r["error"])
@@ -800,6 +813,87 @@ sender.drafts.save = fail_save
 
         fake.press_send = kill_after_press
         self.assert_unconfirmed(self.send(fake, did), did, fake)
+
+    def test_damaged_send_log_cannot_hide_a_press_or_reuse_its_decision(self):
+        did, other = self.staged(), self.staged(to="Fixture Other")
+        original = self.fake(sends_ok=False)
+        press = original.press_send
+
+        def kill_after_press():
+            press()
+            os.kill(self.log()[0]["pid"], signal.SIGKILL)
+
+        original.press_send = kill_after_press
+        self.assert_unconfirmed(self.send(original, did), did, original)
+        staged = drafts.load(did)
+        self.assertEqual(staged["status"], "staged")
+        other_staged = drafts.load(other)
+        log = drafts.root() / ".send-log.jsonl"
+        good = log.read_bytes()
+        legacy_attempt = json.loads(good)
+        del legacy_attempt["attempt_id"], legacy_attempt["decision_id"]
+        legacy = json.dumps(legacy_attempt, sort_keys=True).encode() + b"\n"
+        other_attempt = b'{"event":"attempt","id":"unrelated","decision_id":"D-Z",'
+        tail = b'{"event":"sent","id":"unrelated"'
+        cases = (
+            ("untouched", good, False),
+            ("leading BOM", b"\xef\xbb\xbf" + good, False),
+            ("UTF-16", good.decode().encode("utf-16"), True),
+            ("NUL prefix", b"\0" * 8 + good, True),
+            ("first byte damaged", b"\xff" + good[1:], True),
+            ("first byte missing", good[1:], True),
+            ("comma joined", tail + b"}," + good, True),
+            ("joined after torn attempt", other_attempt + b'"pi' + legacy, True),
+            ("joined after torn sent", tail + b',"mess' + legacy, True),
+            ("joined after torn aborted", b'{"event":"aborted","id":"unrelated","at":' + legacy, True),
+            ("joined inside a value", other_attempt + b'"unexpected_value":' + legacy, True),
+            ("joined without separator", tail + b"}" + good, True),
+            ("torn in event", good[:12], True),
+            ("torn in id", good[:good.index(b'"id"') + 12], True),
+            ("torn after decision", good[:good.index(b'"attempt_id"')], False),
+            ("CRLF", good.replace(b"\n", b"\r\n"), False),
+        )
+        for damage, raw, blocks_everyone in cases:
+            with self.subTest(damage=damage):
+                for draft, decision in ((did, "D-1"), (other, "D-1")):
+                    with self.subTest(draft=draft):
+                        log.write_bytes(raw)
+                        drafts.save(staged)
+                        drafts.save(other_staged)
+                        fake = self.fake()
+                        out = self.send(fake, draft, decision=decision)
+                        self.assertEqual((out["exit"], out["sent"]), (1, False), out)
+                        fake.no_input(self)
+                log.write_bytes(raw)
+                drafts.save(other_staged)
+                fake = self.fake()
+                out = self.send(fake, other, decision="D-2", dry_run=True)
+                self.assertEqual(out["exit"], 1 if blocks_everyone else 0, out)
+                if blocks_everyone:
+                    self.assertIn("back up .send-log.jsonl", out["error"])
+                fake.no_input(self)
+
+    def test_fsync_failure_retry_has_repair_steps(self):
+        did = self.staged()
+        fake = self.fake()
+        with self.fault_in_sender("""
+def fail_fsync(_fd):
+    raise OSError("fixture: fsync failed")
+sender.os.fsync = fail_fsync
+"""):
+            out = self.send(fake, did)
+        self.assertEqual((out["exit"], out["sent"]), (1, False), out)
+        self.assertIn("Nothing was pressed", out["error"])
+        self.assertIn("fsync failed", out["error"])
+        self.assertEqual([r["event"] for r in self.log()], ["attempt"])
+        out = self.send(fake, did)
+        self.assertEqual((out["exit"], out["sent"]), (1, False), out)
+        self.assertIn("line 1", out["error"])
+        self.assertIn("back up .send-log.jsonl", out["error"])
+        fake.no_input(self)
+        (drafts.root() / ".send-log.jsonl").write_bytes(b"")
+        self.assertEqual(self.send(fake, did)["exit"], 0)
+        fake.one_press(self)
 
     def test_wrapper_timeout_after_press(self):
         did = self.staged()

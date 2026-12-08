@@ -66,6 +66,7 @@ import os
 import re
 import sys
 import time
+import unicodedata
 import urllib.request
 import uuid
 from contextlib import contextmanager
@@ -97,24 +98,43 @@ MARKUP_TAGS = {"b": "strong", "strong": "strong", "i": "em", "em": "em", "code":
                "ul": "ul", "ol": "ol", "li": "li", **{f"h{n}": f"h{n}" for n in range(1, 7)}}
 JS_COMPOSE_STATE = (
     _FOOT + f"const e=ED();if(!e)return null;const ms={json.dumps(ds.MENTION_SEL)}, tags={json.dumps(MARKUP_TAGS)};"
-    """
+    + f"const chips={json.dumps(ds.CHIP_SEL)}, controls={json.dumps(ds.ATTACH_SEL + ',' + ds.SEND_GUARD)};"
+    + """
     const nodes=[...e.querySelectorAll('*')], ments=nodes.filter(n=>n.matches(ms));
     const neutral=new Set(['p','div','span','br','a']), markup=[], unexpected=[];
     const footer=FOOT();
-    if(footer?.querySelector('[data-tid="quoted-reply"],[data-tid="quoted-reply-card"]')){
-      unexpected.push('quoted reply');
+    // Outside the editor, only known controls and attachment chips are expected.
+    // Walk layout containers so an extra subject or card is visible even beside the compose root.
+    const outside = n => {
+      if (n === e || n.nodeType === Node.COMMENT_NODE) return false;
+      if (n.nodeType === Node.TEXT_NODE) return !!n.textContent.trim();
+      if (n.nodeType !== Node.ELEMENT_NODE) return true;
+      if (n.matches(chips)) return false;
+      if (n.matches(controls) || n.matches('[role="toolbar"] button')) return false;
+      if (n.matches('div,span,section,form') && n.children.length &&
+          !n.matches('[contenteditable],[data-tid*="subject" i],[data-tid*="card" i],[data-tid*="reply" i]')) {
+        return [...n.childNodes].some(outside);
+      }
+      return true;
+    };
+    if(!footer || [...footer.childNodes].some(outside)){
+      unexpected.push('content outside the editor');
     }
     for(const n of [e,...nodes]){
-      const tag=n.localName, style=getComputedStyle(n);
+      const tag=n.localName, style=getComputedStyle(n), mention=n.closest(ms);
       if((style.textDecorationLine+' '+style.textDecoration).includes('line-through')){
         unexpected.push('strikethrough');
       }
+      if(n.getAttribute('style')?.trim())unexpected.push('styled '+tag);
       if(n===e)continue;
-      if(tag==='span'){
+      if([...n.classList].some(name=>!(n===mention && name==='mention'))){
+        unexpected.push('class on '+tag);
+      }
+      if(!mention && neutral.has(tag) && tag!=='a'){
         const parentStyle=getComputedStyle(n.parentElement);
-        if(n.style.length || (!n.closest(ms) && ['fontWeight','fontStyle','color'].some(
-            key=>style[key] && parentStyle[key] && style[key]!==parentStyle[key]))){
-          unexpected.push('styled span');
+        if(['fontWeight','fontStyle','color'].some(
+            key=>style[key] && parentStyle[key] && style[key]!==parentStyle[key])){
+          unexpected.push('styled '+tag);
         }
       }
       if(!neutral.has(tag)&&!Object.hasOwn(tags,tag)){
@@ -167,6 +187,8 @@ def log_prefix(text: str, decoder: json.JSONDecoder, *, approval=True) -> dict:
         key = None
         try:
             key, end = decoder.raw_decode(remaining)
+            if key in fields:
+                return {}
             remaining = remaining[end:].lstrip()
             if not remaining.startswith(":"):
                 break
@@ -184,31 +206,77 @@ def log_prefix(text: str, decoder: json.JSONDecoder, *, approval=True) -> dict:
     return fields
 
 
+def log_identity(row: dict) -> tuple[str, str]:
+    draft_id = row.get("id")
+    approval = row.get("approval")
+    decision = row.get("decision_id")
+    legacy = approval.get("decision_id") if isinstance(approval, dict) else None
+    decision, legacy = (v.strip() if isinstance(v, str) else "" for v in (decision, legacy))
+    if decision and legacy and decision != legacy:
+        return "", ""
+    return draft_id if isinstance(draft_id, str) else "", decision or legacy
+
+
+def unique_log_fields(pairs: list[tuple[str, object]]) -> dict:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate send log field")
+    return fields
+
+
+def invalid_log_constant(value: str) -> None:
+    raise ValueError(f"invalid JSON constant {value}")
+
+
+def torn_log_record(text: str, error: json.JSONDecodeError, decoder: json.JSONDecoder) -> dict:
+    """Scope only a terminal cut in one record. A glued record can start inside a value."""
+    if not text.startswith("{"):
+        return {}
+    if error.pos != len(text):
+        if error.msg != "Unterminated string starting at":
+            return {}
+        try:
+            decoder.decode(text[error.pos:] + '"')
+        except ValueError:
+            return {}
+    # Even a syntactically valid nested object could be a whole record appended after a colon.
+    # An incomplete nested object also leaves its identity indeterminate.
+    for match in re.finditer(r"\{", text[1:]):
+        try:
+            nested, _ = decoder.raw_decode(text, match.start() + 1)
+        except (ValueError, RecursionError):
+            return {}
+        if "event" in nested or "approval" in nested:
+            return {}
+    row = log_prefix(text, decoder)
+    return row if all(log_identity(row)) else {}
+
+
 def read_log() -> list[dict]:
     try:
-        lines = log_path().read_bytes().split(b"\n")
+        raw = log_path().read_bytes()
     except FileNotFoundError:
         return []
-    decoder = json.JSONDecoder()
+    try:
+        lines = raw.decode("utf-8").removeprefix("\ufeff").split("\n")
+    except UnicodeDecodeError as exc:
+        line = raw.count(b"\n", 0, exc.start) + 1
+        raise SendRefused(f"Invalid UTF-8 in the send log on line {line}. {LOG_REPAIR}") from exc
+    decoder = json.JSONDecoder(object_pairs_hook=unique_log_fields, parse_constant=invalid_log_constant)
     out = []
     for number, line in enumerate(lines, 1):
-        try:
-            text = line.decode("utf-8").strip()
-        except UnicodeDecodeError as exc:
-            text = line[:exc.start].decode("utf-8").lstrip()
-            if text.startswith("{"):
-                out.append({**log_prefix(text, decoder), "_damaged_line": number})
+        text = line.strip(" \t\r")
+        if not text or not line.removesuffix("\r").strip("\x00"):
             continue
-        # A sender record starts with "{". Blank lines and non-JSON debris cannot be an append prefix.
-        while text.startswith("{"):
-            try:
-                row, end = decoder.raw_decode(text)
-            except ValueError:
-                out.append({**log_prefix(text, decoder), "_damaged_line": number})
-                break
-            out.append({**row, "_line": number})
-            # Older logs can have two records on one line.
-            text = text[end:].lstrip()
+        try:
+            row = decoder.decode(text)
+        except json.JSONDecodeError as exc:
+            row = {**torn_log_record(text, exc, decoder), "_damaged_line": number}
+        except (ValueError, RecursionError):
+            row = {"_damaged_line": number}
+        if not isinstance(row, dict):
+            row = {"_damaged_line": number}
+        out.append({**row, "_line": number})
     return out
 
 
@@ -219,18 +287,18 @@ def log_refusals(draft_id: str, decision_id: str, log: list[dict]) -> list[str]:
                and isinstance(r.get("id"), str) and isinstance(r.get("attempt_id"), str)}
     for row in log:
         event = row.get("event")
-        if event in ("sent", "unconfirmed", "aborted"):
-            continue
-        logged_id = row.get("id")
-        approval = row.get("approval")
-        used = row.get("decision_id") or (approval.get("decision_id") if isinstance(approval, dict) else None)
-        used = used.strip() if isinstance(used, str) else None
-        logged_id = logged_id if isinstance(logged_id, str) else None
+        logged_id, used = log_identity(row)
         damaged = row.get("_damaged_line")
-        if damaged or event != "attempt" or not logged_id or not used:
-            if logged_id in (None, "", draft_id) or used in (None, "", decision_id):
-                line = damaged or row.get("_line")
-                why.append(f"the send log contains an unreadable or incomplete attempt on line {line}. {LOG_REPAIR}")
+        if damaged or event not in ("attempt", "sent", "unconfirmed", "aborted"):
+            if not damaged or not (logged_id and used) or logged_id == draft_id or used == decision_id:
+                why.append(f"the send log contains an unreadable or incomplete attempt on line {row['_line']}. "
+                           f"{LOG_REPAIR}")
+            continue
+        if event != "attempt":
+            continue
+        if not (logged_id and used):
+            why.append(f"the send log contains an unreadable or incomplete attempt on line {row['_line']}. "
+                       f"{LOG_REPAIR}")
             continue
         if logged_id == draft_id:
             token = row.get("attempt_id")
@@ -238,9 +306,11 @@ def log_refusals(draft_id: str, decision_id: str, log: list[dict]) -> list[str]:
                 continue
             outcomes = [r["event"] for r in log if r.get("id") == draft_id
                         and "_damaged_line" not in r and r.get("event") in ("sent", "unconfirmed")]
+            outcome = outcomes[-1] if outcomes else "never logged; check the chat"
+            repair = (f". For a confirmed pre-press write failure, use line {row['_line']}. {LOG_REPAIR}"
+                      if not outcomes else "")
             why.append(f"draft {draft_id} already had a send attempt at {row.get('at')} "
-                       f"(outcome: {outcomes[-1] if outcomes else 'never logged; check the chat'}); "
-                       "a draft is sent at most once")
+                       f"(outcome: {outcome}); a draft is sent at most once{repair}")
         elif used == decision_id:
             why.append(f"decision id {decision_id!r} already approved the send of draft {logged_id}; "
                        "one decision, one draft")
@@ -348,7 +418,7 @@ def check_current_draft(m: dict, appr: dict, want: dict) -> dict:
 
 def plain_approval(words: str, m: dict) -> bool:
     def normalize(value: str) -> str:
-        return " ".join(value.translate(QUOTES).casefold().split())
+        return " ".join(unicodedata.normalize("NFC", value.translate(QUOTES)).casefold().split())
 
     words = normalize(words)
     if words.endswith("?"):

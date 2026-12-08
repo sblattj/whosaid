@@ -29,7 +29,7 @@ import drafts_sender as dsend  # noqa: E402
 
 SENDER = str(ROOT / "lib" / "drafts_sender.py")
 ANN = "19:ann@thread.v2"
-TEXT = "the staging hosts are in [the runbook](https://example.com/rb) under **staging**.\n\n- one\n- two\n"
+TEXT = "the staging hosts are in [the runbook](https://example.com/rb) under **staging**. 👍\n\n- one\n- two\n"
 CLAIMS = [{"key": "a", "text": "the hosts are in the runbook", "kind": "code", "verdict": "confirmed",
            "evidence": "docs/runbook.md:3"}]
 STAKE = [{"name": "Ann Lee", "speaker": "Ann_Lee", "why": "owns staging", "searched": ["staging hosts"]}]
@@ -56,13 +56,13 @@ class SendAgainstFixtureDom(unittest.TestCase):
             "WHOSAID_STAGER_TIME_SCALE": "0.02", dsend.SWITCH: "1"})
         self.env.start()
         self.f = DomTeams()
-        did = drafts.new("Ann Lee", "staging-hosts")["id"]
+        did = drafts.new("Ann Lee", "staging-hosts", mentions=["Ana B"])["id"]
         drafts.write(did, text=TEXT, claims=CLAIMS, stakeholders=STAKE, docs=[])
         drafts.verify(did, voice="off", reason="test")
         lockd = root / "lock"
         lockd.mkdir()
         r = subprocess.run([sys.executable, STAGER, "--chat", "Ann Lee", "--thread-id", ANN,
-                            "--md", str(drafts.ddir(did) / "draft.md"), "--cdp-port", str(self.f.port)],
+                            "--md", str(drafts.ddir(did) / "draft.md"), "--mention", "Ana B", "--cdp-port", str(self.f.port)],
                            capture_output=True, text=True, timeout=90,
                            env={**os.environ, "TEAMS_OUTBOX_LOCK": str(lockd)})
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -163,6 +163,39 @@ class SendAgainstFixtureDom(unittest.TestCase):
             "const p=ed.querySelector('p'), span=document.createElement('span'), css=document.createElement('style');"
             "css.textContent='p { color: blue; } .fixture-accent { color: red; }'; document.head.append(css);"
             "span.className='fixture-accent'; span.append(p.firstChild); p.prepend(span)"
+        )
+
+    def test_bold_paragraph_refuses(self):
+        self.check_unstaged_markup("ed.querySelector('p').style.fontWeight='bold'")
+
+    def test_colored_paragraph_refuses(self):
+        self.check_unstaged_markup("ed.querySelector('p').style.color='red'")
+
+    def test_colored_link_refuses(self):
+        self.check_unstaged_markup("ed.querySelector('a').style.color='red'")
+
+    def test_highlight_class_refuses(self):
+        self.check_unstaged_markup(
+            "const css=document.createElement('style'); css.textContent='.fixture-highlight{background:yellow}';"
+            "document.head.append(css); ed.querySelector('p').className='fixture-highlight'"
+        )
+
+    def test_highlight_class_on_mention_refuses(self):
+        self.check_unstaged_markup(
+            "const css=document.createElement('style'); css.textContent='.fixture-highlight{background:yellow}';"
+            "document.head.append(css); ed.querySelector('[itemtype*=Mention]').classList.add('fixture-highlight')"
+        )
+
+    def test_subject_outside_editor_refuses(self):
+        self.check_unstaged_markup(
+            "const subject=document.createElement('input'); subject.value='Fixture subject'; ed.before(subject)"
+        )
+
+    def test_unknown_card_outside_compose_root_refuses(self):
+        self.check_unstaged_markup(
+            "const root=ed.parentElement, footer=document.createElement('div'), card=document.createElement('div');"
+            "footer.dataset.tid='message-pane-footer'; root.before(footer); footer.append(root,card);"
+            "card.dataset.tid='fixture-card'; card.textContent='Fixture card'"
         )
 
     def test_reply_card_outside_editor_refuses(self):
