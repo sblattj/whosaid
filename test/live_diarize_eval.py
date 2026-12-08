@@ -421,8 +421,8 @@ def run_live(app, transcribe, voices, tmp: Path) -> dict:
             chunk_lens.append(round(len(them[1]) / RATE, 2))
         return orig_tc(chunks, tr, prior, v)
 
-    def ws(md, jl, started, entries, ended):
-        orig_ws(md, jl, started, entries, ended)
+    def ws(md, jl, started, entries, ended, **kw):  # lib/ at a --baseline-ref may pass fewer
+        orig_ws(md, jl, started, entries, ended, **kw)
         snapshots.append({"clock": round(state["fed"] / RATE, 2),
                           "entries": json.loads(json.dumps(entries))})
 
