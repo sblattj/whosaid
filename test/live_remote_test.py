@@ -39,9 +39,9 @@ def turn(n, t, who, text, started, **kw):
             "clock": time.strftime("%H:%M:%S", time.localtime(started + t)), **kw}
 
 
-def write(into, stem, started, entries, ended=False):
+def write(into, stem, started, entries, ended=False, extra=None):
     d = into / live.LIVE_DIR
-    live.write_session(d / f"{stem}.md", d / f"{stem}.jsonl", started, list(entries), ended)
+    live.write_session(d / f"{stem}.md", d / f"{stem}.jsonl", started, list(entries), ended, extra)
 
 
 def get(url, token=None, method="GET"):
@@ -153,6 +153,21 @@ def test_serve_and_pull():
             srv.shutdown()
 
 
+def test_mirror_keeps_the_account():
+    acct = "teams:00000000-0000-0000-0000-000000000001/00000000-0000-0000-0000-000000000002"
+    for extra in ({"account": acct}, None):
+        with tempfile.TemporaryDirectory() as td:
+            src, dst, started = Path(td) / "src", Path(td) / "dst", time.time() - 30
+            stem = "2026-01-02 1000"
+            write(src, stem, started, [turn(0, 1.0, "me", "hello", started)], True, extra)
+            got = lr.session_after(src, stem, None)
+            check(("account" in got["meta"]) == bool(extra), f"served meta has an account only when the file does: {got['meta']}")
+            lr.write_mirror(dst, stem, got["meta"], [], "remote:x")
+            meta = live.read_entries(dst / live.LIVE_DIR / f"{stem}.jsonl")[0]
+            check(meta.get("account") == (acct if extra else None) and ("account" in meta) == bool(extra),
+                  f"the mirror has the remote's account: {meta}")
+
+
 def test_cli_refuses():
     with tempfile.TemporaryDirectory() as td:
         tf = Path(td) / "none"
@@ -168,5 +183,6 @@ if __name__ == "__main__":
     test_bind_rules()
     test_token_file()
     test_serve_and_pull()
+    test_mirror_keeps_the_account()
     test_cli_refuses()
     print(f"live_remote_test: {CHECKS} checks passed")

@@ -54,6 +54,7 @@ from pathlib import Path
 
 _LIB = Path(__file__).resolve().parent
 sys.path.insert(0, str(_LIB))
+import call_account  # noqa: E402
 
 ORIGIN = "https_teams.microsoft.com_0.indexeddb"
 DEFAULT_CACHE = (Path.home() / "Library/Containers/com.microsoft.teams2/Data/Library/Application Support"
@@ -149,7 +150,8 @@ def read_dbs(reader, path=None):
 
     dbs is the set of Teams database names in the store ("replychain-manager", "calendar", ...);
     rows(db, store) lists one object store's decoded records ([] when the db or store is absent;
-    with keys=True, (key, value) pairs). A torn copy (Teams mid-write) is retried once.
+    with keys=True, (key, value) pairs); rows.accounts maps a database
+    to the account in its name. A torn copy (Teams mid-write) is retried once.
     """
     d = cache_dir(path)
     if not _leveldb(d).is_dir():
@@ -162,10 +164,15 @@ def read_dbs(reader, path=None):
         try:
             w = idb.WrappedIndexDB(str(snap / f"{ORIGIN}.leveldb"), str(snap / f"{ORIGIN}.blob"))
             dbs: dict[str, int] = {}
+            accounts: dict[str, str] = {}  # whose database each one is, from its name
             for x in w.database_ids:
                 parts = (x.name or "").split(":")
                 if len(parts) > 1 and parts[0] == "Teams":
-                    dbs.setdefault(parts[1], x.dbid_no)
+                    if parts[1] not in dbs:
+                        dbs[parts[1]] = x.dbid_no
+                        got = call_account.from_db_name(x.name)
+                        if got:
+                            accounts[parts[1]] = got[1]
 
             def rows(db: str, store: str, keys: bool = False) -> list:
                 if db not in dbs:
@@ -178,6 +185,7 @@ def read_dbs(reader, path=None):
                     return [(_plain(r.key.value), _plain(r.value)) for r in recs]
                 return [_plain(r.value) for r in recs]
 
+            rows.accounts = accounts
             return reader(set(dbs), rows)
         except CacheError:
             raise
@@ -198,7 +206,8 @@ def read_store(path=None) -> dict:
         return {"conversations": rows("conversation-manager", "conversations"),
                 "replychains": rows("replychain-manager", "replychains")
                 + rows("replychain-manager", "replychains-2"),
-                "profiles": rows("profiles", "profiles")}
+                "profiles": rows("profiles", "profiles"),
+                "account": rows.accounts.get("replychain-manager")}
     return read_dbs(chats, path)
 
 
@@ -483,7 +492,7 @@ def load(path=None, channels: bool = False, use_cache: bool = True) -> dict:
     d = cache_dir(path)
     if not _leveldb(d).is_dir():
         raise CacheError(f"no Teams cache at {_leveldb(d)} (set WHOSAID_TEAMS_CACHE)")
-    fp = fingerprint(d) + (":channels" if channels else "") + ":rosters1"  # bump when decode()'s output grows
+    fp = fingerprint(d) + (":channels" if channels else "") + ":rosters1:account1"  # bump when decode()'s output grows
     cf = _cache_file()
     if use_cache:
         try:
@@ -494,7 +503,9 @@ def load(path=None, channels: bool = False, use_cache: bool = True) -> dict:
         except (OSError, ValueError, KeyError):
             pass
     t0 = time.time()
-    data = decode(read_store(d), channels=channels)
+    raw = read_store(d)
+    data = decode(raw, channels=channels)
+    data["account"] = raw.get("account")  # the signed-in account these messages were read for
     data["chats"] = {k: v for k, v in data["chats"].items()}
     data["read_seconds"] = round(time.time() - t0, 1)
     data["read_at"] = datetime.now(timezone.utc).isoformat()[:19] + "Z"
@@ -708,7 +719,8 @@ def messages(chat: str | None = None, since_ms: int | None = None, limit: int | 
         n = cname.get(m["chat_id"], m["chat_id"])
         if want and not ((n.lower() == want) if exact else (want in n.lower() or want == m["chat_id"].lower())):
             continue
-        rows.append({**m, "chat": n, "at": _iso(m["epoch_ms"])})
+        rows.append({**m, "chat": n, "at": _iso(m["epoch_ms"]),
+                     **({"account": data["account"]} if data.get("account") else {})})
     total = len(rows)
     if limit:
         rows = rows[-int(limit):]

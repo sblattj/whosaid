@@ -888,6 +888,7 @@ LIVE
                      [--asr whisper|parakeet] [--ws WS] [--vocabulary TERM ...] [--no-boost] [--boost-weight W]
   whosaid live show  [--into DIR] [--minutes N]
   whosaid live status [--into DIR] [--json]
+  whosaid live account [--app A|none] [--json]
   whosaid live serve [--bind ADDR] [--port N] [--token-file F] [--serve-only] [--idle-min M] [--keep-serving]
                      [--funnel 443|8443|10000] [--keep-token] [--once] [--max-hours N] [run flags ...]
   whosaid live pull --from HOST:PORT [--into DIR] [--token-file F] [--session STEM] [--once]
@@ -913,6 +914,12 @@ LIVE
   <into>/.live/<start>.md and .jsonl (default --into ~/Recordings). Silent chunks are
   skipped. When the call ends it waits for the next (--once: exits). It only reads
   the recorder's files; the post-call transcript with names is unchanged.
+  The .jsonl's first line has meta.account, the account the call belongs to: for a
+  recording of the Teams app the one signed in there (teams:<tenant>/<user>, read from
+  the app's files on disk), else the line in ~/.config/whosaid/account (an email, a
+  +number or a teams: value), else git's user.email. It stays the same for the whole
+  call and is left out when not known. `live account` prints what this Mac would use and
+  which step it came from, and changes nothing; exit 1: not known.
   serve (#244) runs `run` and also serves this Mac's <into>/.live/ read-only over HTTP to
   another Mac: GET /sessions and GET /sessions/<stem>?cursor=C&wait=S (the follow
   cursors, long-polled). It binds one address (--bind, default 127.0.0.1, never a
@@ -1884,6 +1891,8 @@ record_app_audio() {
   local bin tmpdir rc
   bin="$(ensure_record_app_helper)" || exit 1
   tmpdir="$(mktemp -d -t whosaid-record-app)"
+  # which app this is, for `whosaid live` (lib/call_account.py); never worth failing a recording
+  printf '%s\n' "$app" 2>/dev/null > "$tmpdir/app.id" || true
   local helper_args=(--app "$app" --out-dir "$tmpdir")
   [[ "$no_mic" == 1 ]] && helper_args+=(--no-mic)
   [[ $# -gt 0 ]] && helper_args+=("$@")
@@ -3240,6 +3249,11 @@ cmd_live() {
     require_module "$REPO_DIR/lib/live_insights.py" "live $1"
     [[ "$1" == insights ]] && shift
     exec "$WHOSAID_PY" "$REPO_DIR/lib/live_insights.py" "$@"
+  fi
+  # account: which account a call recorded here belongs to; stdlib only, no uv
+  if [[ "${1:-}" == account ]]; then
+    require_module "$REPO_DIR/lib/call_account.py" "live account"
+    exec "$WHOSAID_PY" "$REPO_DIR/lib/call_account.py" "${@:2}"
   fi
   if [[ "${1:-}" == show || "${1:-}" == status || "${1:-}" == follow ]]; then
     exec "$WHOSAID_PY" "$REPO_DIR/lib/live.py" "$@"

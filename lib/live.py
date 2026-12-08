@@ -777,7 +777,7 @@ def bridge_cmd(webm: Path, out: Path, channels: int = 2) -> list[str]:
 
 def follow_browser(capture: Path, into: Path, transcribe, chunk_seconds: float = 20.0,
                    poll_seconds: float = 2.0, stop=lambda: False, ended_after: float = ENDED_AFTER,
-                   voices=None, popen=subprocess.Popen) -> Path | None:
+                   voices=None, popen=subprocess.Popen, account=None) -> Path | None:
     """Follow a `record --browser` capture: bridge its webm into WAV legs in a
     private temp folder (never named like a recorder folder, so discovery does
     not pick it up twice), follow those, then stop ffmpeg and remove the bridge.
@@ -801,7 +801,7 @@ def follow_browser(capture: Path, into: Path, transcribe, chunk_seconds: float =
             time.sleep(0.2)
         log(f"browser capture {capture}: decoding {webm.name} live")
         return follow(bridge, into, transcribe, chunk_seconds, poll_seconds, stop, ended_after,
-                      voices, started=started, label=capture)
+                      voices, started=started, label=capture, account=account)
     finally:
         if proc is not None and proc.poll() is None:
             proc.terminate()
@@ -814,10 +814,12 @@ def follow_browser(capture: Path, into: Path, transcribe, chunk_seconds: float =
 
 def follow(capture: Path, into: Path, transcribe, chunk_seconds: float = 20.0,
            poll_seconds: float = 2.0, stop=lambda: False, ended_after: float = ENDED_AFTER,
-           voices=None, started: float | None = None, label: Path | None = None) -> Path | None:
+           voices=None, started: float | None = None, label: Path | None = None,
+           account=None) -> Path | None:
+    """account: capture folder -> the account the call belongs to or None (call_account.for_capture)."""
     if is_browser_capture(capture):
         return follow_browser(capture, into, transcribe, chunk_seconds, poll_seconds, stop,
-                              ended_after, voices)
+                              ended_after, voices, account=account)
     legs = [Leg(capture / f"{name}.wav", who) for name, who in LEGS]
     for name in ("app.wav", "mic.wav"):
         if started is not None:
@@ -833,7 +835,10 @@ def follow(capture: Path, into: Path, transcribe, chunk_seconds: float = 20.0,
     md, jl = session_paths(into, started)
     entries: list[dict] = []
     log(f"following {label or capture} -> {md}")
-    write_session(md, jl, started, entries, ended=False)
+    for leg in legs:
+        leg.poll()  # hold the audio open before the account lookup, however short the call is
+    extra = session_account(jl, label or capture, account)
+    write_session(md, jl, started, entries, ended=False, extra=extra)
     while True:
         grew = sum(leg.poll() for leg in legs)
         quiet_for = time.monotonic() - max(leg.last_growth for leg in legs)
@@ -848,7 +853,7 @@ def follow(capture: Path, into: Path, transcribe, chunk_seconds: float = 20.0,
         if added and voices is not None:
             voices.annotate(entries)  # a voice named later gets its earlier lines back
         if added or final:
-            write_session(md, jl, started, entries, ended=final)
+            write_session(md, jl, started, entries, ended=final, extra=extra)
         if final:
             finish_explainer(jl)
             for leg in legs:
@@ -856,6 +861,19 @@ def follow(capture: Path, into: Path, transcribe, chunk_seconds: float = 20.0,
             log(f"capture over; {len(entries)} line(s) in {md}")
             return md
         time.sleep(poll_seconds)
+
+
+def session_account(jl: Path, capture: Path, account) -> dict:
+    """{"account": ...} for the session's meta, or {}. Settled once per call: when this call's
+    file is already there (live was restarted), what it says stays, no account included."""
+    if account is None:
+        return {}
+    try:
+        value = read_entries(jl)[0].get("account") if jl.exists() else account(capture)
+    except Exception as err:  # noqa: BLE001  the transcript is what matters here
+        log(f"call account: not known ({type(err).__name__})")
+        return {}
+    return {"account": value} if value else {}
 
 
 def finish_explainer(jl: Path) -> bool:
@@ -1257,6 +1275,7 @@ def cmd_run(a: argparse.Namespace) -> int:
     except AsrUnavailable as err:
         log(str(err))
         return 2
+    import call_account
     import live_voices
     deadline = time.monotonic() + a.max_hours * 3600
     done: set[Path] = set()
@@ -1273,7 +1292,8 @@ def cmd_run(a: argparse.Namespace) -> int:
         cap = Path(a.capture) if a.capture else active_capture()
         if cap and cap not in done:
             follow(cap, into, transcribe, a.chunk_seconds, stop=lambda: state["stop"],
-                   voices=live_voices.load(log))  # per call: fresh voices, the registry as it is now
+                   voices=live_voices.load(log),  # per call: fresh voices, the registry as it is now
+                   account=lambda c: call_account.for_capture(c, log))
             done.add(cap)
             waiting_logged = False
             if a.once or a.capture:

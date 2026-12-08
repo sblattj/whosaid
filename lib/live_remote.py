@@ -125,7 +125,10 @@ def session_after(into: Path, stem: str, cursor: str | None) -> dict:
     cur = live.parse_cursor(cursor) if cursor else None
     new, nxt, reset = live.turns_after(entries, stem, cur)
     picked = [e for e, _ in new] if cur is not None else entries
-    return {"stem": stem, "meta": {k: meta.get(k) for k in ("started", "ended", "updated")},
+    shown = {k: meta.get(k) for k in ("started", "ended", "updated")}
+    if meta.get("account"):
+        shown["account"] = meta["account"]
+    return {"stem": stem, "meta": shown,
             "entries": picked, "cursor": nxt, "reset": reset, "full": cur is None}
 
 
@@ -242,7 +245,8 @@ def write_mirror(into: Path, stem: str, meta: dict, entries: list[dict], source:
     d = into / live.LIVE_DIR
     started = float(meta.get("started") or 0.0)
     live.write_session(d / f"{stem}.md", d / f"{stem}.jsonl", started, entries, bool(meta.get("ended")),
-                       extra={"source": source, "remote_updated": meta.get("updated")})
+                       extra={"source": source, "remote_updated": meta.get("updated"),
+                              **({"account": meta["account"]} if meta.get("account") else {})})
 
 
 def newest_stem(url: str, token: str | None, timeout: float) -> tuple[str | None, bool]:

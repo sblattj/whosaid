@@ -345,6 +345,43 @@ class Plumbing(unittest.TestCase):
                 self.assertEqual(len(calls), 2)
                 self.assertEqual(oct((Path(t) / "c" / "teams-live.json").stat().st_mode & 0o777), "0o600")
 
+    def test_messages_carry_the_account_they_were_read_for(self):
+        acct = "teams:00000000-0000-0000-0000-000000000001/00000000-0000-0000-0000-000000000002"
+        for want in (acct, None):
+            with tempfile.TemporaryDirectory() as t:
+                d = Path(t) / "IndexedDB"
+                (d / f"{tc.ORIGIN}.leveldb").mkdir(parents=True)
+                with patch.dict(os.environ, {"WHOSAID_CACHE_DIR": str(Path(t) / "c"), "WHOSAID_TEAMS_CACHE": str(d)}), \
+                        patch.object(tc, "read_store", lambda path=None: {**raw_fixture(), "account": want}):
+                    for _ in range(2):  # fresh, then from the cache file
+                        rows = tc.messages()["messages"]
+                        self.assertTrue(rows)
+                        self.assertEqual({m.get("account") for m in rows}, {want})
+                        self.assertEqual(any("account" in m for m in rows), want is not None)
+
+    def test_read_store_takes_the_account_from_the_database_it_reads(self):
+        sys.path.insert(0, str(Path(tc.__file__).parent / "vendor"))
+        from ccl_chromium_reader import ccl_chromium_indexeddb as idb
+        t, u1, u2 = (f"00000000-0000-0000-0000-00000000000{n}" for n in (1, 2, 3))
+
+        def account(*names):
+            class Store:
+                def __init__(self, *_a):
+                    self.database_ids = [type("D", (), {"name": n, "dbid_no": i})() for i, n in enumerate((*names, "Teams:conversation-manager:x"))]
+
+                def __getitem__(self, _n):
+                    return type("Db", (), {"object_store_names": [], "__contains__": lambda s, x: False})()
+
+                def close(self):
+                    pass
+            with tempfile.TemporaryDirectory() as d, patch.object(idb, "WrappedIndexDB", Store):
+                (Path(d) / f"{tc.ORIGIN}.leveldb").mkdir()
+                return tc.read_store(d)["account"]
+        name = "Teams:replychain-manager:react-web-client:{}:{}:en-us"
+        self.assertEqual(account(name.format(t, u1)), f"teams:{t}/{u1}")
+        self.assertEqual(account(name.format(t, u2), name.format(t, u1)), f"teams:{t}/{u2}")  # the one it reads
+        self.assertIsNone(account("Teams:replychain-manager:another-shape"))
+
     def test_cache_dir_accepts_leveldb_path(self):
         p = f"/x/IndexedDB/{tc.ORIGIN}.leveldb"
         self.assertEqual(str(tc.cache_dir(p)), "/x/IndexedDB")

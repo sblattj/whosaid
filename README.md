@@ -242,6 +242,12 @@ whosaid live follow --agent --format jsonl --cursor-file ~/.cache/whosaid/agent.
 
 - **Me vs them, no diarization.** The recording keeps your mic and the meeting app apart, so each line is `me:` or `them:` with the wall-clock time. Your mic also hears the other side through your speakers; mic audio that isn't clearly louder than the app is ignored, so their words aren't repeated as yours.
 - **Where it goes.** `~/Recordings/.live/<start>.md` and `.jsonl`, updated every ~20 s (`--chunk-seconds`). Silent stretches are skipped. Model: `whisper-large-v3-turbo` (or `WHOSAID_LIVE_MODEL`).
+- **Which account the call belongs to.** The `.jsonl`'s first line carries `meta.account`, set at the first write and unchanged for the whole call; a `live pull` mirror has the same value. It is an email address, an E.164 number or `teams:<tenant uuid>/<user uuid>`, and it never comes from a participant, a title or the transcript. The first of these that gives one is used:
+  1. For a recording of the Teams desktop app (`--app com.microsoft.teams2` or `"Microsoft Teams"`): the account signed in there, read from the names of the app's chat databases on disk. The app itself is never contacted.
+  2. One line in `~/.config/whosaid/account` (`$XDG_CONFIG_HOME` is respected): your setting for this Mac.
+  3. git's `user.email`, read outside any repository. A noreply address is never used.
+
+  Any other app and every browser recording start at step 2. When Teams holds more than one account, step 3 is skipped, because it would be a guess. Nothing usable: the field is left out. Every step has a time limit (3 s for Teams, 1 s for git) and a failure just moves on. `whosaid live account` prints the value and its step (`--app none` for a browser recording).
 - **Parakeet instead of Whisper (opt-in).** `whosaid live --asr parakeet` (or `WHOSAID_LIVE_ASR=parakeet`; a live run started by `autorecord --live` inherits it from autorecord's environment) transcribes with NVIDIA Parakeet through `parakeet-mlx` (model `mlx-community/parakeet-tdt-0.6b-v2`, or `WHOSAID_LIVE_PARAKEET_MODEL`; `--model` is the chosen backend's model). The launcher adds `parakeet-mlx` to its uv env only when Parakeet is picked; a pip install needs `pip install 'whosaid[parakeet]'`. Whisper stays the default, and the post-call transcript is unchanged.
   - **Why.** On 30 s chunks of synthetic speech Parakeet decoded in about 220 ms vs about 400 ms for turbo, and its word times come for free, so a speaker change inside a line is split at a word without `--split-words`.
   - **Vocabulary boosting.** The workspace's `[transcribe] vocabulary` (`--ws`, else `$WHOSAID_WORKSPACE`) plus each `--vocabulary TERM` is boosted on every chunk, with beam search (beam 5, weight 1.0, `--boost-weight`). Whisper's prompt only reaches its first 30 s window, and live Whisper gets no vocabulary at all. On by default when there are terms: measured on the author's own recordings (numbers not published), weight 1.0 fixed most misspelled terms with very few false insertions, while higher weights inserted far more. Beam search costs speed, about 0.8 s per 30 s chunk instead of about 0.2 s, which is small against the chunk length. With no terms, or `--no-boost` (`WHOSAID_LIVE_BOOST=0`), it decodes greedily.
@@ -978,7 +984,8 @@ whosaid teams sync ~/meetings              # write cache messages the workspace 
 whosaid teams cache-status                 # where the cache is, when Teams last wrote it
 ```
 
-`--json` on each gives machine output; `--since` takes `90m`, `2h`, `3d`, `1w` or an ISO time.
+`--json` on each gives machine output (`teams live` messages carry `account`, the signed-in account
+they were read for, as `teams:<tenant>/<user>`; left out when the store doesn't say); `--since` takes `90m`, `2h`, `3d`, `1w` or an ISO time.
 `sync` writes the same chat-day folders as `teams ingest` (scraper `teams-local-cache@1`) and
 passes only message ids the workspace does not have, so folders an earlier scrape wrote are
 merged into, not duplicated. Chat names come from `[teams.chat_names]`, else the folders already
