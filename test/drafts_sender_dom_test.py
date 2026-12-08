@@ -249,6 +249,59 @@ class SendAgainstFixtureDom(FixtureSendCase):
                           "<button aria-label=\"Fixture picker\"><svg><path></path></svg></button>')")
         self.assert_confirmed_send()
 
+    def test_remove_formatting_allows_only_its_label(self):
+        self.edit_fixture(
+            "ed.insertAdjacentHTML('afterend', '<button data-fixture-tool "
+            "aria-label=\"Remove formatting\"><span>Remove formatting</span>"
+            "<svg><path></path></svg></button>')"
+        )
+        self.assertEqual(self.send(dry_run=True).get("result"), "dry-run")
+        self.check_unstaged_markup(
+            "document.querySelector('[data-fixture-tool] span').textContent='Quoted text'"
+        )
+
+    def test_svg_filter_image_in_toolbar_button_refuses(self):
+        self.edit_fixture(
+            "ed.insertAdjacentHTML('afterend', '<button aria-label=\"Bold\">"
+            "<svg><defs><filter><feGaussianBlur stdDeviation=\"1\"></feGaussianBlur></filter></defs>"
+            "<path></path></svg></button>')"
+        )
+        self.assertEqual(self.send(dry_run=True).get("result"), "dry-run")
+        self.check_unstaged_markup(
+            "document.querySelector('svg filter').innerHTML='<feImage href=\"fixture.svg\"></feImage>'"
+        )
+
+    def test_hidden_file_input_with_opacity_or_clip_passes(self):
+        attach = "document.querySelector('[data-tid=sendMessageCommands-FilePicker]')"
+        for style in ("opacity:0", "position:absolute;width:1px;height:1px;clip:rect(0px, 1px, 1px, 0px)"):
+            with self.subTest(style=style):
+                html = f'<input type="file" style="{style}">'
+                self.edit_fixture(f"{attach}.innerHTML={json.dumps(html)}")
+                result = self.send(dry_run=True)
+                self.assertEqual(result.get("result"), "dry-run", result)
+        self.check_unstaged_markup(f"{attach}.firstElementChild.style.clip='auto'")
+
+    def test_formatting_button_icon_font_passes_but_text_refuses(self):
+        self.edit_fixture(
+            "ed.insertAdjacentHTML('afterend', '<button aria-label=\"Bold\">"
+            "<span data-fixture-before=\"&quot;\ue8d4&quot;\">\ue8d4</span></button>')"
+        )
+        result = self.send(dry_run=True)
+        self.assertEqual(result.get("result"), "dry-run", result)
+        self.check_unstaged_markup(
+            "document.querySelector('button[aria-label=Bold] span').append('Extra text')"
+        )
+
+    def test_outside_refusal_reports_tag_and_role_without_user_values(self):
+        self.edit_fixture(
+            "ed.insertAdjacentHTML('afterend', '<section><div role=\"searchbox FixtureRole\" "
+            "aria-label=\"Fixture name\">Fixture private text</div></section>')"
+        )
+        result = self.send()
+        self.assertEqual((result["exit"], result["sent"], self.inputs()), (1, False, []), result)
+        self.assertIn("content outside the editor (tag div, role searchbox)", result["error"])
+        self.assertNotIn("Fixture", result["error"])
+
     def test_toolbar_button_with_content_refuses(self):
         self.check_unstaged_markup(
             "ed.insertAdjacentHTML('afterend', '<div role=\"toolbar\"><button>Fixture content</button></div>')"

@@ -105,16 +105,20 @@ JS_COMPOSE_STATE = (
     const neutral=new Set(['p','div','span','br','a']), markup=[], unexpected=[];
     const editorClasses={span:'ck-list-bogus-paragraph',a:'ck-link_selected',p:'ck-placeholder'};
     const footer=FOOT();
+    const fields=['textbox','searchbox','combobox','listbox','checkbox','radio','slider','spinbutton','switch'];
     const payload='[contenteditable],' +
-      ['textbox','searchbox','combobox','listbox','checkbox','radio','slider','spinbutton','switch']
-        .map(role=>`[role~="${role}" i]`).join(',') + ',' +
+      fields.map(role=>`[role~="${role}" i]`).join(',') + ',' +
       '[data-tid*="subject" i],[data-tid*="card" i],[data-tid*="reply" i]';
     const button='button,[role~="button" i]';
+    const normalizeLabel=text=>text.trim().replace(/\s+/g,' ').toLowerCase();
     const labels=n=>[n.getAttribute('aria-label'),n.title,n.textContent].map(
-      label=>(label||'').trim().toLowerCase());
+      label=>normalizeLabel(label||''));
+    const formatLabel='remove formatting';
+    const iconLabels=new Set(['emoji','bold','italic','underline','strikethrough','clear all formatting',
+      'font color','highlight','bulleted list','numbered list','insert link','blockquote','code block']);
     const formatting=n=>n.matches(button) &&
-      labels(n).find(label=>label)==='remove formatting' &&
-      !labels(n).some(label=>/^remove\b/.test(label) && label!=='remove formatting') &&
+      labels(n).find(label=>label)===formatLabel &&
+      !labels(n).slice(0,2).some(label=>/^remove\b/.test(label) && label!==formatLabel) &&
       !/remove(?![\s_-]*formatting)/i.test(n.getAttribute('data-tid')||'');
     const removes=n=>!formatting(n) &&
       (n.matches(remove) || (n.matches(button) && labels(n).some(label=>/^remove\b/.test(label))));
@@ -136,46 +140,84 @@ JS_COMPOSE_STATE = (
     };
     const blank = n => n.nodeType === Node.COMMENT_NODE ||
       (n.nodeType === Node.TEXT_NODE && !n.textContent.trim());
-    const hiddenFile = n => n.matches('input[type="file" i]') &&
-      (['hidden','collapse'].includes(getComputedStyle(n).visibility) || hiddenByDisplay(n));
+    const hiddenFile = n => {
+      if (!n.matches('input[type="file" i]')) return false;
+      const css=getComputedStyle(n);
+      const clipped=['absolute','fixed'].includes(css.position) && css.width==='1px' && css.height==='1px' &&
+        /^rect\(0(?:px)?,\s*(?:0(?:px)?|1px),\s*(?:0(?:px)?|1px),\s*0(?:px)?\)$/.test(css.clip);
+      return css.opacity==='0' || clipped || ['hidden','collapse'].includes(css.visibility) || hiddenByDisplay(n);
+    };
     function hiddenByDisplay(n) {
       for (let node=n; node; node=node.parentElement) {
         if (getComputedStyle(node).display==='none') return true;
       }
       return false;
     }
-    const buttonContent = (n,labeled,icons) => {
-      if (blank(n)) return false;
-      if (n.nodeType===Node.TEXT_NODE) {
-        return !labeled && !n.parentElement.matches('svg title,svg desc');
+    const unexpectedChild = (n, inspect) => {
+      for (const child of n.childNodes) {
+        const offender=inspect(child);
+        if (offender) return offender;
       }
-      if (n.nodeType!==Node.ELEMENT_NODE || extra(n,icons,n.matches('svg'))) return true;
-      if (n.matches('input,select,textarea')) return !labeled || !hiddenFile(n);
+      return null;
+    };
+    const buttonContent = (n,labeled,icons,formatText) => {
+      if (blank(n)) return null;
+      if (n.nodeType===Node.TEXT_NODE) {
+        const parent=n.parentElement;
+        if (parent.matches('svg title,svg desc')) {
+          return formatText && normalizeLabel(n.textContent)!==formatLabel ? parent : null;
+        }
+        if (icons && parent.matches('span') && /^\p{Co}+$/u.test(n.textContent.trim())) return null;
+        if (formatText) formatText.push(n.textContent);
+        return labeled ? null : parent;
+      }
+      if (n.nodeType!==Node.ELEMENT_NODE) return n.parentElement;
+      if (extra(n,icons,n.matches('svg'))) return n;
+      if (n.matches('input,select,textarea')) return labeled && !formatText && hiddenFile(n) ? null : n;
       if (n.matches('img,image,iframe,frame,canvas,video,audio,embed,object,svg text,foreignObject,' +
-          'script,style,template,a[href]')) return true;
-      if (!labeled && !n.matches('span,svg,svg *')) return true;
-      return [...n.childNodes].some(child=>buttonContent(child,labeled,icons));
+          'script,style,template,a[href]') || n.localName.toLowerCase()==='feimage') return n;
+      if (!labeled && !n.matches('span,svg,svg *')) return n;
+      return unexpectedChild(n,child=>buttonContent(child,labeled,icons,formatText));
     };
     // Inspect layout containers even beside the compose root. A toolbar can also hold draft content.
     const outside = n => {
-      if (n === e || blank(n)) return false;
-      if (n.nodeType !== Node.ELEMENT_NODE) return true;
+      if (n === e || blank(n)) return null;
+      if (n.nodeType !== Node.ELEMENT_NODE) return n.parentElement;
       // Chip IDs may include the filename. A standalone attachment control is not a chip.
-      if (n.matches(chips) && !n.matches(button+',input,a')) return false;
+      if (n.matches(chips) && !n.matches(button+',input,a')) return null;
       if (n.matches(button)) {
-        const labeled=n.matches(controls) || formatting(n);
-        const icons=labeled || labels(n).includes('emoji');
-        return extra(n,icons) || [...n.childNodes].some(child=>buttonContent(child,labeled,icons));
+        const formatText=formatting(n) ? [] : null;
+        const labeled=n.matches(controls) || formatText!==null;
+        const names=labels(n);
+        const icons=labeled || names.includes('emoji') || iconLabels.has(names.find(label=>label));
+        if (extra(n,icons)) return n;
+        const offender=unexpectedChild(n,child=>buttonContent(child,labeled,icons,formatText));
+        const text=formatText && normalizeLabel(formatText.join(''));
+        return offender || (text && text!==formatLabel ? n : null);
       }
-      if (extra(n)) return true;
+      if (extra(n)) return n;
       if (n.matches('div,span,section,form')) {
-        return [...n.childNodes].some(outside);
+        return unexpectedChild(n,outside);
       }
-      return true;
+      return n;
     };
-    const outsideContent=!footer || extra(footer) || [...footer.childNodes].some(outside);
-    if(outsideContent){
-      unexpected.push('content outside the editor');
+    const offender=footer && (extra(footer) ? footer : unexpectedChild(footer,outside));
+    const outsideContent=!footer || !!offender;
+    if(!footer){
+      unexpected.push('content outside the editor (footer unavailable)');
+    }else if(offender){
+      // Never echo arbitrary attribute values or custom element names into the refusal.
+      const name=offender.localName;
+      const graphic=offender.closest('svg,math');
+      const graphicTags=new Set(['svg','math','feImage','image','text','foreignObject','title','desc',
+        'a','circle','defs','filter','g','line','path','rect','symbol','use']);
+      const tag=graphic && !graphicTags.has(name) ? graphic.localName :
+        name.includes('-') || offender instanceof HTMLUnknownElement ? 'custom element' : name;
+      const roles=new Set([...fields,'alert','article','button','dialog','document','form','group',
+        'heading','img','link','list','listitem','menu','menuitem','none','note','option','presentation',
+        'region','status','tab','table','tabpanel','toolbar','tooltip']);
+      const role=(offender.getAttribute('role')||'').toLowerCase().split(/\s+/).find(r=>roles.has(r));
+      unexpected.push('content outside the editor (tag '+tag+', role '+(role||'none')+')');
     }
     for(const n of [e,...nodes]){
       const tag=n.localName, style=getComputedStyle(n), mention=n.closest(ms);
