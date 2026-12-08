@@ -104,6 +104,7 @@ JS_COMPOSE_STATE = (
     const nodes=[...e.querySelectorAll('*')], ments=nodes.filter(n=>n.matches(ms));
     const neutral=new Set(['p','div','span','br','a']), markup=[], unexpected=[];
     const editorClasses={span:'ck-list-bogus-paragraph',a:'ck-link_selected',p:'ck-placeholder'};
+    const htmlNamespace='http://www.w3.org/1999/xhtml', svgNamespace='http://www.w3.org/2000/svg';
     const footer=FOOT();
     const fields=['textbox','searchbox','combobox','listbox','checkbox','radio','slider','spinbutton','switch'];
     const payload='[contenteditable],' +
@@ -142,6 +143,7 @@ JS_COMPOSE_STATE = (
       (n.nodeType === Node.TEXT_NODE && !n.textContent.trim());
     const hiddenFile = n => {
       if (!n.matches('input[type="file" i]')) return false;
+      if (!A.hasAttachments && n.files?.length) return false;
       const css=getComputedStyle(n);
       const clipped=['absolute','fixed'].includes(css.position) && css.width==='1px' && css.height==='1px' &&
         /^rect\(0(?:px)?,\s*(?:0(?:px)?|1px),\s*(?:0(?:px)?|1px),\s*0(?:px)?\)$/.test(css.clip);
@@ -161,17 +163,18 @@ JS_COMPOSE_STATE = (
       return null;
     };
     const buttonContent = (n,labeled,icons,formatText) => {
-      if (blank(n)) return null;
+      if (n.nodeType===Node.COMMENT_NODE) return null;
       if (n.nodeType===Node.TEXT_NODE) {
         const parent=n.parentElement;
         if (parent.matches('svg title,svg desc')) {
-          return formatText && normalizeLabel(n.textContent)!==formatLabel ? parent : null;
+          return formatText && !blank(n) && normalizeLabel(n.textContent)!==formatLabel ? parent : null;
         }
         if (icons && parent.matches('span') && /^\p{Co}+$/u.test(n.textContent.trim())) return null;
         if (formatText) formatText.push(n.textContent);
-        return labeled ? null : parent;
+        return labeled || blank(n) ? null : parent;
       }
       if (n.nodeType!==Node.ELEMENT_NODE) return n.parentElement;
+      if (n.namespaceURI!==htmlNamespace && n.namespaceURI!==svgNamespace) return n;
       if (extra(n,icons,n.matches('svg'))) return n;
       if (n.matches('input,select,textarea')) return labeled && !formatText && hiddenFile(n) ? null : n;
       if (n.matches('img,image,iframe,frame,canvas,video,audio,embed,object,svg text,foreignObject,' +
@@ -183,6 +186,7 @@ JS_COMPOSE_STATE = (
     const outside = n => {
       if (n === e || blank(n)) return null;
       if (n.nodeType !== Node.ELEMENT_NODE) return n.parentElement;
+      if (n.namespaceURI!==htmlNamespace) return n;
       // Chip IDs may include the filename. A standalone attachment control is not a chip.
       if (n.matches(chips) && !n.matches(button+',input,a')) return null;
       if (n.matches(button)) {
@@ -207,12 +211,11 @@ JS_COMPOSE_STATE = (
       unexpected.push('content outside the editor (footer unavailable)');
     }else if(offender){
       // Never echo arbitrary attribute values or custom element names into the refusal.
-      const name=offender.localName;
-      const graphic=offender.closest('svg,math');
-      const graphicTags=new Set(['svg','math','feImage','image','text','foreignObject','title','desc',
-        'a','circle','defs','filter','g','line','path','rect','symbol','use']);
-      const tag=graphic && !graphicTags.has(name) ? graphic.localName :
-        name.includes('-') || offender instanceof HTMLUnknownElement ? 'custom element' : name;
+      const outsideTags=new Set(['a','audio','button','canvas','circle','defs','desc','div','embed',
+        'feImage','fieldset','filter','foreignObject','form','frame','g','i','iframe','image','img',
+        'input','label','line','math','object','option','p','path','rect','script','section','select',
+        'span','style','svg','symbol','template','text','textarea','title','use','video']);
+      const tag=outsideTags.has(offender.localName) ? offender.localName : 'element';
       const roles=new Set([...fields,'alert','article','button','dialog','document','form','group',
         'heading','img','link','list','listitem','menu','menuitem','none','note','option','presentation',
         'region','status','tab','table','tabpanel','toolbar','tooltip']);
@@ -760,8 +763,10 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
                 raise SendRefused("the Teams page is hidden; bring it to the front and send again "
                                   "(the sender never raises it)")
 
+            compose_state = ds.op("compose_state", JS_COMPOSE_STATE, hasAttachments=bool(want["pages"]))
+
             async def diff() -> list[str]:
-                box = await c.ev(ds.op("compose_state", JS_COMPOSE_STATE))
+                box = await c.ev(compose_state)
                 chips = await c.ev(ds.op("footer_chip_names", ds.JS_FOOTER_CHIP_NAMES))
                 return compare(want, box, chips)
 
@@ -806,13 +811,13 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
                                   f"Fix the save error, then retry: {exc}") from exc
             attempt.update(base, attempt_at=rec["at"], approval=appr)
             await c.press(btn["x"], btn["y"])
-            out = await confirm(c, want["markdown"])
+            out = await confirm(c, want["markdown"], compose_state)
             return {**base, **out, "attempt_at": rec["at"], "approval": appr}
         finally:
             c.reader.cancel()
 
 
-async def confirm(c: SenderCDP, text: str) -> dict:
+async def confirm(c: SenderCDP, text: str, compose_state: str) -> dict:
     """After the press: the box empties and the message shows up as ours."""
     try:
         secs = float(os.environ.get("WHOSAID_SENDER_CONFIRM") or 15)
@@ -821,7 +826,7 @@ async def confirm(c: SenderCDP, text: str) -> dict:
     end = time.monotonic() + secs
     emptied = shown = False
     while True:
-        box = await c.ev(ds.op("compose_state", JS_COMPOSE_STATE))
+        box = await c.ev(compose_state)
         chips = await c.ev(ds.op("footer_chip_names", ds.JS_FOOTER_CHIP_NAMES))
         emptied = (bool(box) and chips == [] and not box["leftover"]
                    and not squash(box["text"]) and not squash(box["rawText"]))

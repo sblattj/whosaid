@@ -252,7 +252,7 @@ class SendAgainstFixtureDom(FixtureSendCase):
     def test_remove_formatting_allows_only_its_label(self):
         self.edit_fixture(
             "ed.insertAdjacentHTML('afterend', '<button data-fixture-tool "
-            "aria-label=\"Remove formatting\"><span>Remove formatting</span>"
+            "aria-label=\"Remove formatting\"><span>Remove</span> <span>formatting</span>"
             "<svg><path></path></svg></button>')"
         )
         self.assertEqual(self.send(dry_run=True).get("result"), "dry-run")
@@ -281,6 +281,24 @@ class SendAgainstFixtureDom(FixtureSendCase):
                 self.assertEqual(result.get("result"), "dry-run", result)
         self.check_unstaged_markup(f"{attach}.firstElementChild.style.clip='auto'")
 
+    def select_fixture_file(self):
+        self.edit_fixture(
+            "const button=document.querySelector('[data-tid=sendMessageCommands-FilePicker]');"
+            "button.innerHTML='<input type=\"file\" style=\"opacity:0\">';"
+            "Object.defineProperty(button.firstElementChild,'files',"
+            "{value:[new File(['fixture video'],'demo.mp4')]})"
+        )
+
+    def test_hidden_input_with_selected_file_refuses_without_staged_attachment(self):
+        self.select_fixture_file()
+        self.check_unstaged_markup("")
+
+    def test_hidden_input_with_selected_file_passes_with_staged_attachment(self):
+        self.stage_fixture_attachment("demo.mp4")
+        self.select_fixture_file()
+        self.remove_file_well_after_press()
+        self.assert_confirmed_send()
+
     def test_formatting_button_icon_font_passes_but_text_refuses(self):
         self.edit_fixture(
             "ed.insertAdjacentHTML('afterend', '<button aria-label=\"Bold\">"
@@ -301,6 +319,16 @@ class SendAgainstFixtureDom(FixtureSendCase):
         self.assertEqual((result["exit"], result["sent"], self.inputs()), (1, False, []), result)
         self.assertIn("content outside the editor (tag div, role searchbox)", result["error"])
         self.assertNotIn("Fixture", result["error"])
+
+    def test_outside_refusal_uses_generic_tag_for_unknown_namespace_element(self):
+        self.edit_fixture(
+            "const node=document.createElementNS('urn:fixture','fixtureName');"
+            "node.setAttribute('role','group');ed.after(node)"
+        )
+        result = self.send()
+        self.assertEqual((result["exit"], result["sent"], self.inputs()), (1, False, []), result)
+        self.assertIn("content outside the editor (tag element, role group)", result["error"])
+        self.assertNotIn("fixtureName", result["error"])
 
     def test_toolbar_button_with_content_refuses(self):
         self.check_unstaged_markup(
@@ -403,32 +431,38 @@ class SendAgainstFixtureDom(FixtureSendCase):
         with patch.dict(os.environ, {"WHOSAID_SENDER_CONFIRM": "0"}):
             self.assert_confirmed_send()
 
-    def test_video_chip_filename_can_contain_remove(self):
-        for name in ("demo.mp4", "remove-old-rows.mp4"):
-            with self.subTest(name=name):
-                path = Path(self.tmp.name) / name
-                path.write_bytes(b"fixture video")
-                m = drafts.load(self.did)
-                m["pages"] = [str(path)]
-                drafts.save(m)
-                drafts.verify(self.did, voice="off", reason="test")
-                m = drafts.load(self.did)
-                m["staged_hash"] = m["verified_hash"]
-                drafts.save(m)
-                html = (
-                    '<div data-tid="file-well"><div data-tid="file-preview-root">'
-                    f'<div role="group" data-tid="file-chiclet-{name}" aria-label="100 % uploaded of {name}">'
-                    '<button data-tid="file-chiclet-close"></button></div></div></div>'
-                )
-                self.edit_fixture("document.querySelector('[data-tid=file-well]')?.remove();"
-                                  f"ed.insertAdjacentHTML('afterend',{json.dumps(html)})")
-                r = self.send(dry_run=True)
-                self.assertEqual(r.get("result"), "dry-run", r)
-                self.assertEqual(self.inputs(), [])
+    def stage_fixture_attachment(self, name):
+        path = Path(self.tmp.name) / name
+        path.write_bytes(b"fixture video")
+        m = drafts.load(self.did)
+        m["pages"] = [str(path)]
+        drafts.save(m)
+        drafts.verify(self.did, voice="off", reason="test")
+        m = drafts.load(self.did)
+        m["staged_hash"] = m["verified_hash"]
+        drafts.save(m)
+        html = (
+            '<div data-tid="file-well"><div data-tid="file-preview-root">'
+            f'<div role="group" data-tid="file-chiclet-{name}" aria-label="100 % uploaded of {name}">'
+            '<button data-tid="file-chiclet-close"></button></div></div></div>'
+        )
+        self.edit_fixture("document.querySelector('[data-tid=file-well]')?.remove();"
+                          f"ed.insertAdjacentHTML('afterend',{json.dumps(html)})")
+
+    def remove_file_well_after_press(self):
         self.edit_fixture(
             "document.querySelector('[data-tid=sendMessageCommands-send]').addEventListener('click',"
             "()=>document.querySelector('[data-tid=file-well]').remove())"
         )
+
+    def test_video_chip_filename_can_contain_remove(self):
+        for name in ("demo.mp4", "remove-old-rows.mp4"):
+            with self.subTest(name=name):
+                self.stage_fixture_attachment(name)
+                r = self.send(dry_run=True)
+                self.assertEqual(r.get("result"), "dry-run", r)
+                self.assertEqual(self.inputs(), [])
+        self.remove_file_well_after_press()
         self.assert_confirmed_send()
 
     def test_outside_content_without_dom_text_refuses(self):
