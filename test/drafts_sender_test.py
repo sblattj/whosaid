@@ -13,6 +13,8 @@ import http.server
 import json
 import os
 import re
+import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -64,6 +66,7 @@ class FakeTeams:
         self.calls: list[tuple[str, dict]] = []
         self.inputs: list[tuple[str, dict]] = []
         self.sent = 0
+        self.disconnect_on_press = False
         self.srv = serve(self.handler, "127.0.0.1", 0)
         self.ws_port = self.srv.socket.getsockname()[1]
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
@@ -102,6 +105,8 @@ class FakeTeams:
                     if (method == "Input.dispatchMouseEvent" and params.get("type") == "mousePressed"
                             and (params["x"], params["y"]) == SEND_XY and not self.hidden):
                         self.press_send()
+                        if self.disconnect_on_press:
+                            return
                 elif method == "Target.getTargets":
                     result = {"targetInfos": [{"targetId": f"T{i + 1}", "type": "page", "url": self.url,
                                                "title": "Chat | Ann Lee | Microsoft Teams"} for i in range(self.pages)]}
@@ -137,7 +142,9 @@ class FakeTeams:
         if op == "visibility":
             return "hidden" if self.hidden else "visible"
         if op == "compose_state":
-            return {"text": self.text, "links": list(self.links), "mentions": list(self.mentions)}
+            return {"text": self.text, "links": list(self.links), "mentions": list(self.mentions),
+                    "markup": [["strong", "two"], ["ul", "onetwo"], ["li", "one"], ["li", "two"]]
+                    if self.text else [], "unexpected": []}
         if op == "footer_chip_names":
             return list(self.chips)
         if op == "title":
@@ -192,9 +199,9 @@ class SendBase(unittest.TestCase):
         self.fakes.append(f)
         return f
 
-    def staged(self, tid=TID, to="Ann Lee") -> str:
+    def staged(self, tid=TID, to="Ann Lee", mentions=("Ann Lee",)) -> str:
         """A draft verified and recorded staged into chat tid, as `drafts stage` leaves it."""
-        r = drafts.new(to, "dns-records", pages=[str(self.page)], mentions=["Ann Lee"])
+        r = drafts.new(to, "dns-records", pages=[str(self.page)], mentions=list(mentions))
         did = r["id"]
         drafts.write(did, text=MD, claims=CLAIMS["claims"], stakeholders=CLAIMS["stakeholders"], docs=[])
         v = drafts.verify(did, voice="off", reason="test")
@@ -224,9 +231,9 @@ class Refusals(SendBase):
         did = self.staged()
         f = self.fake()
         with patch.dict(os.environ, {dsend.SWITCH: ""}):
-            with self.assertRaises(drafts.DraftsError) as cm:
-                self.send(f, did)
-        self.assertIn("sending is off", str(cm.exception))
+            out = self.send(f, did)
+        self.assertEqual((out["exit"], out["sent"]), (1, False), out)
+        self.assertIn("sending is off", out["error"])
         self.assertEqual(f.calls, [])
         self.assertEqual(self.log(), [])
 
@@ -469,6 +476,67 @@ class Refusals(SendBase):
         self.assertIn("already approved the send of draft", r["error"])
         self.assertEqual(g.calls, [])
 
+    def test_late_compose_change_refuses(self):
+        did = self.staged()
+        fake = self.fake()
+        evaluate = fake.evaluate
+
+        def changed(expr, session):
+            if expr.startswith("/*op:title*/"):
+                fake.text += " extra text"
+            return evaluate(expr, session)
+
+        fake.evaluate = changed
+        out = self.send(fake, did)
+        self.assertEqual((out["exit"], out["sent"]), (1, False), out)
+        self.assertIn("compose box changed", out["error"])
+        fake.no_input(self)
+        self.assertEqual(self.log(), [])
+
+    def test_non_immediate_words_refuse(self):
+        did = self.staged()
+        fake = self.fake()
+        for words in ("don’t send", "cancel the send", "send it tomorrow", "send after Bob replies",
+                      "send once approved", "send when ready", "not yet", "send it if the chat matches",
+                      "send it next week", "send it in 5 minutes", "send at 3 pm", "send it Monday"):
+            with self.subTest(words=words):
+                out = self.send(fake, did, words=words, dry_run=True)
+                self.assertEqual((out["exit"], out["sent"]), (1, False), out)
+                self.assertIn("Type plain send and the draft", out["error"])
+        fake.no_input(self)
+        self.assertEqual(self.log(), [])
+
+    def test_decision_id_is_normalized_before_logging_and_reuse(self):
+        first, second = self.staged(), self.staged(to="Fixture Other")
+        good = self.fake()
+        self.assertEqual(self.send(good, first, decision="  D-7  ")["exit"], 0)
+        good.one_press(self)
+        self.assertEqual(self.log()[0]["approval"]["decision_id"], "D-7")
+        fake = self.fake()
+        out = self.send(fake, second, decision="D-7")
+        self.assertEqual((out["exit"], out["sent"]), (1, False), out)
+        self.assertIn("already approved", out["error"])
+        fake.no_input(self)
+
+    def test_ambiguous_torn_log_refuses(self):
+        did = self.staged()
+        (drafts.root() / ".send-log.jsonl").write_text('{"event": "attempt", "id":')
+        fake = self.fake()
+        out = self.send(fake, did)
+        self.assertEqual((out["exit"], out["sent"]), (1, False), out)
+        self.assertIn("unreadable record", out["error"])
+        fake.no_input(self)
+
+    def test_complete_log_record_without_newline_stays_separate(self):
+        did = self.staged()
+        log = drafts.root() / ".send-log.jsonl"
+        log.write_text(json.dumps({"id": "previous", "event": "sent"}))
+        fake = self.fake()
+        self.assertEqual(self.send(fake, did)["exit"], 0)
+        fake.one_press(self)
+        self.assertEqual([json.loads(line)["event"] for line in log.read_text().splitlines()],
+                         ["sent", "attempt", "sent"])
+
 
 class Sends(SendBase):
     def test_dry_run_dispatches_nothing_and_logs_nothing(self):
@@ -525,12 +593,184 @@ class Sends(SendBase):
         f = self.fake(sends_ok=False)
         with patch.dict(os.environ, {"WHOSAID_SENDER_CONFIRM": "0.3"}):
             r = self.send(f, did)
-        self.assertEqual((r["exit"], r["result"], r["sent"]), (3, "unconfirmed", False), r)
+        self.assertEqual((r["exit"], r["result"], r["sent"]), (3, "unconfirmed", None), r)
         f.one_press(self)
         self.assertEqual([x["event"] for x in self.log()], ["attempt", "unconfirmed"])
         m = drafts.load(did)
         self.assertEqual(m["status"], "sent")
         self.assertEqual([e for e in m["history"] if e["event"] == "sent"][-1]["how"], "send-unconfirmed")
+
+    def fault_in_sender(self, code):
+        script = self.root / "sender.py"
+        script.write_text(f"import sys\nsys.path.insert(0, {str(ROOT / 'lib')!r})\n"
+                          + "import drafts_sender as sender\n" + code + "\nsys.exit(sender.main())\n")
+        return patch.dict(os.environ, {"WHOSAID_DRAFTS_SENDER": shlex.join([sys.executable, str(script)])})
+
+    def assert_unconfirmed(self, out, did, fake):
+        self.assertEqual(fake.sent, 1)
+        self.assertEqual([p["type"] for _, p in fake.inputs].count("mousePressed"), 1)
+        self.assertEqual(drafts.send_log(did)[0]["event"], "attempt")
+        self.assertEqual((out["exit"], out.get("result"), out["sent"]), (3, "unconfirmed", None), out)
+
+    def test_connection_lost_after_press(self):
+        did = self.staged()
+        fake = self.fake()
+        fake.disconnect_on_press = True
+        self.assert_unconfirmed(self.send(fake, did), did, fake)
+
+    def test_outcome_log_write_fails_after_press(self):
+        did = self.staged()
+        fake = self.fake()
+        with self.fault_in_sender("""
+append = sender.append_log
+def fail_outcome(record):
+    if record["event"] != "attempt":
+        raise OSError("fixture: cannot write outcome")
+    append(record)
+sender.append_log = fail_outcome
+"""):
+            out = self.send(fake, did)
+        self.assert_unconfirmed(out, did, fake)
+        self.assertEqual([row["event"] for row in self.log()], ["attempt"])
+        self.assertIn("cannot write outcome", out["error"])
+
+    def test_child_killed_after_press(self):
+        did = self.staged()
+        fake = self.fake()
+        press = fake.press_send
+
+        def kill_after_press():
+            press()
+            os.kill(drafts.send_log(did)[0]["pid"], signal.SIGKILL)
+
+        fake.press_send = kill_after_press
+        self.assert_unconfirmed(self.send(fake, did), did, fake)
+
+    def test_wrapper_timeout_after_press(self):
+        did = self.staged()
+        fake = self.fake()
+        pressed = threading.Event()
+        press = fake.press_send
+
+        def mark_pressed():
+            press()
+            pressed.set()
+
+        fake.press_send = mark_pressed
+        popen = subprocess.Popen
+
+        def with_timeout(*args, **kwargs):
+            child = popen(*args, **kwargs)
+
+            def communicate(input=None, timeout=None):
+                if not pressed.wait(15):
+                    raise AssertionError("the fake did not receive the press")
+                raise subprocess.TimeoutExpired(child.args, timeout)
+
+            child.communicate = communicate
+            return child
+
+        with patch.object(drafts.subprocess, "Popen", side_effect=with_timeout):
+            out = self.send(fake, did)
+        self.assert_unconfirmed(out, did, fake)
+
+    def test_live_sender_lock_survives_wrapper_kill(self):
+        did = self.staged()
+        first = self.fake()
+        reached, release, pressed = threading.Event(), threading.Event(), threading.Event()
+        evaluate = first.evaluate
+        press = first.press_send
+
+        def pause_at_title(expr, session):
+            if expr.startswith("/*op:title*/"):
+                reached.set()
+                release.wait(25)
+            return evaluate(expr, session)
+
+        def mark_pressed():
+            press()
+            pressed.set()
+
+        first.evaluate, first.press_send = pause_at_title, mark_pressed
+        h = drafts.content_hash(drafts.load(did))
+        cmd = [sys.executable, str(ROOT / "lib" / "drafts.py"), "send", did, "--approved-by", "Tester",
+               "--approval-words", "send it", "--decision-id", "D-1", "--expect-hash", h,
+               "--expect-thread-id", TID, "--cdp-port", str(first.port)]
+        parent = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            self.assertTrue(reached.wait(15), "the sender child did not reach the fake")
+            parent.kill()
+            parent.wait(timeout=15)
+            second = self.fake()
+            out = self.send(second, did)
+            second.no_input(self)
+            self.assertEqual((out["exit"], out["sent"]), (1, False), out)
+            self.assertIn("another draft sender", out["error"])
+        finally:
+            if parent.poll() is None:
+                parent.kill()
+                parent.wait(timeout=15)
+            release.set()
+            pressed.wait(15)
+        self.assertTrue(pressed.is_set(), "the original sender did not press")
+        self.assertEqual(first.sent + second.sent, 1)
+
+    def test_slow_reads_precede_final_page_checks(self):
+        did = self.staged()
+        fake = self.fake()
+        trace = self.root / "order"
+        evaluate = fake.evaluate
+        press = fake.press_send
+
+        def note(operation):
+            with trace.open("a") as f:
+                f.write(operation + "\n")
+
+        def record_eval(expr, session):
+            note(OP_RE.match(expr).group(1))
+            return evaluate(expr, session)
+
+        def record_press():
+            note("press")
+            press()
+
+        fake.evaluate, fake.press_send = record_eval, record_press
+        with self.fault_in_sender(f"""
+def trace(name):
+    original = getattr(sender, name)
+    def record(*args):
+        with open({str(trace)!r}, "a") as stream:
+            stream.write(name + "\\n")
+        return original(*args)
+    setattr(sender, name, record)
+for name in ("check_current_draft", "read_log", "append_log"):
+    trace(name)
+"""):
+            out = self.send(fake, did)
+        self.assertEqual((out["exit"], out["sent"]), (0, True), out)
+        operations = trace.read_text().splitlines()
+        self.assertEqual(operations[operations.index("title") + 1:operations.index("press")],
+                         ["check_current_draft", "read_log", "compose_state", "footer_chip_names",
+                          "send_hit", "append_log"], operations)
+        fake.one_press(self)
+
+    def test_current_draft_rechecks_stamps_and_payload(self):
+        did = self.staged()
+        initial = drafts.load(did)
+        h = drafts.content_hash(initial)
+        appr = {"id": did, "hash": h, "threadId": TID}
+        want = {"markdown": MD, "pages": initial["pages"], "mentions": initial["mentions"]}
+        self.assertEqual(dsend.check_current_draft(initial, appr, want), initial)
+        # Hold digest constant so this exercises the independent dispatch checks, even for covered fields.
+        for key, value in (("status", "verified"), ("staged_hash", ""), ("verified_hash", ""),
+                           ("to", "Fixture Changed"), ("mentions", []), ("pages", []), ("markdown", "new")):
+            with self.subTest(key=key):
+                current = {**initial, key: value}
+                with (patch.object(drafts, "load", return_value=current),
+                      patch.object(drafts, "content_hash", return_value=h),
+                      patch.object(drafts, "_draft_text", return_value=current.get("markdown", MD))):
+                    with self.assertRaisesRegex(dsend.SendRefused, "staged draft changed during send"):
+                        dsend.check_current_draft(initial, appr, want)
 
     def test_approval_file(self):
         did = self.staged()
@@ -577,7 +817,7 @@ class Sends(SendBase):
 
 
 class ApprovalBinding(SendBase):
-    def cli(self, did, fake, approved_hash=None, approved_thread=None, receipt=None):
+    def cli(self, did, fake, approved_hash=None, approved_thread=None, receipt=None, mentions=None):
         env = {**os.environ, "WHOSAID_PYTHON": sys.executable}
         argv = [str(ROOT / "whosaid"), "drafts", "send", did, "--cdp-port", str(fake.port)]
         if receipt:
@@ -587,17 +827,21 @@ class ApprovalBinding(SendBase):
                      "--decision-id", f"fixture-{did}", "--expect-hash", approved_hash]
             if approved_thread is not None:
                 argv += ["--expect-thread-id", approved_thread]
+            if mentions is not None:
+                argv += ["--expect-mentions", json.dumps(mentions)]
         result = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=30)
         out = json.loads(result.stdout)
         self.assertEqual(result.returncode, out["exit"], result.stderr)
         return out
 
-    def mcp(self, did, fake, approved_hash, approved_thread):
+    def mcp(self, did, fake, approved_hash, approved_thread, mentions=None):
         env = {**os.environ, "WHOSAID_WORKSPACE": str(self.root), "WHOSAID_CDP_PORT": str(fake.port)}
         args = {"id": did, "approved_by": "Fixture Operator", "approval_words": "send it",
                 "decision_id": f"fixture-{did}", "expect_hash": approved_hash}
         if approved_thread is not None:
             args["expect_thread_id"] = approved_thread
+        if mentions is not None:
+            args["expect_mentions"] = mentions
         server = Server(env, "full")
         try:
             return payload(server.call("whosaid_draft_send", args))
@@ -634,11 +878,10 @@ class ApprovalBinding(SendBase):
                     original = fake.evaluate
 
                     def change_at_hit(expr, session):
-                        if expr.startswith("/*op:send_hit*/"):
-                            if scenario == "changed_during_send":
-                                drafts.write(did, thread_id=OTHER_TID, force=True)
-                            else:
-                                fake.tid = OTHER_TID
+                        if scenario == "changed_during_send" and expr.startswith("/*op:title*/"):
+                            drafts.write(did, thread_id=OTHER_TID, force=True)
+                        elif scenario == "browser_chat_changed_during_send" and expr.startswith("/*op:send_hit*/"):
+                            fake.tid = OTHER_TID
                         return original(expr, session)
 
                     fake.evaluate = change_at_hit
@@ -647,12 +890,15 @@ class ApprovalBinding(SendBase):
                     self.assertEqual((out["exit"], out["ok"], out["sent"]), (1, False, False), out)
                     self.assertIn(refusal, out["error"])
                     self.assertIn("fresh approval", out["error"])
+                    if scenario == "old_approval":
+                        for clue in ("--expect-hash", "--expect-thread-id", "drafts show ID --json"):
+                            self.assertIn(clue, out["error"])
                     self.assertEqual(drafts.send_log(did), [])
                     fake.no_input(self)
                     self.assertEqual(fake.sent, 0)
                     if "during_send" in scenario:
-                        self.assertTrue(any("/*op:send_hit*/" in args.get("expression", "")
-                                            for _, args in fake.calls))
+                        op = "title" if scenario == "changed_during_send" else "send_hit"
+                        self.assertTrue(any(f"/*op:{op}*/" in args.get("expression", "") for _, args in fake.calls))
                     else:
                         self.assertFalse(fake.calls)
                 else:
@@ -680,7 +926,9 @@ class ApprovalBinding(SendBase):
                     "mentions": m["mentions"], "attachments": [
                         {"name": self.page.name, "hash": hashlib.sha256(self.page.read_bytes()).hexdigest()}]}
         for field, value in (("app", "other"), ("destination", "Other Fixture"), ("bodyHash", "a" * 64),
-                             ("attachments", []), ("mentions", [])):
+                             ("adapterHash", "f" * 16), ("attachments", []), ("mentions", []),
+                             ("attachments", [{**approved["attachments"][0], "hash": "f" * 64}]),
+                             ("attachments", [{**approved["attachments"][0], "name": "other.html"}])):
             with self.subTest(field=field):
                 receipt.write_text(json.dumps({**approved, field: value}))
                 out = self.cli(did, fake, receipt=receipt)
@@ -700,6 +948,57 @@ class ApprovalBinding(SendBase):
         self.assertEqual((out["exit"], out["sent"]), (0, True), out)
         fake.one_press(self)
         print(f"cli receipt unchanged: {out['result']}, sends={fake.sent}")
+
+    def test_mention_order_is_required_on_cli_mcp_and_receipt(self):
+        mentions = ["Ann Lee", "Fixture Person"]
+        for dispatch in (self.cli, self.mcp):
+            with self.subTest(dispatch=dispatch.__name__):
+                did = self.staged(mentions=mentions, to=f"Fixture {dispatch.__name__}")
+                h = drafts.content_hash(drafts.load(did))
+                fake = self.fake(text="Fixture Person " + BOX_TEXT, mentions=mentions[::-1])
+                original = drafts.load(did)
+                drafts.save({**original, "mentions": mentions[::-1]})
+                self.assertEqual(drafts.content_hash(drafts.load(did)), h)
+                for args in ({}, {"mentions": mentions}):
+                    out = dispatch(did, fake, h, TID, **args)
+                    self.assertEqual((out["exit"], out["sent"]), (1, False), out)
+                    self.assertIn("exact mention order", out["error"])
+                    fake.no_input(self)
+                if dispatch == self.cli:
+                    receipt = self.root / "order.json"
+                    receipt.write_text(json.dumps({"id": did, "hash": h, "threadId": TID, "words": "send it",
+                                                   "by": "Operator", "decision_id": "D-order", "mentions": mentions}))
+                    out = self.cli(did, fake, receipt=receipt)
+                    self.assertEqual((out["exit"], out["sent"]), (1, False), out)
+                    self.assertIn("exact mention order", out["error"])
+                    fake.no_input(self)
+                out = dispatch(did, fake, h, TID, mentions=mentions[::-1])
+                self.assertEqual((out["exit"], out["sent"]), (0, True), out)
+                fake.one_press(self)
+
+    def test_cli_usage_refusal_has_json(self):
+        p = subprocess.run([str(ROOT / "whosaid"), "drafts", "send", "--invalid"],
+                           env={**os.environ, "WHOSAID_PYTHON": sys.executable},
+                           capture_output=True, text=True, timeout=15)
+        out = json.loads(p.stdout)
+        self.assertEqual((p.returncode, out["exit"], out["sent"]), (2, 2, False), p.stderr)
+
+    def test_cli_environment_and_lock_refusals_have_json(self):
+        did = self.staged()
+        env = {**os.environ, "WHOSAID_PYTHON": sys.executable}
+        commands = [("fixture-missing", env, "no draft"),
+                    (did, {**env, dsend.SWITCH: ""}, "sending is off"),
+                    (did, env, "outbox locked")]
+        drafts.acquire_lock("fixture stage")
+        try:
+            for current_id, child_env, error in commands:
+                proc = subprocess.run([str(ROOT / "whosaid"), "drafts", "send", current_id],
+                                      env=child_env, capture_output=True, text=True, timeout=15)
+                out = json.loads(proc.stdout)
+                self.assertEqual((proc.returncode, out["exit"], out["sent"]), (1, 1, False), out)
+                self.assertIn(error, out["error"])
+        finally:
+            drafts.release_lock()
 
 
 class ChokePoint(unittest.TestCase):

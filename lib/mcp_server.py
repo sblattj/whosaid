@@ -3649,14 +3649,16 @@ _DESC_DRAFT_SEND = (
     "on your own judgment. Refused (nothing pressed) unless the draft is staged with its current, verified "
     "content, the gate passes, the draft has never had a send attempt (once per draft, even after a crash), "
     "and expect_hash and expect_thread_id match the approved content hash and exact Teams thread id. "
-    "Use the values from the approved preview. A missing or changed value needs fresh approval. The "
+    "Use the values from the approved preview and pass expect_mentions in exact order for multiple mentions. "
+    "A missing or changed value needs fresh approval. The "
     "recorded thread id must be a real chat (a chat not "
     "created yet is refused), exactly one visible Teams page has that chat's compose box open, and the box holds "
     "exactly the staged text, links, mentions and attachments. It never opens, raises or types into Teams: "
     "stage it first (whosaid_draft_stage). An attempt line goes to the send log (<drafts dir>/.send-log.jsonl) "
     "before the one click, then it waits for the box to empty and the message to show up. dry_run=true runs "
     "every check and presses nothing. Returns {ok, result: sent|unconfirmed|dry-run|not_sent, sent, id, chat, thread_id, "
-    "hash, approval, mid, exit, error}; unconfirmed means pressed but not seen: check the chat, never retry."
+    "hash, approval, mid, exit, error}; unconfirmed (exit 3, sent=null) means delivery is unclear: "
+    "check the chat, never retry."
 )
 
 _DESC_DRAFT_SENT_CHECK = (
@@ -4073,20 +4075,17 @@ async def whosaid_draft_stage(id: Optional[str] = None, all: bool = False, queue
                                       idempotent_hint=False, open_world_hint=True))
 async def whosaid_draft_send(id: str, approved_by: str, approval_words: str, decision_id: str,
                              expect_hash: Optional[str] = None, dry_run: bool = False, tab: Optional[str] = None,
-                             workspace: Optional[str] = None, expect_thread_id: Optional[str] = None) -> dict:
+                             workspace: Optional[str] = None, expect_thread_id: Optional[str] = None,
+                             expect_mentions: Optional[list[str]] = None) -> dict:
     """Press Send once on a staged draft with an approval record; off unless WHOSAID_DRAFTS_SEND=1."""
     import anyio
     import drafts
-    if os.environ.get(drafts.SEND_SWITCH) != "1":
-        return _ws_error(f"sending is off: the server was not started with {drafts.SEND_SWITCH}=1",
-                         "the user presses send in Teams; whosaid_draft_stage puts the draft there",
-                         category="send_disabled")
     ws = workspace or os.environ.get("WHOSAID_WORKSPACE") or None
 
     def run() -> dict:
         out = _drafts_call(drafts.send, id, approved_by=approved_by, approval_words=approval_words,
                            decision_id=decision_id, expect_hash=expect_hash, expect_thread_id=expect_thread_id,
-                           dry_run=dry_run, tab=tab, ws=ws)
+                           expect_mentions=expect_mentions, dry_run=dry_run, tab=tab, ws=ws)
         if out.get("exit") not in (None, 0):
             out["ok"] = False
         return out

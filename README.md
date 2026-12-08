@@ -511,24 +511,26 @@ whosaid drafts html                             # review page of every open draf
   with nothing pressed, unless all of these hold: the draft is staged with its current verified
   content and passes the gate; the approval record has the exact content hash and Teams thread ID shown
   with the approved draft (`content_hash` and `thread_id` from `whosaid drafts show ID --json`), and the
-  approver, words and decision ID are non-blank. The words
-  plainly say send (a bare option letter, a yes, or a hedged or negated phrase like "don't send" or
-  "send if it looks fine" is refused), and its
-  decision id hasn't approved another draft; the draft never had a send attempt; its recorded thread
+  approver, words and decision ID are non-blank. Drafts with multiple mentions also require the
+  approved `mentions` array in order from `drafts show ID --json`. Pass it as JSON with
+  `--expect-mentions`, as the MCP argument `expect_mentions`, or as `mentions` in the approval file.
+  The words plainly say send, for example "send it" or "send 20261201 to my notes". A bare yes, a
+  cancellation, a delay, or a condition such as "send if it looks fine" is refused. The trimmed
+  decision ID hasn't approved another draft; the draft never had a send attempt; its recorded thread
   id is a real chat (`19:...@thread.v2`, `19:...@unq.gbl.spaces`, `48:notes`, so a chat not created
   yet is refused); exactly one visible Teams page has that chat's compose box open (proven by the
-  thread id on its Send button); and the box holds exactly the staged text (whitespace aside), links,
-  mentions and attachment chips. It never opens, raises or types into Teams and never dispatches a
-  key: stage first. Under the outbox lock it appends an `attempt` line (with the approval) to
-  `<drafts dir>/.send-log.jsonl` and fsyncs it, makes one click on Send, waits for the box to empty
-  and the message to show up as yours, logs `sent` (exit 0) or `unconfirmed` (exit 3: check the
-  chat) and marks the draft sent. A draft whose attempt line exists is never sent again, even after a
-  crash. `--dry-run` runs every check, presses nothing and logs nothing. The last stdout line is
-  JSON `{ok, result, sent, id, chat, thread_id, hash, approval, mid, exit}`. A missing or changed
-  approved hash or thread asks for fresh approval and returns `sent: false` without pressing Send.
-  A snapshot receipt additionally binds `app: "teams"`, `destination`, `bodyHash` (SHA-256 of
-  the UTF-8 draft text), ordered `attachments` (each with `name` and SHA-256 `hash`), and
-  `mentions` when supplied.
+  thread id on its Send button); and the box matches the staged text (whitespace aside), formatting,
+  links, mentions and attachment chips. Stage first. The sender holds its own file lock across the
+  final checks and dispatch. It appends an `attempt` line with the approval to
+  `<drafts dir>/.send-log.jsonl` and syncs it before one click on Send. It then looks for an
+  empty compose box and the message posted as yours. A durable attempt blocks retries even after
+  a crash. `--dry-run` runs the checks without input or attempt records.
+  The CLI prints a final JSON line. Confirmed sends return exit 0 and `sent: true`. Refusals before
+  any press return exit 1 or 2 and `sent: false`. An error after dispatch begins or a missing
+  sender result returns exit 3 with `result: "unconfirmed"` and `sent: null`. Check the chat
+  before taking further action. A snapshot receipt additionally binds `app: "teams"`,
+  `destination`, `bodyHash` (SHA-256 of the UTF-8 draft text), and ordered `attachments`
+  (each with `name` and SHA-256 `hash`).
 - **Correcting a message you already sent (#209).** A draft marked sent keeps the id of the
   message it went out as. Write the corrected message (`drafts text`, plus `drafts claims` for
   anything new, such as a link), `drafts verify` it like any draft, then `drafts stage <id> --edit`

@@ -29,7 +29,7 @@ import drafts_sender as dsend  # noqa: E402
 
 SENDER = str(ROOT / "lib" / "drafts_sender.py")
 ANN = "19:ann@thread.v2"
-TEXT = "the staging hosts are in [the runbook](https://example.com/rb)\n"
+TEXT = "the staging hosts are in [the runbook](https://example.com/rb) under **staging**.\n\n- one\n- two\n"
 CLAIMS = [{"key": "a", "text": "the hosts are in the runbook", "kind": "code", "verdict": "confirmed",
            "evidence": "docs/runbook.md:3"}]
 STAKE = [{"name": "Ann Lee", "speaker": "Ann_Lee", "why": "owns staging", "searched": ["staging hosts"]}]
@@ -129,6 +129,22 @@ class SendAgainstFixtureDom(unittest.TestCase):
         r = self.send(dry_run=True)
         self.assertNotEqual(r.get("result"), "dry-run", r)
         self.assertEqual(self.inputs(), [])
+
+    def check_unstaged_markup(self, edit):
+        r = self.f.ask({"eval": "(()=>{const ed=document.querySelector('#compose [data-tid=ckeditor]');"
+                              + edit + ";return true})()"})
+        self.assertTrue(r["value"], r)
+        r = self.send()
+        self.assertEqual((r["exit"], r["sent"]), (1, False), r)
+        self.assertIn("unexpected elements or formatting", r["error"])
+        self.assertEqual(self.inputs(), [])
+        self.assertEqual(drafts.send_log(), [])
+
+    def test_pasted_image_refuses(self):
+        self.check_unstaged_markup("ed.querySelector('p').appendChild(document.createElement('img'))")
+
+    def test_struck_text_refuses(self):
+        self.check_unstaged_markup("ed.querySelector('p').style.textDecoration='line-through'")
 
 
 if __name__ == "__main__":

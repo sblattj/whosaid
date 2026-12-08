@@ -7,7 +7,7 @@ choke point. Run it through `whosaid drafts send` (which holds the outbox lock);
 $TEAMS_OUTBOX_LOCK naming an existing path.
 
     drafts_sender.py ID (--approved-by NAME --approval-words "..." --decision-id DID
-                         --expect-hash H --expect-thread-id TID | --approval-file F) [--dry-run] [--tab TARGET] [--cdp-port N] [--ws WS]
+                         --expect-hash H --expect-thread-id TID [--expect-mentions JSON] | --approval-file F) [--dry-run] [--tab TARGET] [--cdp-port N] [--ws WS]
 
 OFF BY DEFAULT: nothing happens unless WHOSAID_DRAFTS_SEND=1 is set in the environment (checked first,
 dry runs included). With it set, the send still refuses (exit 1, no input dispatched) unless ALL hold:
@@ -17,7 +17,8 @@ dry runs included). With it set, the send still refuses (exit 1, no input dispat
     a decision id (--decision-id), all non-blank, or the same fields in --approval-file
     ({id, hash, threadId, words, by, decision_id}); it must cover this draft, its current content hash
     and its exact recorded Teams thread. A decision id already used for another draft is refused;
-  - a snapshot receipt also matches the Teams app, destination, body, ordered attachments and any mentions;
+  - two or more mentions require the approved list in order; a snapshot receipt also matches the Teams app,
+    destination, body and ordered attachments;
   - the draft id has never had a send attempt (the send log has no `attempt` line for it, even one whose
     outcome never got written because the process died): at most one send per draft, ever;
   - the draft has a recorded Teams thread id of a real chat (19:...@thread.v2/.skype/.tacv2,
@@ -31,8 +32,8 @@ dry runs included). With it set, the send still refuses (exit 1, no input dispat
 It never opens, navigates, activates or raises a tab, and never dispatches a key event or inserted text:
 its CDP wrapper refuses every Input.* call except the one mouse press on Send, armed once.
 
-Order under the lock: every check, the compose box read again, a hit test that the point is that Send
-button, then an `attempt` line (with the approval record) is appended to the send log
+Order under the sender's own file lock: re-read the draft and send log, read the compose box again,
+hit test the Send button, then append an `attempt` line (with the approval record) is appended to the send log
 (<drafts dir>/.send-log.jsonl, default ~/.drafts/.send-log.jsonl) and fsynced, then ONE mouse press
 (pressed + released) on Send. It then waits (WHOSAID_SENDER_CONFIRM seconds, default 15) for the compose
 box to empty and the message to show up as yours, logs `sent` (or `unconfirmed`) and marks the draft sent
@@ -40,14 +41,15 @@ box to empty and the message to show up as yours, logs `sent` (or `unconfirmed`)
 dispatches no input and writes nothing (no attempt line, the decision id stays unused).
 
 Output: the last stdout line is JSON {ok, id, result: "sent"|"unconfirmed"|"dry-run"|"not_sent", sent, chat,
-thread_id, hash, approval, mid, attempt_at}. Exit 0 sent or dry run passed; 3 pressed but unconfirmed
-(check the chat; the draft is marked sent and can't be sent again); 1 refused (nothing pressed); 2 usage.
+thread_id, hash, approval, mid, attempt_at}. Exit 0 sent or dry run passed. Exit 3 with sent=null means
+delivery is uncertain and the chat needs checking. Exit 1 is a refusal before any press, and 2 is usage.
 
 FAKE-CDP CONTRACT (ops this module adds; the stager's ops are documented in drafts_stager.py):
   send_targets {}        [{x, y, tid}] Send controls (SEND_GUARD) in the compose footer carrying
                          data-track-thread-id
   compose_state {}       {text: compose innerText, links: [href of links not inside a mention],
-                         mentions: [mention element texts, in order]} or null without a compose box
+                         mentions: [mention element texts, in order], markup: [[tag, text], ...],
+                         unexpected: [unstaged elements or styles]} or null without a compose box
   send_hit {x, y, tid}   bool, the element at x,y is (inside) a Send control in the compose footer whose
                          data-track-thread-id is tid
 Also used: visibility, footer_chip_names, own_msgs, title (drafts_stager.py).
@@ -57,6 +59,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import fcntl
 import hashlib
 import html as htmllib
 import json
@@ -65,6 +68,9 @@ import re
 import sys
 import time
 import urllib.request
+import unicodedata
+from contextlib import contextmanager
+from html.parser import HTMLParser
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -76,19 +82,47 @@ SWITCH = "WHOSAID_DRAFTS_SEND"
 # The approver's quoted words must say send, plainly: a bare option letter ("A", "901a"), a yes, or a
 # hedged or negated phrase ("don't send", "send if it looks fine", "wait, then send") is not a send.
 SEND_WORD = re.compile(r"\bsend\b", re.I)
-NOT_PLAIN = re.compile(r"\b(?:don'?t|do\s+not|never|not|no|stop|wait|hold|later|unless|if|maybe)\b|n't\b", re.I)
+NOT_PLAIN = re.compile(
+    r"\b(?:don'?t|never|not|no|stop|wait|hold|cancel(?:l?ed|l?ing)?|delay|postpone|schedule|"
+    r"later|tomorrow|tonight|unless|if|maybe|after|before|until|when|once|pending|"
+    r"next\s+(?:week|month|year)|(?:mon|tues|wednes|thurs|fri|satur|sun)day|"
+    r"in\s+\d+\s+(?:minutes?|hours?|days?|weeks?)|at\s+\d{1,2}(?::\d{2}|\s*[ap]\.?m))\b|n't\b", re.I)
+QUOTES = str.maketrans({"’": "'", "‘": "'", "ʼ": "'", "‛": "'", "“": '"', "”": '"', "‟": '"'})
 REAL_THREAD = re.compile(r"^(?:19:[^\s@]+@(?:thread\.(?:v2|skype|tacv2)|unq\.gbl\.spaces)|48:notes)$")
 EXIT_UNCONFIRMED = 3
-SNAPSHOT_FIELDS = ("app", "destination", "bodyHash", "attachments", "mentions", "adapterHash", "body_file")
+SNAPSHOT_FIELDS = ("app", "destination", "bodyHash", "attachments", "adapterHash", "body_file")
+APPROVAL_HELP = "Pass --expect-hash and --expect-thread-id. Get both from whosaid drafts show ID --json"
 
 _FOOT = ds._FOOTER_JS
 JS_SEND_TARGETS = (_FOOT + ds._XY + f"const f=FOOT();if(!f)return [];return [...f.querySelectorAll({json.dumps(ds.SEND_GUARD)})]"
                    ".filter(b=>b.hasAttribute('data-track-thread-id'))"
                    ".map(b=>{const p=xy(b);return p?{...p,tid:b.getAttribute('data-track-thread-id')}:null}).filter(Boolean)")
-JS_COMPOSE_STATE = (f"const e=ED();if(!e)return null;const ms={json.dumps(ds.MENTION_SEL)};"
-                    "const ments=[...e.querySelectorAll(ms)];"
-                    "return {text:e.innerText,links:[...e.querySelectorAll('a[href]')].filter(a=>!a.closest(ms))"
-                    ".map(a=>a.getAttribute('href')),mentions:ments.map(m=>m.innerText)}")
+MARKUP_TAGS = {"b": "strong", "strong": "strong", "i": "em", "em": "em", "code": "code", "pre": "pre",
+               "ul": "ul", "ol": "ol", "li": "li", **{f"h{n}": f"h{n}" for n in range(1, 7)}}
+JS_COMPOSE_STATE = (
+    f"const e=ED();if(!e)return null;const ms={json.dumps(ds.MENTION_SEL)}, tags={json.dumps(MARKUP_TAGS)};"
+    """
+    const nodes=[...e.querySelectorAll('*')], ments=nodes.filter(n=>n.matches(ms));
+    const neutral=new Set(['p','div','span','br','a']), markup=[], unexpected=[];
+    for(const n of [e,...nodes]){
+      const tag=n.localName, style=getComputedStyle(n);
+      if((style.textDecorationLine+' '+style.textDecoration).includes('line-through')){
+        unexpected.push('strikethrough');
+      }
+      if(n===e)continue;
+      if(!neutral.has(tag)&&!Object.hasOwn(tags,tag)){
+        unexpected.push(tag);
+      }else if(Object.hasOwn(tags,tag)&&!n.closest(ms)){
+        markup.push([tags[tag],n.textContent]);
+      }
+      if(n.hidden||style.display==='none'||style.visibility==='hidden'||
+         (n.getAttribute('contenteditable')==='false'&&!n.closest(ms))){
+        unexpected.push('hidden or embedded '+tag);
+      }
+    }
+    return {text:e.innerText,links:nodes.filter(a=>a.matches('a[href]')&&!a.closest(ms))
+      .map(a=>a.getAttribute('href')),mentions:ments.map(n=>n.innerText),markup,unexpected};
+    """)
 JS_SEND_HIT = (_FOOT + f"const f=FOOT();const e=document.elementFromPoint(A.x,A.y);"
                f"const b=e&&e.closest({json.dumps(ds.SEND_GUARD)});"
                "return !!(f&&b&&f.contains(b)&&b.getAttribute('data-track-thread-id')===A.tid)")
@@ -106,40 +140,78 @@ def log_path():
     return drafts.root() / ".send-log.jsonl"
 
 
-def read_log() -> list[dict]:
-    p = log_path()
-    if not p.exists():
+@contextmanager
+def sender_lock():
+    # This inode is kept across runs. The kernel releases the lock when the sender exits even if
+    # the wrapper has died and another wrapper can reclaim its separate outbox lock.
+    with (drafts.root() / ".send.lock").open("ab") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise SendRefused("another draft sender is still running") from exc
+        yield
+
+
+def read_log() -> list[dict | None]:
+    try:
+        lines = log_path().read_bytes().splitlines()
+    except FileNotFoundError:
         return []
     out = []
-    for line in p.read_text(encoding="utf-8").splitlines():
+    for line in lines:
         try:
             d = json.loads(line)
         except ValueError:
-            continue  # a torn last line from a crash still blocks nothing it shouldn't: attempts are whole lines
-        if isinstance(d, dict):
-            out.append(d)
+            d = None
+        out.append(d if isinstance(d, dict) else None)
     return out
 
 
+def log_refusals(draft_id: str, decision_id: str, log: list[dict | None]) -> list[str]:
+    why = []
+    for row in log:
+        if row is None or row.get("event") not in ("attempt", "sent", "unconfirmed"):
+            why.append("the send log contains an unreadable record that could be an attempt. Reconcile the log")
+            continue
+        if row["event"] != "attempt":
+            continue
+        if row.get("id") == draft_id:
+            outcomes = [x["event"] for x in log if x and x.get("id") == draft_id
+                        and x.get("event") in ("sent", "unconfirmed")]
+            why.append(f"draft {draft_id} already had a send attempt at {row.get('at')} "
+                       f"(outcome: {outcomes[-1] if outcomes else 'never logged; check the chat'}); "
+                       "a draft is sent at most once")
+        else:
+            approval = row.get("approval")
+            used = approval.get("decision_id") if isinstance(approval, dict) else None
+            if not isinstance(used, str) or not used.strip() or not isinstance(row.get("id"), str):
+                why.append("the send log contains an incomplete attempt. Reconcile the log")
+            elif used.strip() == decision_id:
+                why.append(f"decision id {decision_id!r} already approved the send of draft {row['id']}; "
+                           "one decision, one draft")
+    return why
+
+
 def append_log(rec: dict) -> None:
-    """One whole JSON line, flushed and fsynced before returning (the attempt line must be on disk
-    before the press)."""
-    p = log_path()
-    fd = os.open(p, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-    try:
-        os.write(fd, (json.dumps(rec, sort_keys=True) + "\n").encode())
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    """Write a distinct JSON line and sync it before dispatch. The caller holds the sender lock."""
+    fd = os.open(log_path(), os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
+    with os.fdopen(fd, "a+b") as f:
+        if f.seek(0, os.SEEK_END):
+            f.seek(-1, os.SEEK_END)
+            if f.read(1) != b"\n":
+                f.write(b"\n")
+        f.write((json.dumps(rec, sort_keys=True) + "\n").encode())
+        f.flush()
+        os.fsync(f.fileno())
 
 
 # ---- checks that need no browser ----------------------------------------------------------
 
-def approval_from(a) -> dict:
+def _read_approval(a) -> dict:
     """The approval record from the flags or --approval-file. Blank fields are refused later."""
     if a.approval_file:
         if any(v is not None for v in (a.approved_by, a.approval_words, a.decision_id,
-                                       a.expect_hash, a.expect_thread_id)):
+                                       a.expect_hash, a.expect_thread_id, a.expect_mentions)):
             raise SendRefused("pass --approval-file or the approval flags", 2)
         try:
             rec = json.loads(Path(a.approval_file).read_text(encoding="utf-8"))
@@ -149,19 +221,32 @@ def approval_from(a) -> dict:
             raise SendRefused("the approval file must hold one JSON object", 2)
         appr = {k: rec.get(k) for k in ("by", "words", "decision_id", "hash", "id", "threadId")}
         appr["file"] = os.path.abspath(a.approval_file)
+        if "mentions" in rec:
+            appr["mentions"] = rec["mentions"]
         if any(k in rec for k in SNAPSHOT_FIELDS):
             attachments = rec.get("attachments")
             if isinstance(attachments, list) and all(isinstance(x, dict) for x in attachments):
                 attachments = [{k: x.get(k) for k in ("name", "hash")} for x in attachments]
             appr.update(app=rec.get("app"), destination=rec.get("destination"),
                         bodyHash=rec.get("bodyHash"), attachments=attachments)
-            if "mentions" in rec:
-                appr["mentions"] = rec["mentions"]
             if "adapterHash" in rec and rec["adapterHash"] != appr["hash"]:
                 raise SendRefused("the approval's adapter hash differs from its content hash. Get fresh approval")
         return appr
-    return {"by": a.approved_by, "words": a.approval_words, "decision_id": a.decision_id,
+    appr = {"by": a.approved_by, "words": a.approval_words, "decision_id": a.decision_id,
             "hash": a.expect_hash, "id": a.id, "threadId": a.expect_thread_id}
+    if a.expect_mentions is not None:
+        try:
+            appr["mentions"] = json.loads(a.expect_mentions)
+        except ValueError as exc:
+            raise SendRefused("--expect-mentions needs a JSON array of names", 2) from exc
+    return appr
+
+
+def approval_from(a) -> dict:
+    appr = _read_approval(a)
+    if isinstance(appr["decision_id"], str):
+        appr["decision_id"] = appr["decision_id"].strip()
+    return appr
 
 
 def approval_mismatches(m: dict, appr: dict, h: str | None) -> list[str]:
@@ -170,14 +255,19 @@ def approval_mismatches(m: dict, appr: dict, h: str | None) -> list[str]:
         why.append(f"the approval is for draft {appr.get('id')}, not {m['id']}")
     tid = appr.get("threadId")
     if not isinstance(tid, str) or not REAL_THREAD.fullmatch(tid):
-        why.append("the approval needs the exact Teams thread id")
+        why.append(f"the approval needs the exact Teams thread id. {APPROVAL_HELP}")
     elif tid != m.get("thread_id"):
         why.append("the draft's Teams thread changed after approval")
     approved_hash = appr.get("hash")
     if not isinstance(approved_hash, str) or not approved_hash.strip():
-        why.append("the approval needs the exact content hash")
+        why.append(f"the approval needs the exact content hash. {APPROVAL_HELP}")
     elif approved_hash != h:
         why.append("the content changed after approval: the approval is void")
+    mentions = m.get("mentions") or []
+    if ("mentions" in appr and appr["mentions"] != mentions
+            or "mentions" not in appr and len(mentions) > 1):
+        why.append("the approval must match the exact mention order. Use --expect-mentions or the receipt's "
+                   "mentions from whosaid drafts show ID --json")
     if "app" in appr:
         if appr["app"] != "teams":
             why.append("the approval receipt must specify the Teams app")
@@ -201,7 +291,7 @@ def check_current_draft(m: dict, appr: dict, want: dict) -> dict:
     return current
 
 
-def preflight(draft_id: str, appr: dict, ws, log: list[dict]) -> tuple[dict, list[str]]:
+def preflight(draft_id: str, appr: dict, ws, log: list[dict | None]) -> tuple[dict, list[str]]:
     """Everything that can be refused before touching a browser. Returns (draft, refusals)."""
     m = drafts.load(draft_id)
     why: list[str] = []
@@ -212,10 +302,17 @@ def preflight(draft_id: str, appr: dict, ws, log: list[dict]) -> tuple[dict, lis
             why.append(f"the approval record needs {label}, non-blank")
     w = appr.get("words")
     if isinstance(w, str) and w.strip():
-        if not SEND_WORD.search(w):
-            why.append(f"the approver's words {w!r} don't say send; only an explicit send for this draft counts")
-        elif NOT_PLAIN.search(w):
-            why.append(f"the approver's words {w!r} hedge or negate; only a plain, explicit send counts")
+        words = unicodedata.normalize("NFKC", w).translate(QUOTES).strip()
+        destination = unicodedata.normalize("NFKC", m["to"]).translate(QUOTES)
+        suffix = " to " + destination
+        # A name shown on the draft is not an instruction, e.g. "send it to Tomorrow".
+        if words.casefold().endswith(suffix.casefold()):
+            words = words[:-len(suffix)]
+        if not SEND_WORD.search(words):
+            why.append("the approver's words don't say send. Type plain send and the draft")
+        elif NOT_PLAIN.search(words):
+            why.append("the approver's words hedge or negate, cancel, delay, or condition the send. "
+                       "Type plain send and the draft")
     st = drafts.state(m)
     h = drafts.content_hash(m) if m.get("status") in drafts.OPEN else None
     if st != "staged":
@@ -234,17 +331,7 @@ def preflight(draft_id: str, appr: dict, ws, log: list[dict]) -> tuple[dict, lis
     elif not REAL_THREAD.match(tid):
         why.append(f"the recorded thread id {tid!r} is not a real chat id (19:...@thread.v2, 19:...@unq.gbl.spaces, "
                    "48:notes); a preview id is refused")
-    prior = [x for x in log if x.get("id") == draft_id and x.get("event") == "attempt"]
-    if prior:
-        outs = [x.get("event") for x in log if x.get("id") == draft_id and x.get("event") != "attempt"]
-        why.append(f"draft {draft_id} already had a send attempt at {prior[0].get('at')} "
-                   f"(outcome: {outs[-1] if outs else 'never logged; check the chat'}); a draft is sent at most once")
-    decision_id = appr.get("decision_id")
-    did = decision_id.strip() if isinstance(decision_id, str) else ""
-    used = [x for x in log if x.get("event") == "attempt" and (x.get("approval") or {}).get("decision_id") == did
-            and x.get("id") != draft_id]
-    if did and used:
-        why.append(f"decision id {did!r} already approved the send of draft {used[0].get('id')}; one decision, one draft")
+    why.extend(log_refusals(draft_id, appr["decision_id"], log))
     if m.get("status") == "sent":
         why.append("the draft is already sent")
     return m, why
@@ -262,6 +349,33 @@ def squash(t: str) -> str:
     return re.sub(r"[\s ​‌‍﻿]+", "", t or "")
 
 
+class ComposeMarkup(HTMLParser):
+    """Canonical formatting from the HTML the stager renders, in document order."""
+
+    def __init__(self, html: str):
+        super().__init__()
+        self.stack: list[tuple[str, list]] = []
+        self.elements: list[list] = []
+        self.feed(html)
+        self.close()
+        for element in self.elements:
+            element[1] = squash(element[1])
+
+    def handle_starttag(self, tag, attrs):
+        if tag in MARKUP_TAGS:
+            element = [MARKUP_TAGS[tag], ""]
+            self.stack.append((tag, element))
+            self.elements.append(element)
+
+    def handle_endtag(self, tag):
+        if self.stack and self.stack[-1][0] == tag:
+            self.stack.pop()
+
+    def handle_data(self, data):
+        for _, element in self.stack:
+            element[1] += data
+
+
 def expected(m: dict, appr: dict) -> dict:
     """What the stager put in the box: the mentions (in order), then the rendered draft."""
     mentions = list(m.get("mentions") or [])
@@ -271,14 +385,14 @@ def expected(m: dict, appr: dict) -> dict:
         attachments = [{"name": Path(path).name, "hash": hashlib.sha256(Path(path).read_bytes()).hexdigest()}
                        for path in pages]
         if (hashlib.sha256(md.encode("utf-8")).hexdigest() != appr["bodyHash"]
-                or attachments != appr["attachments"] or ("mentions" in appr and mentions != appr["mentions"])):
-            raise SendRefused("the draft body, attachments or mentions differ from the approval receipt. "
+                or attachments != appr["attachments"]):
+            raise SendRefused("the draft body or attachments differ from the approval receipt. "
                               "Get fresh approval for this draft and chat")
     plain = ds.strip_mention_literals(md, mentions)
     h = ds.md_to_html(plain)
     links = [htmllib.unescape(x) for x in re.findall(r'<a href="([^"]*)"', h)]
     return {"text": "".join(mentions) + _html_text(h), "links": links, "mentions": mentions,
-            "pages": pages, "markdown": md}
+            "pages": pages, "markdown": md, "markup": ComposeMarkup(h).elements}
 
 
 def compare(want: dict, box: dict | None, chips: list[str] | None) -> list[str]:
@@ -286,6 +400,10 @@ def compare(want: dict, box: dict | None, chips: list[str] | None) -> list[str]:
     if not box:
         return ["no compose box found"]
     why = []
+    if box.get("unexpected"):
+        why.append("the compose box contains unexpected elements or formatting: " + ", ".join(box["unexpected"]))
+    if [[tag, squash(text)] for tag, text in box["markup"]] != want["markup"]:
+        why.append("the compose box formatting differs from the staged draft")
     if squash(box.get("text")) != squash(want["text"]):
         a, b = squash(want["text"]), squash(box.get("text"))
         i = next((k for k in range(min(len(a), len(b))) if a[k] != b[k]), min(len(a), len(b)))
@@ -383,7 +501,7 @@ async def find_chat_page(c: SenderCDP, tid: str, want_tab: str | None) -> tuple[
     return hits[0]
 
 
-async def run(a, m: dict, want: dict, appr: dict) -> dict:
+async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
     tid, h = appr["threadId"], appr["hash"]
     check_current_draft(m, appr, want)
     ds.resolve_port(a)
@@ -414,21 +532,25 @@ async def run(a, m: dict, want: dict, appr: dict) -> dict:
                 raise SendRefused("the compose box is not the staged draft: " + "; ".join(why))
             title = await c.ev(ds.op("title", "return document.title"))
             base = {"id": m["id"], "chat": m["to"], "thread_id": tid, "hash": h, "target": target, "title": title}
-            # last look, then the attempt line, then one press: nothing awaits the page in between but the hit test
+            m = check_current_draft(m, appr, want)
+            why = log_refusals(m["id"], appr["decision_id"], read_log())
+            if why:
+                raise SendRefused("; ".join(why))
+            rec = {"event": "attempt", "id": m["id"], "at": drafts.now(), "pid": os.getpid(), "chat": m["to"],
+                   "thread_id": tid, "hash": h, "approval": appr}
+            drafts._event(m, "send-attempt", approval=appr, hash=h)
+            # Keep the final page checks adjacent to dispatch. All draft reads and hashing are above.
             why = await diff()
             if why:
                 raise SendRefused("the compose box changed: " + "; ".join(why))
             if not await c.ev(ds.op("send_hit", JS_SEND_HIT, x=btn["x"], y=btn["y"], tid=tid)):
                 raise SendRefused("the Send control no longer matches the approved chat or is covered. "
                                   "Check the chat and get fresh approval")
-            m = check_current_draft(m, appr, want)
             if a.dry_run:
                 return {**base, "ok": True, "result": "dry-run", "sent": False, "would_press": btn}
-            rec = {"event": "attempt", "id": m["id"], "at": drafts.now(), "pid": os.getpid(), "chat": m["to"],
-                   "thread_id": tid, "hash": h, "approval": appr}
             append_log(rec)
-            drafts._event(m, "send-attempt", approval=appr, hash=h)
             drafts.save(m)
+            attempt.update(base, attempt_at=rec["at"], approval=appr)
             await c.press(btn["x"], btn["y"])
             out = await confirm(c, want["markdown"])
             return {**base, **out, "attempt_at": rec["at"], "approval": appr}
@@ -447,14 +569,15 @@ async def confirm(c: SenderCDP, text: str) -> dict:
     while True:
         box = await c.ev(ds.op("compose_state", JS_COMPOSE_STATE))
         chips = await c.ev(ds.op("footer_chip_names", ds.JS_FOOTER_CHIP_NAMES))
-        emptied = bool(box) and not squash(box.get("text")) and not (chips or [])
+        emptied = bool(box) and not squash(box.get("text")) and not box["unexpected"] and not (chips or [])
         own = await c.ev(ds.op("own_msgs", ds.JS_OWN_MSGS)) or []
         shown = any(drafts.same_message(text, x.get("text") or "") for x in own)
         if (emptied and shown) or time.monotonic() >= end:
             break
         await ds.nap(0.25)
-    return {"ok": True, "result": "sent" if emptied and shown else "unconfirmed", "sent": emptied and shown,
-            "box_emptied": emptied, "message_shown": shown, "mid": None}
+    out = {"ok": True, "result": "sent", "sent": True} if emptied and shown else drafts.send_error(
+        "The compose box did not empty or the message did not appear", exit_code=EXIT_UNCONFIRMED)
+    return {**out, "box_emptied": emptied, "message_shown": shown, "mid": None}
 
 
 def finish(m: dict, out: dict, appr: dict) -> None:
@@ -478,6 +601,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument("--approval-file")
     p.add_argument("--expect-hash")
     p.add_argument("--expect-thread-id")
+    p.add_argument("--expect-mentions")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--tab")
     p.add_argument("--cdp-port", type=int, default=None)
@@ -497,39 +621,53 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     return a
 
 
+def send_locked(a, attempt: dict) -> dict:
+    appr = approval_from(a)
+    ws = drafts._stage_ws(a.ws)
+    m, why = preflight(a.id, appr, ws, read_log())
+    if why:
+        raise SendRefused("not sending: " + "; ".join(why))
+    appr["session"] = os.environ.get("CLAUDE_CODE_SESSION_ID") or None
+    try:
+        out = asyncio.run(run(a, m, expected(m, appr), appr, attempt))
+        if not a.dry_run:
+            finish(m, out, appr)
+        return out
+    except (Exception, KeyboardInterrupt) as exc:
+        if not attempt:
+            raise
+        out = {**attempt, **drafts.send_error(str(exc) or type(exc).__name__, exit_code=EXIT_UNCONFIRMED)}
+        try:
+            finish(m, out, appr)
+        except Exception as finish_error:
+            # The synced attempt is sufficient to block retries even if outcome bookkeeping failed.
+            print(f"drafts_sender: could not record unconfirmed outcome: {finish_error}", file=sys.stderr)
+        return out
+
+
 def main(argv: list[str] | None = None) -> int:
+    attempt: dict = {}
     try:
         if os.environ.get(SWITCH) != "1":
-            raise SendRefused(f"sending is off: set {SWITCH}=1 to allow `whosaid drafts send` (off by default; "
-                              "staging never needs it)")
+            raise SendRefused(f"sending is off: set {SWITCH}=1 to allow `whosaid drafts send` (off by default)")
         a = parse_args(sys.argv[1:] if argv is None else argv)
         lock = os.environ.get("TEAMS_OUTBOX_LOCK", "")
         if not (lock and os.path.exists(lock)):
             raise SendRefused("refusing to run outside the outbox: TEAMS_OUTBOX_LOCK is unset or missing "
                               "(use `whosaid drafts send`)", 2)
-        appr = approval_from(a)
-        ws = drafts._stage_ws(a.ws)
-        m, why = preflight(a.id, appr, ws, read_log())
-        if why:
-            raise SendRefused("not sending: " + "; ".join(why))
-        appr["session"] = os.environ.get("CLAUDE_CODE_SESSION_ID") or None
-        out = asyncio.run(run(a, m, expected(m, appr), appr))
-        if not a.dry_run:
-            finish(m, out, appr)
-        print(json.dumps(out))
-        return EXIT_UNCONFIRMED if out["result"] == "unconfirmed" else 0
-    except SendRefused as e:
-        print(f"drafts_sender: {e}", file=sys.stderr)
-        print(json.dumps({"ok": False, "sent": False, "result": "not_sent", "error": str(e)}))
-        return e.code
-    except (drafts.DraftsError, ds.StagerError) as e:
-        print(f"drafts_sender: {e}", file=sys.stderr)
-        print(json.dumps({"ok": False, "sent": False, "error": str(e)}))
-        return 1
-    except Exception as e:  # never a traceback
-        print(f"drafts_sender: unexpected {type(e).__name__}: {e}", file=sys.stderr)
-        print(json.dumps({"ok": False, "sent": False, "error": f"{type(e).__name__}: {e}"}))
-        return 1
+        with sender_lock():
+            out = send_locked(a, attempt)
+    except SystemExit as exc:
+        if exc.code:
+            print(json.dumps(drafts.send_error("Invalid arguments for drafts send", exit_code=2)))
+        return exc.code
+    except (Exception, KeyboardInterrupt) as exc:
+        code = EXIT_UNCONFIRMED if attempt else exc.code if isinstance(exc, SendRefused) else 1
+        out = {**attempt, **drafts.send_error(str(exc) or type(exc).__name__, exit_code=code)}
+    if out.get("error"):
+        print(f"drafts_sender: {out['error']}", file=sys.stderr)
+    print(json.dumps(out))
+    return out.get("exit", 0)
 
 
 if __name__ == "__main__":

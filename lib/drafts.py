@@ -3401,50 +3401,80 @@ def send_log(draft_id: str | None = None) -> list[dict]:
     return out
 
 
+def send_error(error: str, *, exit_code: int = 1, draft_id: str | None = None) -> dict:
+    scope = {"id": draft_id} if draft_id is not None else {}
+    if exit_code == 3:
+        return {**scope, "ok": False, "sent": None, "result": "unconfirmed",
+                "error": f"{error}. Delivery is unconfirmed. Check the chat before taking any further action",
+                "exit": 3}
+    return {**scope, "ok": False, "sent": False, "result": "not_sent", "error": error, "exit": exit_code}
+
+
 def send(draft_id: str, approved_by: str | None = None, approval_words: str | None = None,
          decision_id: str | None = None, approval_file: str | None = None, expect_hash: str | None = None,
          dry_run: bool = False, tab: str | None = None, cdp_port: int | None = None,
-         ws: str | os.PathLike | None = None, *, expect_thread_id: str | None = None) -> dict:
-    """Press Send once on a staged draft, under the outbox lock, with an approval record. Off unless
-    WHOSAID_DRAFTS_SEND=1. Every refusal (and every check) is the sender's (drafts_sender.py); this runs
-    it and returns its JSON result plus {exit}. Exit 0 sent or dry run passed, 3 pressed but unconfirmed,
-    1 refused (nothing pressed), 2 usage."""
+         ws: str | os.PathLike | None = None, *, expect_thread_id: str | None = None,
+         expect_mentions: list[str] | None = None) -> dict:
+    """Run the sender under the outbox lock. Exit 1 means no input, 2 means usage, and 3 means delivery unclear."""
     if os.environ.get(SEND_SWITCH) != "1":
-        raise DraftsError(f"sending is off: set {SEND_SWITCH}=1 to allow it (off by default; staging never needs it)")
-    load(draft_id)  # a clear error for an unknown id before taking the lock
+        return send_error(f"sending is off: set {SEND_SWITCH}=1 to allow it (off by default)", draft_id=draft_id)
+    try:
+        load(draft_id)
+    except (DraftsError, OSError, ValueError) as exc:
+        return send_error(str(exc), draft_id=draft_id)
+
     argv = [draft_id]
     for flag, v in (("--approved-by", approved_by), ("--approval-words", approval_words),
                     ("--decision-id", decision_id), ("--approval-file", approval_file),
                     ("--expect-hash", expect_hash), ("--expect-thread-id", expect_thread_id),
+                    ("--expect-mentions", json.dumps(expect_mentions) if expect_mentions is not None else None),
                     ("--tab", tab), ("--ws", str(ws) if ws else None),
                     ("--cdp-port", str(cdp_port) if cdp_port else None)):
-        if v not in (None, ""):
+        if v is not None:
             argv += [flag, v]
     if dry_run:
         argv.append("--dry-run")
-    acquire_lock(f"send {draft_id}" + (" --dry-run" if dry_run else ""))
+    try:
+        acquire_lock(f"send {draft_id}" + (" --dry-run" if dry_run else ""))
+    except (DraftsError, OSError, ValueError) as exc:
+        return send_error(str(exc), draft_id=draft_id)
+
     try:
         env = {**os.environ, "TEAMS_OUTBOX_LOCK": str(_lock_path())}
         try:
-            r = subprocess.run(sender() + argv, capture_output=True, text=True, env=env, timeout=300)
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            r = subprocess.CompletedProcess(argv, 1, "", str(exc))
+            child = subprocess.Popen(sender() + argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+        except (OSError, ValueError) as exc:
+            return send_error(str(exc), draft_id=draft_id)
+        with child:
+            try:
+                stdout, stderr = child.communicate(timeout=300)
+            except (OSError, subprocess.TimeoutExpired, KeyboardInterrupt):
+                # The launcher can have an orphaned child. An empty log does not prove no dispatch.
+                child.kill()
+                return send_error("The sender stopped without a delivery result", exit_code=1 if dry_run else 3,
+                                  draft_id=draft_id)
     finally:
         release_lock()
-    tail = (r.stdout or "").strip().splitlines()[-1:] or [""]
+
+    lines = stdout.splitlines()
     try:
-        out = json.loads(tail[0]) if tail[0].startswith("{") else {}
+        out = json.loads(lines[-1]) if lines else None
     except ValueError:
-        out = {}
-    if not isinstance(out, dict):
-        out = {}
-    out.setdefault("ok", False)
-    out.setdefault("sent", False)
-    if r.returncode != 0 and not out.get("error") and out.get("result") != "unconfirmed":
-        out["error"] = ((r.stderr or "") + (r.stdout or "")).strip()[-500:] or f"sender exit {r.returncode}"
-    out["exit"] = r.returncode
-    out["id"] = draft_id
-    return out
+        out = None
+    # Require the sender's structured acknowledgement before asserting a definite refusal. A killed
+    # child (including through an intermediate launcher) may have pressed Send and written no JSON.
+    results = {0: ("dry-run", False) if dry_run else ("sent", True),
+               1: ("not_sent", False), 2: ("not_sent", False), 3: ("unconfirmed", None)}
+    expected = results.get(child.returncode)
+    if (not isinstance(out, dict) or "sent" not in out or expected is None
+            or out.get("result") != expected[0] or out["sent"] is not expected[1]
+            or out.get("ok") is not (child.returncode == 0)):
+        reason = f"The sender exited without a reliable result (exit {child.returncode})"
+        detail = stderr.decode(errors="replace").strip()[-500:]
+        return send_error(f"{reason}: {detail}" if detail else reason, exit_code=1 if dry_run else 3,
+                          draft_id=draft_id)
+    return {**out, "exit": child.returncode, "id": draft_id}
+
 
 def edit_match(text: str, chat_text: str, ratio: float = 0.75) -> bool:
     """Looser than same_message, for a corrected text: the chat message is the draft, or one paragraph
@@ -3812,6 +3842,7 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--approval-file", help="JSON {id, hash, threadId, words, by, decision_id} instead of approval flags")
     a.add_argument("--expect-hash", help="approved content hash (required without --approval-file)")
     a.add_argument("--expect-thread-id", help="approved Teams thread id (required without --approval-file)")
+    a.add_argument("--expect-mentions", help="approved ordered JSON mentions array (required for multiple mentions)")
     a.add_argument("--dry-run", action="store_true", help="every check, no input dispatched, nothing logged")
     a.add_argument("--tab")
     a.add_argument("--cdp-port", type=int)
@@ -3869,7 +3900,13 @@ def _read_arg_file(f: str) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    argv = sys.argv[1:] if argv is None else argv
+    try:
+        args = build_parser().parse_args(argv)
+    except SystemExit as exc:
+        if exc.code and argv[:1] == ["send"]:
+            print(json.dumps(send_error("Invalid arguments for drafts send", exit_code=2)))
+        raise
     try:
         c = args.cmd
         if c == "new":
@@ -4011,9 +4048,16 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(f"{r['id']}: {r['note']}. {r['stager']}")
         elif c == "send":
-            r = send(args.id, args.approved_by, args.approval_words, args.decision_id, args.approval_file,
-                     args.expect_hash, args.dry_run, args.tab, args.cdp_port, args.ws,
-                     expect_thread_id=args.expect_thread_id)
+            try:
+                mentions = json.loads(args.expect_mentions) if args.expect_mentions is not None else None
+                if args.expect_mentions is not None and not isinstance(mentions, list):
+                    raise ValueError
+            except ValueError:
+                r = send_error("--expect-mentions needs a JSON array of names", exit_code=2)
+            else:
+                r = send(args.id, args.approved_by, args.approval_words, args.decision_id, args.approval_file,
+                         args.expect_hash, args.dry_run, args.tab, args.cdp_port, args.ws,
+                         expect_thread_id=args.expect_thread_id, expect_mentions=mentions)
             if r.get("error"):
                 print(f"send: {r['error']}", file=sys.stderr)
             print(json.dumps(r))
