@@ -102,22 +102,29 @@ JS_COMPOSE_STATE = (
     + """
     const nodes=[...e.querySelectorAll('*')], ments=nodes.filter(n=>n.matches(ms));
     const neutral=new Set(['p','div','span','br','a']), markup=[], unexpected=[];
+    const editorClasses={span:'ck-list-bogus-paragraph',a:'ck-link_selected',p:'ck-placeholder'};
     const footer=FOOT();
-    // Outside the editor, only known controls and attachment chips are expected.
-    // Walk layout containers so an extra subject or card is visible even beside the compose root.
+    const payload='[contenteditable],[role="textbox"],[role="combobox"],' +
+      '[data-tid*="subject" i],[data-tid*="card" i],[data-tid*="reply" i]';
+    const blank = n => n.nodeType === Node.COMMENT_NODE ||
+      (n.nodeType === Node.TEXT_NODE && !n.textContent.trim());
+    const buttonDecoration = n => blank(n) || (n.nodeType === Node.ELEMENT_NODE &&
+      n.matches('span,svg,g,path,circle,ellipse,line,polygon,polyline,rect') && !n.matches(payload) &&
+      [...n.childNodes].every(buttonDecoration));
+    // Inspect layout containers even beside the compose root. A toolbar can also hold draft content.
     const outside = n => {
-      if (n === e || n.nodeType === Node.COMMENT_NODE) return false;
-      if (n.nodeType === Node.TEXT_NODE) return !!n.textContent.trim();
+      if (n === e || blank(n)) return false;
       if (n.nodeType !== Node.ELEMENT_NODE) return true;
       if (n.matches(chips)) return false;
-      if (n.matches(controls) || n.matches('[role="toolbar"] button')) return false;
-      if (n.matches('div,span,section,form') && n.children.length &&
-          !n.matches('[contenteditable],[data-tid*="subject" i],[data-tid*="card" i],[data-tid*="reply" i]')) {
+      if (n.matches(payload)) return true;
+      if (n.matches('button') && (n.matches(controls) || [...n.childNodes].every(buttonDecoration))) return false;
+      if (n.matches('div,span,section,form')) {
         return [...n.childNodes].some(outside);
       }
       return true;
     };
-    if(!footer || [...footer.childNodes].some(outside)){
+    const outsideContent=!footer || [...footer.childNodes].some(outside);
+    if(outsideContent){
       unexpected.push('content outside the editor');
     }
     for(const n of [e,...nodes]){
@@ -127,7 +134,7 @@ JS_COMPOSE_STATE = (
       }
       if(n.getAttribute('style')?.trim())unexpected.push('styled '+tag);
       if(n===e)continue;
-      if([...n.classList].some(name=>!(n===mention && name==='mention'))){
+      if([...n.classList].some(name=>name!==editorClasses[tag] && !(n===mention && name==='mention'))){
         unexpected.push('class on '+tag);
       }
       if(!mention && neutral.has(tag) && tag!=='a'){
@@ -147,8 +154,10 @@ JS_COMPOSE_STATE = (
         unexpected.push('hidden or embedded '+tag);
       }
     }
-    return {text:e.innerText,links:nodes.filter(a=>a.matches('a[href]')&&!a.closest(ms))
-      .map(a=>a.getAttribute('href')),mentions:ments.map(n=>n.innerText),markup,unexpected};
+    const leftover=outsideContent || ments.length>0 || nodes.some(n=>n.matches('a[href]') ||
+      (!neutral.has(n.localName) && !Object.hasOwn(tags,n.localName)));
+    return {text:e.innerText,rawText:e.textContent,links:nodes.filter(a=>a.matches('a[href]')&&!a.closest(ms))
+      .map(a=>a.getAttribute('href')),mentions:ments.map(n=>n.innerText),markup,unexpected,leftover};
     """)
 JS_SEND_HIT = (_FOOT + f"const f=FOOT();const e=document.elementFromPoint(A.x,A.y);"
                f"const b=e&&e.closest({json.dumps(ds.SEND_GUARD)});"
@@ -284,13 +293,15 @@ def log_refusals(draft_id: str, decision_id: str, log: list[dict]) -> list[str]:
     why = []
     aborted = {(r.get("id"), r["attempt_id"]) for r in log
                if r.get("event") == "aborted" and "_damaged_line" not in r
+               and "approval" not in r
                and isinstance(r.get("id"), str) and isinstance(r.get("attempt_id"), str)}
     for row in log:
         event = row.get("event")
         logged_id, used = log_identity(row)
         damaged = row.get("_damaged_line")
-        if damaged or event not in ("attempt", "sent", "unconfirmed", "aborted"):
-            if not damaged or not (logged_id and used) or logged_id == draft_id or used == decision_id:
+        spliced = event != "attempt" and "approval" in row
+        if damaged or spliced or event not in ("attempt", "sent", "unconfirmed", "aborted"):
+            if spliced or not damaged or not (logged_id and used) or logged_id == draft_id or used == decision_id:
                 why.append(f"the send log contains an unreadable or incomplete attempt on line {row['_line']}. "
                            f"{LOG_REPAIR}")
             continue
@@ -305,7 +316,8 @@ def log_refusals(draft_id: str, decision_id: str, log: list[dict]) -> list[str]:
             if isinstance(token, str) and (logged_id, token) in aborted:
                 continue
             outcomes = [r["event"] for r in log if r.get("id") == draft_id
-                        and "_damaged_line" not in r and r.get("event") in ("sent", "unconfirmed")]
+                        and "_damaged_line" not in r and "approval" not in r
+                        and r.get("event") in ("sent", "unconfirmed")]
             outcome = outcomes[-1] if outcomes else "never logged; check the chat"
             repair = (f". For a confirmed pre-press write failure, use line {row['_line']}. {LOG_REPAIR}"
                       if not outcomes else "")
@@ -717,7 +729,8 @@ async def confirm(c: SenderCDP, text: str) -> dict:
     while True:
         box = await c.ev(ds.op("compose_state", JS_COMPOSE_STATE))
         chips = await c.ev(ds.op("footer_chip_names", ds.JS_FOOTER_CHIP_NAMES))
-        emptied = bool(box) and not squash(box.get("text")) and not box["unexpected"] and not (chips or [])
+        emptied = (bool(box) and chips == [] and not box["leftover"]
+                   and not squash(box["text"]) and not squash(box["rawText"]))
         own = await c.ev(ds.op("own_msgs", ds.JS_OWN_MSGS)) or []
         shown = any(drafts.same_message(text, x.get("text") or "") for x in own)
         if (emptied and shown) or time.monotonic() >= end:

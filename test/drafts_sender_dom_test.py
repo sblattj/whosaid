@@ -11,6 +11,7 @@ empties and the text shows up as your newest message), so the confirm step runs 
 Run: uv run --quiet --with websockets python test/drafts_sender_dom_test.py
 """
 
+import json
 import os
 import subprocess
 import sys
@@ -30,6 +31,8 @@ import drafts_sender as dsend  # noqa: E402
 SENDER = str(ROOT / "lib" / "drafts_sender.py")
 ANN = "19:ann@thread.v2"
 TEXT = "the staging hosts are in [the runbook](https://example.com/rb) under **staging**. 👍\n\n- one\n- two\n"
+# CKEditor's rendered editing DOM, generated with CKEditor 5 (43.0.0) in jsdom.
+CKEDITOR = json.loads((HERE / "fixtures" / "stager-edit-dom" / "ckeditor-output.json").read_text())
 CLAIMS = [{"key": "a", "text": "the hosts are in the runbook", "kind": "code", "verdict": "confirmed",
            "evidence": "docs/runbook.md:3"}]
 STAKE = [{"name": "Ann Lee", "speaker": "Ann_Lee", "why": "owns staging", "searched": ["staging hosts"]}]
@@ -43,7 +46,10 @@ POSTS = ("(()=>{const s=document.querySelector('[data-tid=\"sendMessageCommands-
 
 
 @unittest.skipIf(WHY_NOT and not os.environ.get("WHOSAID_REQUIRE_DOM_TEST"), f"no DOM engine: {WHY_NOT}")
-class SendAgainstFixtureDom(unittest.TestCase):
+class FixtureSendCase(unittest.TestCase):
+    text = TEXT
+    mentions = ("Ana B",)
+
     def setUp(self):
         if WHY_NOT:
             self.fail(f"WHOSAID_REQUIRE_DOM_TEST is set but {WHY_NOT}")
@@ -56,13 +62,14 @@ class SendAgainstFixtureDom(unittest.TestCase):
             "WHOSAID_STAGER_TIME_SCALE": "0.02", dsend.SWITCH: "1"})
         self.env.start()
         self.f = DomTeams()
-        did = drafts.new("Ann Lee", "staging-hosts", mentions=["Ana B"])["id"]
-        drafts.write(did, text=TEXT, claims=CLAIMS, stakeholders=STAKE, docs=[])
+        did = drafts.new("Ann Lee", "staging-hosts", mentions=list(self.mentions))["id"]
+        drafts.write(did, text=self.text, claims=CLAIMS, stakeholders=STAKE, docs=[])
         drafts.verify(did, voice="off", reason="test")
         lockd = root / "lock"
         lockd.mkdir()
+        mention_args = [arg for name in self.mentions for arg in ("--mention", name)]
         r = subprocess.run([sys.executable, STAGER, "--chat", "Ann Lee", "--thread-id", ANN,
-                            "--md", str(drafts.ddir(did) / "draft.md"), "--mention", "Ana B", "--cdp-port", str(self.f.port)],
+                            "--md", str(drafts.ddir(did) / "draft.md"), *mention_args, "--cdp-port", str(self.f.port)],
                            capture_output=True, text=True, timeout=90,
                            env={**os.environ, "TEAMS_OUTBOX_LOCK": str(lockd)})
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -89,6 +96,28 @@ class SendAgainstFixtureDom(unittest.TestCase):
     def inputs(self):
         return [c for c in self.f.calls[self.staged_calls:] if c[0].startswith("Input.")]
 
+    def edit_fixture(self, edit):
+        r = self.f.ask({"eval": "(()=>{const ed=document.querySelector('#compose [data-tid=ckeditor]');"
+                              + edit + ";return true})()"})
+        self.assertTrue(r["value"], r)
+
+    def replace_editor_fragment(self, selector, sample):
+        self.edit_fixture("const sample=document.createElement('template');"
+                          f"sample.innerHTML={json.dumps(CKEDITOR[sample])};"
+                          f"ed.querySelector('{selector}').replaceWith(sample.content.querySelector('{selector}'))")
+
+    def show_after_press(self, html):
+        self.edit_fixture("document.querySelector('[data-tid=sendMessageCommands-send]')"
+                          f".addEventListener('click',()=>{{ed.innerHTML={json.dumps(html)}}})")
+
+    def assert_confirmed_send(self):
+        r = self.send()
+        self.assertEqual((r["exit"], r["sent"], r.get("box_emptied"), r.get("message_shown")),
+                         (0, True, True, True), r)
+        self.assertEqual(sum(p.get("type") == "mousePressed" for _, p in self.inputs()), 1)
+
+
+class SendAgainstFixtureDom(FixtureSendCase):
     def test_dry_run_passes_on_the_real_dom_and_dispatches_nothing(self):
         r = self.send(dry_run=True)
         self.assertEqual(r.get("result"), "dry-run", r)
@@ -131,9 +160,7 @@ class SendAgainstFixtureDom(unittest.TestCase):
         self.assertEqual(self.inputs(), [])
 
     def check_unstaged_markup(self, edit):
-        r = self.f.ask({"eval": "(()=>{const ed=document.querySelector('#compose [data-tid=ckeditor]');"
-                              + edit + ";return true})()"})
-        self.assertTrue(r["value"], r)
+        self.edit_fixture(edit)
         r = self.send()
         self.assertEqual((r["exit"], r["sent"]), (1, False), r)
         self.assertIn("unexpected elements or formatting", r["error"])
@@ -186,6 +213,47 @@ class SendAgainstFixtureDom(unittest.TestCase):
             "document.head.append(css); ed.querySelector('[itemtype*=Mention]').classList.add('fixture-highlight')"
         )
 
+    def test_ckeditor_list_item_paragraph(self):
+        self.replace_editor_fragment("ul", "list")
+        self.assert_confirmed_send()
+
+    def test_ckeditor_placeholder_after_send(self):
+        self.show_after_press(CKEDITOR["after_send"])
+        self.assert_confirmed_send()
+
+    def test_class_alone_does_not_keep_sent_box_nonempty(self):
+        self.show_after_press('<p class="fixture-caret"><br></p>')
+        self.assert_confirmed_send()
+
+    def test_image_left_after_press_is_unconfirmed(self):
+        self.show_after_press('<p><img alt=""></p>')
+        with patch.dict(os.environ, {"WHOSAID_SENDER_CONFIRM": "0"}):
+            r = self.send()
+        self.assertEqual((r["exit"], r["sent"], r.get("box_emptied"), r.get("message_shown")),
+                         (3, None, False, True), r)
+        self.assertEqual(sum(p.get("type") == "mousePressed" for _, p in self.inputs()), 1)
+
+    def test_ckeditor_classes_are_refused_on_other_tags(self):
+        for name in ("ck-list-bogus-paragraph", "ck-link_selected", "ck-placeholder"):
+            with self.subTest(name=name):
+                self.check_unstaged_markup(f"ed.querySelector('li').className={json.dumps(name)}")
+
+    def test_empty_wrapper_and_icon_button_outside_toolbar_pass(self):
+        self.edit_fixture("ed.insertAdjacentHTML('afterend',"
+                          " '<section><div><span></span></div></section>"
+                          "<button aria-label=\"Fixture picker\"><svg><path></path></svg></button>')")
+        self.assert_confirmed_send()
+
+    def test_toolbar_button_with_content_refuses(self):
+        self.check_unstaged_markup(
+            "ed.insertAdjacentHTML('afterend', '<div role=\"toolbar\"><button>Fixture content</button></div>')"
+        )
+
+    def test_file_inside_button_refuses(self):
+        self.check_unstaged_markup(
+            "ed.insertAdjacentHTML('afterend', '<button><img src=\"fixture.png\"></button>')"
+        )
+
     def test_subject_outside_editor_refuses(self):
         self.check_unstaged_markup(
             "const subject=document.createElement('input'); subject.value='Fixture subject'; ed.before(subject)"
@@ -203,6 +271,15 @@ class SendAgainstFixtureDom(unittest.TestCase):
             "const card=document.createElement('div'); card.dataset.tid='quoted-reply-card';"
             "card.textContent='Fixture quoted reply'; ed.before(card)"
         )
+
+
+class SelectedLinkAgainstFixtureDom(FixtureSendCase):
+    text = "see [the runbook](https://example.com/rb)\n"
+    mentions = ()
+
+    def test_ckeditor_selected_link_at_end(self):
+        self.replace_editor_fragment("p", "link_at_end")
+        self.assert_confirmed_send()
 
 
 if __name__ == "__main__":

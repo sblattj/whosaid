@@ -36,7 +36,11 @@
 <button aria-label="New message" id="new-message" data-rect="210,0,30,30"></button>
 <input data-tid="people-picker-search" aria-label="To" id="to-picker" data-rect="0,0,0,0">
 <div id="compose" data-rect="200,700,800,100">
+  <div class="fixture-compose-spacer"><span></span></div>
   <div data-tid="ckeditor" contenteditable="true" role="textbox" data-rect="210,710,600,40"></div>
+  <div class="fixture-compose-actions">
+    <button aria-label="Fixture symbols"><span><svg viewBox="0 0 8 8"><circle cx="4" cy="4" r="3"/></svg></span></button>
+  </div>
   <button data-tid="sendMessageCommands-FilePicker" aria-label="Attach files" data-rect="820,760,30,30"></button>
   <button data-tid="sendMessageCommands-send" aria-label="Send" data-rect="900,890,40,30"></button>
 </div>

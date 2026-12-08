@@ -142,7 +142,8 @@ class FakeTeams:
         if op == "visibility":
             return "hidden" if self.hidden else "visible"
         if op == "compose_state":
-            return {"text": self.text, "links": list(self.links), "mentions": list(self.mentions),
+            return {"text": self.text, "rawText": self.text, "leftover": False,
+                    "links": list(self.links), "mentions": list(self.mentions),
                     "markup": [["strong", "two"], ["ul", "onetwo"], ["li", "one"], ["li", "two"]]
                     if self.text else [], "unexpected": []}
         if op == "footer_chip_names":
@@ -852,6 +853,8 @@ sender.drafts.save = fail_save
             ("torn in id", good[:good.index(b'"id"') + 12], True),
             ("torn after decision", good[:good.index(b'"attempt_id"')], False),
             ("CRLF", good.replace(b"\n", b"\r\n"), False),
+            *((f"spliced {event}", json.dumps({**legacy_attempt, "event": event}).encode() + b"\n", True)
+              for event in ("sent", "unconfirmed", "aborted")),
         )
         for damage, raw, blocks_everyone in cases:
             with self.subTest(damage=damage):

@@ -1,0 +1,5 @@
+{
+  "list": "<p data-placeholder=\"Type a message\">the staging hosts are in <a href=\"https://example.com/rb\">the runbook</a> under <strong>staging</strong>. 👍</p><ul><li><span class=\"ck-list-bogus-paragraph\">one</span></li><li><span class=\"ck-list-bogus-paragraph\">two</span></li></ul>",
+  "link_at_end": "<p data-placeholder=\"Type a message\">see <a href=\"https://example.com/rb\" class=\"ck-link_selected\">the runbook</a></p>",
+  "after_send": "<p data-placeholder=\"Type a message\" class=\"ck-placeholder\"><br data-cke-filler=\"true\"></p>"
+}
