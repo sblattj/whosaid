@@ -7,6 +7,7 @@ Run: uv run --with numpy python test/call_account_test.py
 from __future__ import annotations
 
 import json
+import logging
 import os
 import struct
 import subprocess
@@ -26,6 +27,7 @@ import live_voices  # noqa: E402
 T1, U1, U2 = (f"00000000-0000-0000-0000-00000000000{n}" for n in (1, 2, 3))
 A1, A2 = f"teams:{T1}/{U1}", f"teams:{T1}/{U2}"
 TEAMS = "com.microsoft.teams2"
+logging.disable(logging.WARNING)  # the reader warns about each damaged log made here
 
 
 # ---- a LevelDB store with database-name keys ----
@@ -111,7 +113,8 @@ class Forms(unittest.TestCase):
         for raw, want in ((" Pat@Example.com\n", "pat@example.com"), ("+15550100", "+15550100"),
                           (A1.upper().replace("TEAMS", "teams"), A1), ("pat@localhost", None), ("pat@-x.com", None),
                           ("a..b@example.com", None), ("pat@example.com\nsam@example.com", None), ("", None),
-                          ("Pat", None), ("teams:x/y", None), ("pät@example.com", None), (None, None)):
+                          ("Pat", None), ("teams:x/y", None), ("pät@example.com", None), (None, None),
+                          (["pat@example.com"], None), ("a" * 10000 + "@example.com", None), ("a\ud800@example.com", None)):
             self.assertEqual(ca.normalize(raw), want, raw)
 
     def test_db_name(self):
@@ -128,39 +131,111 @@ class Order(Base):
         self.git("git@example.com")
         self.assertEqual(ca.resolve(TEAMS), (A1, "teams"))
         self.assertEqual(ca.resolve("Microsoft Teams\n"), (A1, "teams"))
-        for other in ("us.zoom.xos", "", None):  # not a Teams recording: never the Teams account
+        for other in ("us.zoom.xos", ca.NO_APP, "", None):  # not a Teams recording: never the Teams account
             self.assertEqual(ca.resolve(other), ("set@example.com", "setting"))
         ca.setting_path().unlink()
-        self.assertEqual(ca.resolve(None), ("git@example.com", "git"))
+        for other in ("us.zoom.xos", ca.NO_APP):
+            self.assertEqual(ca.resolve(other), ("git@example.com", "git"))
+        for unknown in ("", None):  # it may have been Teams
+            self.assertIsNone(ca.resolve(unknown)[0])
         (self.d / ".gitconfig").unlink()
-        self.assertEqual(ca.resolve(None), (None, "none"))
+        self.assertEqual(ca.resolve(ca.NO_APP), (None, "none"))
 
-    def test_unreadable_store_goes_on_to_setting_and_git(self):
-        s = self.store([db(U1)])
-        self.git("git@example.com")
-        self.assertEqual(ca.resolve(TEAMS), (A1, "teams"))
-        (s / "000005.ldb").write_bytes(b"not a table" * 20)
-        self.assertEqual(ca.resolve(TEAMS), ("git@example.com", "git"))
+    def only_the_setting(self, why):
+        """A Teams recording with git set: no account, and the setting still counts."""
+        v, step = ca.resolve(TEAMS)
+        self.assertIsNone(v)
+        self.assertIn(why, step)
         self.setting("set@example.com")
         self.assertEqual(ca.resolve(TEAMS), ("set@example.com", "setting"))
+        ca.setting_path().unlink()
+
+    def test_git_only_when_there_are_no_teams_files(self):
+        self.git("git@example.com")
+        self.assertEqual(ca.resolve(TEAMS), ("git@example.com", "git"))
+        s = self.store()
+        self.only_the_setting("no account")
+        s = self.store([db(U1)])
+        self.assertEqual(ca.resolve(TEAMS), (A1, "teams"))
+        good = (s / "000005.ldb").read_bytes()
+        for bad in (b"not a table" * 20, good[:-9], good[60:], b""):
+            (s / "000005.ldb").write_bytes(bad)
+            self.only_the_setting("could not be read")
+        (s / "000005.ldb").write_bytes(good)
+        for folder in (s, self.idb):
+            folder.chmod(0)  # no permission is not "no Teams"
+            try:
+                self.only_the_setting("could not be read")
+            finally:
+                folder.chmod(0o700)
+        self.assertEqual(ca.resolve(TEAMS), (A1, "teams"))
+
+    def test_a_damaged_log_is_never_the_older_account(self):
+        s = self.store([db(U1)], log=[(db(U2), 1)])
+        whole = (s / "000007.log").read_bytes()
+        self.assertEqual(ca.read_teams()["accounts"], [A1, A2])
+        for cut in range(1, len(whole)):
+            (s / "000007.log").write_bytes(whole[:cut])
+            with patch.object(ca.time, "sleep"), self.assertRaises(ca.Unreadable, msg=cut):
+                ca.read_teams()
+        for at, b in ((6, 9), (4, 1), (7 + 12, 7)):  # record type, record length, entry tag
+            (s / "000007.log").write_bytes(whole[:at] + bytes([b]) + whole[at + 1:])
+            with patch.object(ca.time, "sleep"), self.assertRaises(ca.Unreadable, msg=at):
+                ca.read_teams()
+        self.git("git@example.com")
+        self.only_the_setting("could not be read")
+
+    def test_files_that_come_and_go_during_the_read(self):
+        s = self.store([db(U1)])
+        real, calls = ca._read_names, []
+
+        def busy(times):
+            def read(files):
+                calls.append(1)
+                got = real(files)
+                if len(calls) <= times:
+                    (s / f"0000{10 + len(list(s.iterdir()))}.ldb").write_bytes(table_file([db(U2)]))
+                return got
+            return read
+        with patch.object(ca, "_read_names", busy(1)):
+            self.assertEqual(ca.read_teams()["accounts"], [A1, A2])  # read again, with the new file
+        calls.clear()
+        with patch.object(ca, "_read_names", busy(99)), self.assertRaises(ca.Unreadable):
+            ca.read_teams()
+
+    def test_every_profile_and_every_store_is_read(self):
+        os.environ.pop("WHOSAID_TEAMS_CACHE")
+        self.git("git@example.com")
+        root = self.d / "Library/Containers/com.microsoft.teams2/Data/Library/Application Support/Microsoft/MSTeams/EBWebView"
+        self.assertEqual(ca.resolve(TEAMS), ("git@example.com", "git"))
+
+        def put(profile, host, user):
+            s = root / profile / "IndexedDB" / f"https_{host}_0.indexeddb.leveldb"
+            s.mkdir(parents=True)
+            (s / "000005.ldb").write_bytes(table_file([db(user)]))
+            return s
+        put("A", "teams.microsoft.com", U1)
+        self.assertEqual(ca.resolve(TEAMS), (A1, "teams"))
+        for profile, host in (("B", "teams.microsoft.com"), ("A", "teams.live.com")):
+            s = put(profile, host, U2)
+            self.only_the_setting("more than one")
+            (s / "000005.ldb").unlink()
+            s.rmdir()
+        self.assertEqual(ca.resolve(TEAMS), (A1, "teams"))
 
     def test_several_accounts_use_the_setting_but_never_git(self):
         self.git("git@example.com")
-        for names in ([db(U1), db(U2)], [db(U1), "Teams:conversation-manager:new-shape"]):
+        for names in ([db(U1), db(U2)], [db(U1), "Teams:conversation-manager:new-shape"],
+                      [db(U1), db(U2, "calendar")], [db(U2, "calendar")]):  # the last two: no chats for U2
             self.store(names)
-            v, step = ca.resolve(TEAMS)
-            self.assertIsNone(v)
-            self.assertIn("more than one", step)
-            self.setting("set@example.com")
-            self.assertEqual(ca.resolve(TEAMS), ("set@example.com", "setting"))
-            ca.setting_path().unlink()
+            self.only_the_setting("more than one")
 
     def test_the_log_is_newer_than_the_table(self):
         self.store([db(U1)], log=[(db(U1), 0), (db(U2), 1)])  # signed out, then in as someone else
         self.assertEqual(ca.resolve(TEAMS), (A2, "teams"))
 
-    def test_other_databases_do_not_count(self):
-        self.store([db(U1), db(T1, "some-other-manager", tenant=U1)])
+    def test_the_same_ids_the_other_way_round_are_the_same_account(self):
+        self.store([db(U1), db(U1, "calendar"), db(T1, "some-other-manager", tenant=U1), "Teams:short", "other"])
         self.assertEqual(ca.resolve(TEAMS), (A1, "teams"))
 
     def test_git_is_read_outside_any_repo_and_never_noreply(self):
@@ -171,42 +246,109 @@ class Order(Base):
         old = os.getcwd()
         os.chdir(repo)
         try:
-            with patch.dict(os.environ, {"GIT_DIR": str(repo / ".git")}):
-                self.assertEqual(ca.git_account(), "git@example.com")
+            other = self.d / "other"
+            other.write_text("[user]\n\temail = other@example.com\n")
+            for env in ({"GIT_DIR": str(repo / ".git")}, {"GIT_CONFIG_GLOBAL": str(other)}, {"GIT_CONFIG": str(other)},
+                        {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "user.email", "GIT_CONFIG_VALUE_0": "other@example.com"},
+                        {"GIT_CONFIG_PARAMETERS": "'user.email'='other@example.com'"}):
+                with patch.dict(os.environ, env):
+                    self.assertEqual(ca.git_account(), "git@example.com", env)
         finally:
             os.chdir(old)
-        for bad in ("1+pat@users.noreply.github.com", "noreply@example.com", "no-reply@example.com", "pat@localhost"):
+        for bad in ("1+pat@users.noreply.github.com", "noreply@example.com", "no-reply@example.com", "pat@localhost",
+                    "p@no-reply.example.com", "donotreply@example.com", "do-not-reply@example.com", "no_reply@example.com",
+                    "noreply+pat@example.com"):
             self.git(bad)
             self.assertIsNone(ca.git_account(), bad)
+        self.git("reply@example.com")
+        self.assertEqual(ca.git_account(), "reply@example.com")
 
-    def test_bad_setting_is_skipped_and_not_shown(self):
-        self.setting("Pat Secret")
+    def test_a_setting_that_is_there_but_unusable_is_not_known_never_git(self):
         self.git("git@example.com")
+        p = ca.setting_path()
+        self.setting("")
+        for raw in (b"", b"Pat Secret", b"a@example.com\nb@example.com\n", b"# mine\na@example.com\n", b"\xff\xfea",
+                    b"a@example.com" + b" " * ca.SETTING_BYTES):
+            p.write_bytes(raw)
+            v, step = ca.resolve(ca.NO_APP)
+            self.assertIsNone(v, raw[:30])
+            self.assertIn("setting is not", step)
+        for raw in (b"\xef\xbb\xbfSet@example.com\r\n", b"set@example.com\n\n"):
+            p.write_bytes(raw)
+            self.assertEqual(ca.resolve(ca.NO_APP), ("set@example.com", "setting"))
+        p.unlink()
+        for make in (p.mkdir, lambda: os.mkfifo(p)):  # a FIFO would block a plain open
+            make()
+            self.assertIsNone(ca.resolve(ca.NO_APP)[0])
+            (p.rmdir if p.is_dir() else p.unlink)()
+        self.setting("Pat Secret")
         r = subprocess.run([str(ROOT / "whosaid"), "live", "account", "--app", "none", "--json"],
                            capture_output=True, text=True)
-        self.assertEqual(json.loads(r.stdout), {"account": "git@example.com", "from": "git"})
-        self.assertIn("setting is not", r.stderr)
-        self.assertNotIn("Secret", r.stderr)
+        self.assertEqual(r.returncode, 1)
+        self.assertIsNone(json.loads(r.stdout)["account"])
+        self.assertNotIn("Secret", r.stdout + r.stderr)
 
 
 class Limits(Base):
-    def test_a_stuck_step_is_cut_off_and_its_temp_folder_removed(self):
-        mark = self.d / "where"
-        code = ("import os,time,pathlib; t=os.environ['TMPDIR']; pathlib.Path(t,'copy').write_text('x');"
-                f"pathlib.Path({str(mark)!r}).write_text(t); time.sleep(60)")
+    def gone(self, pid):
+        for _ in range(100):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return True
+            time.sleep(0.05)
+        return False
+
+    def test_a_stuck_teams_read_is_cut_off_and_git_is_not_used(self):
+        self.git("git@example.com")
+        os.mkfifo(self.store([db(U1)]) / "000009.log")  # opening it never returns
         t0 = time.monotonic()
-        self.assertIsNone(ca.run_limited([sys.executable, "-c", code], 1.0))
-        self.assertLess(time.monotonic() - t0, 3)
-        self.assertFalse(Path(mark.read_text()).exists())
+        v, step = ca.resolve(TEAMS)
+        self.assertLess(time.monotonic() - t0, 6)
+        self.assertIsNone(v)
+        self.assertIn("could not be read", step)
+
+    def test_a_stuck_git_is_cut_off_with_everything_it_started(self):
+        fake = self.d / "bin" / "git"
+        fake.parent.mkdir()
+        fake.write_text(f"#!/bin/sh\nsleep 60 &\necho $! > '{self.d}/pid'\nwait\n")
+        fake.chmod(0o755)
+        t0 = time.monotonic()
+        with patch.dict(os.environ, {"PATH": f"{fake.parent}:{os.environ['PATH']}"}), patch.object(ca, "GIT_SECONDS", 2.0):
+            self.assertIsNone(ca.git_account())
+        self.assertLess(time.monotonic() - t0, 5)
+        self.assertTrue(self.gone(int((self.d / "pid").read_text())))
+        self.assertLessEqual(ca.GIT_SECONDS, 1.0)
+
+    def test_a_child_that_cannot_be_killed_does_not_hold_up_the_call(self):
+        t0 = time.monotonic()
+        with patch.object(ca.os, "killpg"):
+            self.assertIsNone(ca.run_limited(["sleep", "8"], 0.3))
+            self.assertLess(time.monotonic() - t0, 5)
         self.assertEqual(ca.run_limited([sys.executable, "-c", "print('ok')"], 10), "ok\n")  # control
+
+    def test_nothing_is_written_and_a_big_store_is_not_read(self):
+        s = self.store([db(U1)], log=[(db(U1), 1)])
+        tmp = self.d / "tmp"
+        tmp.mkdir()
+        tmp.chmod(0o500)  # a copy made here would fail
+        before = {p: (p.stat().st_size, p.stat().st_mtime_ns) for p in s.iterdir()}
+        with patch.dict(os.environ, {"TMPDIR": str(tmp)}):
+            self.assertEqual(ca.resolve(TEAMS), (A1, "teams"))
+        self.assertEqual(before, {p: (p.stat().st_size, p.stat().st_mtime_ns) for p in s.iterdir()})
+        with open(s / "000007.log", "ab") as f:
+            f.truncate(ca.MAX_BYTES + 1)
+        with patch.object(ca.time, "sleep"), self.assertRaises(ca.Unreadable):
+            ca.read_teams()
 
     def test_for_capture_never_raises_and_never_logs_the_value(self):
         lines = []
         self.git("git@example.com")
-        self.assertEqual(ca.for_capture(self.d / "gone", lines.append), "git@example.com")
+        self.assertIsNone(ca.for_capture(self.d / "gone", lines.append))  # app.id is gone: it may have been Teams
+        self.assertEqual(ca.for_capture(self.d / "gone", lines.append, browser=True), "git@example.com")
         with patch.object(ca, "resolve", side_effect=RuntimeError("git@example.com")):
             self.assertIsNone(ca.for_capture(self.d, lines.append))
-        self.assertEqual(len(lines), 2)
+        self.assertEqual(len(lines), 3)
         self.assertNotIn("example.com", " ".join(lines))
 
 
@@ -249,7 +391,42 @@ class LiveFile(Base):
         self.store([db(U1)])
         self.assertTrue(all("account" not in m for m in self.run_live("us.zoom.xos", "whosaid-record-app.Z")))
         self.git("git@example.com")
-        self.assertEqual({m.get("account") for m in self.run_live(None, "whosaid-record-app.N")}, {"git@example.com"})
+        # a restart: the file says "not known", and that stays
+        self.assertTrue(all("account" not in m for m in self.run_live("us.zoom.xos", "whosaid-record-app.Z")))
+        self.assertEqual({m.get("account") for m in self.run_live("us.zoom.xos", "whosaid-record-app.Y")}, {"git@example.com"})
+        self.assertTrue(all("account" not in m for m in self.run_live(None, "whosaid-record-app.N")))
+
+    def test_a_value_already_in_the_file_is_checked(self):
+        jl = self.d / "x.jsonl"
+        for value, want in ((A1, {"account": A1}), (["x"], {}), ("x" * 10000, {}), ("a\u0007@example.com", {})):
+            jl.write_text(json.dumps({"meta": {"started": 1, "account": value}}) + "\n")
+            self.assertEqual(live.session_account(jl, self.d, lambda c: A2), want)
+
+    def test_a_browser_recording_carries_the_account(self):
+        cap = self.d / "whosaid-browser-x"
+        cap.mkdir()
+        (cap / live.BROWSER_WEBM).write_bytes(b"x")
+        seen = {}
+        with patch.object(live, "follow_browser", lambda c, *a, **k: seen.update(v=k["account"](c))), \
+                patch.object(live, "make_transcriber", lambda a: None), patch.object(live_voices, "load", lambda log: None):
+            self.git("git@example.com")
+            live.main(["run", "--capture", str(cap), "--into", str(self.d / "rec")])
+        self.assertEqual(seen, {"v": "git@example.com"})
+
+    def test_the_audio_is_held_open_before_the_lookup(self):
+        cap = self.d / "whosaid-record-app.E"
+        cap.mkdir()
+        fmt = struct.pack("<HHIIHH", 1, 1, live.RATE, live.RATE * 2, 2, 16)
+        wav = b"RIFF\0\0\0\0WAVEfmt " + struct.pack("<I", 16) + fmt + b"data\0\0\0\0"
+        for leg in ("mic.wav", "app.wav"):
+            (cap / leg).write_bytes(wav + struct.pack("<h", 8000) * live.RATE * 2)
+
+        def slow_lookup(c):  # a short call: the recorder is done and gone before the answer
+            for leg in ("mic.wav", "app.wav"):
+                (c / leg).unlink()
+        md = live.follow(cap, self.d / "rec", lambda s: [{"start": 0.1, "text": "hi there", "no_speech_prob": 0}],
+                         poll_seconds=0.05, ended_after=0.3, account=slow_lookup)
+        self.assertIn("hi there", md.read_text())
 
 
 if __name__ == "__main__":

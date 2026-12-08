@@ -803,10 +803,17 @@ func runMuteSelftest() -> Int32 {
         let dir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("whosaid-mute-rec-\(getpid())")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
-        if let appLeg = try? Leg(name: "app", url: dir.appendingPathComponent("app.wav")),
-           let micLeg = try? Leg(name: "mic", url: dir.appendingPathComponent("mic.wav")) {
-            let rec = Recorder(app: appLeg, mic: micLeg)
-            rec.outDir = dir
+        if let rec = try? Recorder.open(dir, bundle: "com.example.meet", withMic: true), let micLeg = rec.mic {
+            let appLeg = rec.app
+            let id = try? String(contentsOf: dir.appendingPathComponent("app.id"), encoding: .utf8)
+            check(id == "com.example.meet\n", "app.id says which app is recorded: \(id ?? "missing")")
+            // An app.id that can't be written never stops a recording.
+            let blocked = dir.appendingPathComponent("blocked")
+            try? FileManager.default.createDirectory(at: blocked.appendingPathComponent("app.id"),
+                                                     withIntermediateDirectories: true)
+            let anyway = try? Recorder.open(blocked, bundle: "com.example.meet", withMic: false)
+            check(anyway != nil, "the recorder opens when app.id can't be written")
+            anyway?.app.file.close()
             let n = 1600
             func tone() -> AVAudioPCMBuffer {
                 let b = AVAudioPCMBuffer(pcmFormat: micLeg.target, frameCapacity: AVAudioFrameCount(n))!
@@ -886,6 +893,18 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
     init(app: Leg, mic: Leg?) {
         self.app = app
         self.mic = mic
+    }
+
+    /// The legs in `dir`, and before them `app.id`: which app this is, for
+    /// `whosaid live` (lib/call_account.py). Written when capture starts, not
+    /// before --wait-for-call, because macOS removes temp files after a few
+    /// days; and never worth failing a recording.
+    static func open(_ dir: URL, bundle: String, withMic: Bool) throws -> Recorder {
+        try? "\(bundle)\n".write(to: dir.appendingPathComponent("app.id"), atomically: false, encoding: .utf8)
+        let rec = Recorder(app: try Leg(name: "app", url: dir.appendingPathComponent("app.wav")),
+                           mic: withMic ? try Leg(name: "mic", url: dir.appendingPathComponent("mic.wav")) : nil)
+        rec.outDir = dir
+        return rec
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
@@ -1273,13 +1292,11 @@ Task {
     let base = URL(fileURLWithPath: dir)
     let rec: Recorder
     do {
-        rec = Recorder(app: try Leg(name: "app", url: base.appendingPathComponent("app.wav")),
-                       mic: withMic ? try Leg(name: "mic", url: base.appendingPathComponent("mic.wav")) : nil)
+        rec = try Recorder.open(base, bundle: bundle, withMic: withMic)
     } catch {
         log("cannot open output in \(dir): \(error.localizedDescription)")
         terminate(1)
     }
-    rec.outDir = base
     recorder = rec
     // Right after a call starts, macOS has refused the capture once with a
     // permission error while the grant was on (#129); a retry seconds later

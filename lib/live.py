@@ -868,8 +868,9 @@ def session_account(jl: Path, capture: Path, account) -> dict:
     file is already there (live was restarted), what it says stays, no account included."""
     if account is None:
         return {}
+    import call_account
     try:
-        value = read_entries(jl)[0].get("account") if jl.exists() else account(capture)
+        value = call_account.normalize(read_entries(jl)[0].get("account") if jl.exists() else account(capture))
     except Exception as err:  # noqa: BLE001  the transcript is what matters here
         log(f"call account: not known ({type(err).__name__})")
         return {}
@@ -1293,7 +1294,7 @@ def cmd_run(a: argparse.Namespace) -> int:
         if cap and cap not in done:
             follow(cap, into, transcribe, a.chunk_seconds, stop=lambda: state["stop"],
                    voices=live_voices.load(log),  # per call: fresh voices, the registry as it is now
-                   account=lambda c: call_account.for_capture(c, log))
+                   account=lambda c: call_account.for_capture(c, log, browser=is_browser_capture(c)))
             done.add(cap)
             waiting_logged = False
             if a.once or a.capture:

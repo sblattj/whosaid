@@ -46,6 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import call_account  # noqa: E402
 import live  # noqa: E402
 
 DEFAULT_PORT = 8766
@@ -126,8 +127,9 @@ def session_after(into: Path, stem: str, cursor: str | None) -> dict:
     new, nxt, reset = live.turns_after(entries, stem, cur)
     picked = [e for e, _ in new] if cur is not None else entries
     shown = {k: meta.get(k) for k in ("started", "ended", "updated")}
-    if meta.get("account"):
-        shown["account"] = meta["account"]
+    account = call_account.normalize(meta.get("account"))
+    if account:
+        shown["account"] = account
     return {"stem": stem, "meta": shown,
             "entries": picked, "cursor": nxt, "reset": reset, "full": cur is None}
 
@@ -244,9 +246,10 @@ def merge(entries: list[dict], new: list[dict]) -> int:
 def write_mirror(into: Path, stem: str, meta: dict, entries: list[dict], source: str) -> None:
     d = into / live.LIVE_DIR
     started = float(meta.get("started") or 0.0)
+    account = call_account.normalize(meta.get("account"))
     live.write_session(d / f"{stem}.md", d / f"{stem}.jsonl", started, entries, bool(meta.get("ended")),
                        extra={"source": source, "remote_updated": meta.get("updated"),
-                              **({"account": meta["account"]} if meta.get("account") else {})})
+                              **({"account": account} if account else {})})
 
 
 def newest_stem(url: str, token: str | None, timeout: float) -> tuple[str | None, bool]:

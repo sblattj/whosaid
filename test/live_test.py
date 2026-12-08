@@ -218,8 +218,10 @@ if _sh.which("ffmpeg"):
             return [{"start": 0.2, "text": " hello from the mic", "no_speech_prob": 0.01}]
 
         md = live.follow_browser(br, into, tx, chunk_seconds=3, poll_seconds=0.05,
-                                 ended_after=1.5, popen=spy_popen)
+                                 ended_after=1.5, popen=spy_popen, account=lambda c: "pat@example.com" if c == br else None)
         check(md is not None and "me: hello from the mic" in md.read_text(), f"browser mic leg transcribed as me: {md and md.read_text()}")
+        check(live.read_entries(md.with_suffix(".jsonl"))[0].get("account") == "pat@example.com",
+              "a browser recording's file has the account looked up for its own capture folder")
         check("them:" not in md.read_text(), "silent tab leg adds nothing")
         check(bridges and not bridges[0].exists(), "bridge folder removed after the call")
         check((br / "capture.webm").exists(), "the recorder's webm is left untouched")

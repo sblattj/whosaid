@@ -166,6 +166,14 @@ def test_mirror_keeps_the_account():
             meta = live.read_entries(dst / live.LIVE_DIR / f"{stem}.jsonl")[0]
             check(meta.get("account") == (acct if extra else None) and ("account" in meta) == bool(extra),
                   f"the mirror has the remote's account: {meta}")
+    for bad in (["x"], "x" * 10000, "a\u0007\ud800@example.com"):  # from a damaged file, or a remote
+        with tempfile.TemporaryDirectory() as td:
+            src, dst, started = Path(td) / "src", Path(td) / "dst", time.time() - 30
+            write(src, stem, started, [turn(0, 1.0, "me", "hello", started)], True, {"account": bad})
+            got = lr.session_after(src, stem, None)
+            check("account" not in got["meta"], "a value that is not an account is not served")
+            lr.write_mirror(dst, stem, {**got["meta"], "account": bad}, [], "remote:x")
+            check("account" not in live.read_entries(dst / live.LIVE_DIR / f"{stem}.jsonl")[0], "nor mirrored")
 
 
 def test_cli_refuses():

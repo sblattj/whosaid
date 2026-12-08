@@ -127,8 +127,6 @@ args = sys.argv[1:]
 out = args[args.index("--out-dir") + 1]
 state = os.environ["STUB_STATE"]
 open(state + ".argv", "w").write("\n".join(args))
-app_id = os.path.join(out, "app.id")
-open(state + ".appid", "w").write(open(app_id).read() if os.path.exists(app_id) else "missing")
 mic_mode = os.environ.get("STUB_MIC", "")  # "", "muted" (silent + mic.muted), "silent" (no marker)
 for leg, freq in (("mic", 300), ("app", 500)):
     src = "anullsrc=r=16000:cl=mono:d=1" if leg == "mic" and mic_mode else f"sine=f={freq}:d=1"
@@ -198,8 +196,6 @@ DRIVE
     assert_eq "$(ffprobe -v error -show_entries stream=channels -of csv=p=0 "$M4A")" "2" "$mode: output is stereo"
     assert_eq "$(ffprobe -v error -show_entries format_tags=comment -of default=nw=1:nk=1 "$M4A")" "whosaid:channels=mic,app" "$mode: output carries the channel tag"
   done
-  # which app is recorded is in the capture folder before the helper starts (live: meta.account)
-  assert_eq "$(cat "$TMP/stub-term.appid")" "StubApp" "record --app writes app.id before the helper starts"
   # #224: record --app --mic-always reaches the helper; the default does not pass it.
   assert_eq "$(grep -cx -- --mic-always "$TMP/stub-micalways.argv" || true)" "1" "--app --mic-always is passed to the helper"
   assert_eq "$(grep -cx -- --mic-always "$TMP/stub-term.argv" || true)" "0" "--app without --mic-always does not pass it"
