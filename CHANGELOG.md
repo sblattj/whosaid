@@ -6,6 +6,8 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.61.0] - 2026-12-08
+
 ### Added
 - A live call file says which account the call belongs to (#270): `meta.account` on the `.jsonl`'s first line, from the first write and unchanged for the whole call, and the same in a `live pull` mirror. It is an email address, an E.164 number or `teams:<tenant>/<user>`: for a recording of the Teams desktop app the account signed in there (read from the app's files on disk), else the line in `~/.config/whosaid/account`, else git's `user.email` (never a noreply address). It is left out when not known. The git address is not used when it would be a guess: the Teams app's files can't be read or may hold several accounts, the setting is unusable, or it isn't known which app was recorded. Other apps and browser recordings never get the Teams account.
 - `whosaid live account [--app A|none] [--json]` prints the account a call recorded on this Mac would get and which step it came from (#270).
