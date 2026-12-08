@@ -260,6 +260,124 @@ class SendAgainstFixtureDom(FixtureSendCase):
             ".appendChild(document.createElement('img'))"
         )
 
+    def test_real_content_in_known_button_refuses(self):
+        attach = "document.querySelector('[data-tid=sendMessageCommands-FilePicker]')"
+        for html in ('<input type="file">', '<input type="text" hidden>', '<div role="searchbox"></div>',
+                     '<iframe></iframe>', '<video></video>', '<canvas></canvas>',
+                     '<div role="img"></div>',
+                     '<i data-fixture-before="&quot;Extra text&quot;"></i>'):
+            with self.subTest(html=html):
+                try:
+                    self.check_unstaged_markup(f"{attach}.innerHTML={json.dumps(html)}", dry_run=True)
+                finally:
+                    self.edit_fixture(f"{attach}.innerHTML=''")
+        self.check_unstaged_markup(
+            f"const slot={attach}.appendChild(document.createElement('span'));"
+            "slot.attachShadow({mode:'open'}).append(document.createElement('input'))"
+        )
+
+    def test_ordinary_attach_and_send_button_markup_passes(self):
+        selectors = {
+            "attach": "[data-tid=sendMessageCommands-FilePicker]",
+            "send": "[data-tid=sendMessageCommands-send]",
+        }
+        cases = (
+            ("attach", '<svg><path></path></svg><input type="file" hidden>'),
+            ("attach", '<div style="display:none"><input type="file"></div>'),
+            ("attach", '<svg><title>Attach</title><path></path></svg>'),
+            ("attach", '<svg><use href="#fixture-icon"></use></svg>'),
+            ("attach", '<svg><defs><clipPath id="fixture-icon"><path></path></clipPath></defs></svg>'),
+            ("send", '<div>Send</div>'),
+            ("send", '<span><svg><path></path></svg></span><span>Send</span>'),
+            ("send", '<i></i>'),
+            ("send", '<svg role="img"><path></path></svg>'),
+        )
+        for button, html in cases:
+            with self.subTest(button=button, html=html):
+                target = f"document.querySelector('{selectors[button]}')"
+                self.edit_fixture(f"{target}.innerHTML={json.dumps(html)}")
+                try:
+                    r = self.send(dry_run=True)
+                    self.assertEqual(r.get("result"), "dry-run", r)
+                    self.assertEqual(self.inputs(), [])
+                finally:
+                    self.edit_fixture(f"{target}.innerHTML=''")
+        self.assert_confirmed_send()
+
+    def test_ordinary_toolbar_icons_and_empty_pseudo_content_pass(self):
+        cases = (
+            '<div role="toolbar"><button aria-label="Bold"><svg><g><path></path></g></svg></button></div>',
+            '<button aria-label="Emoji"><svg role="img"><path></path></svg></button>',
+            '<button aria-label="Emoji"><span data-fixture-before="&quot;\ue8d4&quot;"></span></button>',
+            '<button aria-label="Clear all formatting"><svg><path></path></svg></button>',
+            '<button aria-label="Remove formatting"><svg><path></path></svg></button>',
+            '<div data-fixture-before="&quot;&quot;"></div>',
+            '<div data-fixture-before="&quot; &quot;"></div>',
+            '<div data-fixture-after="&quot;\u200b&quot;"></div>',
+            '<div data-fixture-before="&quot;&quot; / &quot;&quot;"></div>',
+        )
+        for html in cases:
+            with self.subTest(html=html):
+                self.edit_fixture("const box=document.createElement('div');box.dataset.fixtureControl='';"
+                                  f"box.innerHTML={json.dumps(html)};ed.after(box)")
+                try:
+                    r = self.send(dry_run=True)
+                    self.assertEqual(r.get("result"), "dry-run", r)
+                    self.assertEqual(self.inputs(), [])
+                finally:
+                    self.edit_fixture("document.querySelector('[data-fixture-control]').remove()")
+        self.assert_confirmed_send()
+
+    def test_gradient_decoration_passes_on_footer_wrapper_and_send(self):
+        for selector in ("#compose", ".fixture-compose-actions", "[data-tid=sendMessageCommands-send]"):
+            with self.subTest(selector=selector):
+                target = f"document.querySelector('{selector}')"
+                self.edit_fixture(f"{target}.style.backgroundImage='linear-gradient(red, blue)'")
+                try:
+                    r = self.send(dry_run=True)
+                    self.assertEqual(r.get("result"), "dry-run", r)
+                    self.assertEqual(self.inputs(), [])
+                finally:
+                    self.edit_fixture(f"{target}.style.removeProperty('background-image')")
+        self.assert_confirmed_send()
+
+    def test_send_confirms_when_button_gains_normal_decoration(self):
+        self.edit_fixture(
+            "document.querySelector('[data-tid=sendMessageCommands-send]').addEventListener('click', function(){"
+            "this.innerHTML='<svg role=\"img\"><title>Sent</title><path></path></svg>';"
+            "this.style.backgroundImage='linear-gradient(red, blue)'})"
+        )
+        with patch.dict(os.environ, {"WHOSAID_SENDER_CONFIRM": "0"}):
+            self.assert_confirmed_send()
+
+    def test_video_chip_filename_can_contain_remove(self):
+        for name in ("demo.mp4", "remove-old-rows.mp4"):
+            with self.subTest(name=name):
+                path = Path(self.tmp.name) / name
+                path.write_bytes(b"fixture video")
+                m = drafts.load(self.did)
+                m["pages"] = [str(path)]
+                drafts.save(m)
+                drafts.verify(self.did, voice="off", reason="test")
+                m = drafts.load(self.did)
+                m["staged_hash"] = m["verified_hash"]
+                drafts.save(m)
+                html = (
+                    '<div data-tid="file-well"><div data-tid="file-preview-root">'
+                    f'<div role="group" data-tid="file-chiclet-{name}" aria-label="100 % uploaded of {name}">'
+                    '<button data-tid="file-chiclet-close"></button></div></div></div>'
+                )
+                self.edit_fixture("document.querySelector('[data-tid=file-well]')?.remove();"
+                                  f"ed.insertAdjacentHTML('afterend',{json.dumps(html)})")
+                r = self.send(dry_run=True)
+                self.assertEqual(r.get("result"), "dry-run", r)
+                self.assertEqual(self.inputs(), [])
+        self.edit_fixture(
+            "document.querySelector('[data-tid=sendMessageCommands-send]').addEventListener('click',"
+            "()=>document.querySelector('[data-tid=file-well]').remove())"
+        )
+        self.assert_confirmed_send()
+
     def test_outside_content_without_dom_text_refuses(self):
         cases = {
             "background image": '<div style="background-image:url(fixture.png)"></div>',

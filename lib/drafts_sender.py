@@ -106,35 +106,68 @@ JS_COMPOSE_STATE = (
     const editorClasses={span:'ck-list-bogus-paragraph',a:'ck-link_selected',p:'ck-placeholder'};
     const footer=FOOT();
     const payload='[contenteditable],' +
-      ['textbox','searchbox','combobox','listbox','checkbox','radio','slider','spinbutton','switch','img']
+      ['textbox','searchbox','combobox','listbox','checkbox','radio','slider','spinbutton','switch']
         .map(role=>`[role~="${role}" i]`).join(',') + ',' +
       '[data-tid*="subject" i],[data-tid*="card" i],[data-tid*="reply" i]';
-    const removes = n => n.matches(remove) ||
-      (n.matches('button,[role~="button" i]') &&
-        [n.getAttribute('aria-label'),n.title].some(label=>/^\s*remove\b/i.test(label||'')));
-    const emptyGenerated = new Set(['','none','normal','""',"''"]);
-    const extra = n => {
-      if (n.shadowRoot || n.matches(payload) || removes(n)) return true;
-      const image=getComputedStyle(n).backgroundImage;
-      return (!!image && image!=='none') || ['::before','::after'].some(
-        pseudo=>!emptyGenerated.has(getComputedStyle(n,pseudo).content||''));
+    const button='button,[role~="button" i]';
+    const labels=n=>[n.getAttribute('aria-label'),n.title,n.textContent].map(
+      label=>(label||'').trim().toLowerCase());
+    const formatting=n=>n.matches(button) &&
+      labels(n).find(label=>label)==='remove formatting' &&
+      !labels(n).some(label=>/^remove\b/.test(label) && label!=='remove formatting') &&
+      !/remove(?![\s_-]*formatting)/i.test(n.getAttribute('data-tid')||'');
+    const removes=n=>!formatting(n) &&
+      (n.matches(remove) || (n.matches(button) && labels(n).some(label=>/^remove\b/.test(label))));
+    const generatedText = (n,pseudo,icons) => {
+      const content=(getComputedStyle(n,pseudo).content||'').trim();
+      if (!content || content==='none' || content==='normal') return false;
+      // Chromium can serialize a quoted string with a separate accessibility label after a slash.
+      const quoted=content.match(/^(['"])(.*?)\1(?:\s*\/\s*(['"]).*?\3)?$/s);
+      if (!quoted) return true;
+      const text=quoted[2].replace(/[\s\p{Cf}]/gu,'');
+      // Private-use glyphs can serve as icons in controls. Other generated text is still content.
+      return !!text && !(icons && /^\p{Co}+$/u.test(text));
+    };
+    const extra = (n,icons=false,buttonSvg=false) => {
+      if (n.shadowRoot || n.matches(payload) || removes(n) ||
+          (!buttonSvg && n.matches('[role~="img" i]'))) return true;
+      return /\b(?:url|image-set)\s*\(/i.test(getComputedStyle(n).backgroundImage||'') ||
+        ['::before','::after'].some(pseudo=>generatedText(n,pseudo,icons));
     };
     const blank = n => n.nodeType === Node.COMMENT_NODE ||
       (n.nodeType === Node.TEXT_NODE && !n.textContent.trim());
-    const buttonDecoration = (n, labeled) => blank(n) || (labeled && n.nodeType===Node.TEXT_NODE) ||
-      (n.nodeType===Node.ELEMENT_NODE &&
-        n.matches('span,svg,g,path,circle,ellipse,line,polygon,polyline,rect') && !extra(n) &&
-        [...n.childNodes].every(child=>buttonDecoration(child,labeled)));
+    const hiddenFile = n => n.matches('input[type="file" i]') &&
+      (['hidden','collapse'].includes(getComputedStyle(n).visibility) || hiddenByDisplay(n));
+    function hiddenByDisplay(n) {
+      for (let node=n; node; node=node.parentElement) {
+        if (getComputedStyle(node).display==='none') return true;
+      }
+      return false;
+    }
+    const buttonContent = (n,labeled,icons) => {
+      if (blank(n)) return false;
+      if (n.nodeType===Node.TEXT_NODE) {
+        return !labeled && !n.parentElement.matches('svg title,svg desc');
+      }
+      if (n.nodeType!==Node.ELEMENT_NODE || extra(n,icons,n.matches('svg'))) return true;
+      if (n.matches('input,select,textarea')) return !labeled || !hiddenFile(n);
+      if (n.matches('img,image,iframe,frame,canvas,video,audio,embed,object,svg text,foreignObject,' +
+          'script,style,template,a[href]')) return true;
+      if (!labeled && !n.matches('span,svg,svg *')) return true;
+      return [...n.childNodes].some(child=>buttonContent(child,labeled,icons));
+    };
     // Inspect layout containers even beside the compose root. A toolbar can also hold draft content.
     const outside = n => {
       if (n === e || blank(n)) return false;
       if (n.nodeType !== Node.ELEMENT_NODE) return true;
-      if (n.matches(chips)) return removes(n);
-      if (extra(n)) return true;
-      if (n.matches('button')) {
-        const labeled=n.matches(controls);
-        return ![...n.childNodes].every(child=>buttonDecoration(child,labeled));
+      // Chip IDs may include the filename. A standalone attachment control is not a chip.
+      if (n.matches(chips) && !n.matches(button+',input,a')) return false;
+      if (n.matches(button)) {
+        const labeled=n.matches(controls) || formatting(n);
+        const icons=labeled || labels(n).includes('emoji');
+        return extra(n,icons) || [...n.childNodes].some(child=>buttonContent(child,labeled,icons));
       }
+      if (extra(n)) return true;
       if (n.matches('div,span,section,form')) {
         return [...n.childNodes].some(outside);
       }
