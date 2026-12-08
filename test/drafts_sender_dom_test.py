@@ -82,7 +82,8 @@ class SendAgainstFixtureDom(unittest.TestCase):
         self.tmp.cleanup()
 
     def send(self, **kw):
-        kw = {"approved_by": "Test Approver", "approval_words": "send it", "decision_id": "D-1", **kw}
+        kw = {"approved_by": "Test Approver", "approval_words": "send it", "decision_id": "D-1",
+              "expect_hash": drafts.content_hash(drafts.load(self.did)), "expect_thread_id": ANN, **kw}
         return drafts.send(self.did, cdp_port=self.f.port, **kw)
 
     def inputs(self):

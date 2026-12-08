@@ -1037,7 +1037,7 @@ DRAFTS
   whosaid drafts stale-check [WS] [ID] [--json]
   whosaid drafts stage ID|--all [--queue] [--dry-run] [--replace] [--force] [--tab TARGET] [--ws WS] | stage ID --edit [--allow-newer] [--allow-longer] [--dry-run] | edit-sent ID [--dry-run] [--match-file F] [--allow-longer] [--allow-newer] | mark-sent ID [--ws WS] [--message MID] | mark-sent --check [WS] [--backfill] | drop ID [--reason R]
   whosaid drafts audit [ID|--staged-before 48h] [--ws WS] [--json]
-  whosaid drafts send ID (--approved-by NAME --approval-words "..." --decision-id DID | --approval-file F) [--expect-hash H] [--dry-run] [--tab TARGET]
+  whosaid drafts send ID (--approved-by NAME --approval-words "..." --decision-id DID --expect-hash H --expect-thread-id TID | --approval-file F) [--dry-run] [--tab TARGET]
                                      off unless WHOSAID_DRAFTS_SEND=1: one Send press on a staged draft, once ever
   whosaid drafts merge INTO FROM [FROM ...] [--text-file F] [--dry-run] [--force]
   An offline outbox for chat drafts an agent writes for you, one folder per draft in

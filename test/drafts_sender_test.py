@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Offline tests for lib/drafts_sender.py and `whosaid drafts send` (GitHub issue #250).
 
-Run: uv run --quiet --with websockets python test/drafts_sender_test.py
+Run: uv run --quiet --with "mcp[cli]>=2,<3" --with "websockets>=12" python test/drafts_sender_test.py
 
-Every case drives `drafts.send()` (lock, subprocess, the real sender script) against a fake CDP endpoint
-(http /json/version + a websockets server) that keeps a tiny compose-box state keyed on the /*op:NAME*/
-markers and records every Input.* call. Nothing here can reach a real Teams or the real outbox: setUp
-points WHOSAID_DRAFTS_DIR at a temp dir and every send passes the fake's port; both are asserted.
+Send cases drive the real sender subprocess against a fake CDP endpoint (HTTP /json/version and a
+WebSocket server). The fake keeps compose-box state keyed on /*op:NAME*/ markers and records every
+Input.* call. Tests point WHOSAID_DRAFTS_DIR at a temp dir and all sends target local fake endpoints.
 """
 
+import hashlib
 import http.server
 import json
 import os
@@ -25,6 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 import drafts  # noqa: E402
 import drafts_sender as dsend  # noqa: E402
+from mcp_gateway_test import Server, payload  # noqa: E402
 
 SENDER = str(ROOT / "lib" / "drafts_sender.py")
 REAL_OUTBOX = Path("~/.drafts").expanduser().resolve()
@@ -35,6 +36,7 @@ os.environ.pop(dsend.SWITCH, None)
 
 OP_RE = re.compile(r"^/\*op:(\w+)\*//\*args:(.*?)\*/")
 TID = "19:abc123def@thread.v2"
+OTHER_TID = "19:other-fixture@thread.v2"
 SEND_XY = (900, 900)
 MD = "see [the doc](https://example.com/d) for the **two** records.\n\n- one\n- two\n"
 # what Teams shows in the compose box once the stager typed MD with the mention: innerText, not markdown
@@ -208,6 +210,9 @@ class SendBase(unittest.TestCase):
     def send(self, fake, did, by="Test Approver", words="yes send it", decision="D-1", **kw) -> dict:
         port = fake.port if fake else 9
         self.assertNotIn(port, (9222, 9333))
+        m = drafts.load(did)
+        kw.setdefault("expect_hash", drafts.content_hash(m))
+        kw.setdefault("expect_thread_id", m.get("thread_id"))
         return drafts.send(did, approved_by=by, approval_words=words, decision_id=decision, cdp_port=port, **kw)
 
     def log(self) -> list[dict]:
@@ -440,6 +445,7 @@ class Refusals(SendBase):
                  "s.SenderCDP.press = boom\n"
                  "sys.exit(s.main(sys.argv[2:]))",
                  str(ROOT / "lib"), did, "--approved-by", "a", "--approval-words", "send it", "--decision-id", "D-9",
+                 "--expect-hash", drafts.content_hash(drafts.load(did)), "--expect-thread-id", TID,
                  "--cdp-port", str(f.port)],
                 capture_output=True, text=True, timeout=30,
                 env={**os.environ, "TEAMS_OUTBOX_LOCK": str(self.root)})
@@ -530,8 +536,8 @@ class Sends(SendBase):
         did = self.staged()
         h = drafts.content_hash(drafts.load(did))
         good = self.root / "ok.json"
-        good.write_text(json.dumps({"id": did, "hash": h, "words": "send it", "by": "Test Approver", "decision_id": "D-5",
-                                    "at": "2026-12-01T00:00:00Z", "approval": "extra field from the kit"}))
+        good.write_text(json.dumps({"id": did, "hash": h, "threadId": TID,
+                                    "words": "send it", "by": "Test Approver", "decision_id": "D-5"}))
         bad_hash = self.root / "bad.json"
         bad_hash.write_text(json.dumps({"id": did, "hash": "f" * 16, "words": "w", "by": "b", "decision_id": "D-6"}))
         bad_id = self.root / "badid.json"
@@ -552,7 +558,9 @@ class Sends(SendBase):
         did = self.staged()
         f = self.fake()
         r = subprocess.run([sys.executable, str(ROOT / "lib" / "drafts.py"), "send", did, "--approved-by", "S",
-                            "--approval-words", "send it", "--decision-id", "D-11", "--cdp-port", str(f.port),
+                            "--approval-words", "send it", "--decision-id", "D-11",
+                            "--expect-hash", drafts.content_hash(drafts.load(did)), "--expect-thread-id", TID,
+                            "--cdp-port", str(f.port),
                             "--dry-run"], capture_output=True, text=True, timeout=60, env=dict(os.environ))
         self.assertEqual(r.returncode, 0, r.stderr)
         out = json.loads(r.stdout.strip().splitlines()[-1])
@@ -566,6 +574,132 @@ class Sends(SendBase):
         self.assertEqual(s["staged_hash"], s["content_hash"])
         self.assertEqual(s["thread_id"], TID)
         self.assertTrue(s["staged_at"])
+
+
+class ApprovalBinding(SendBase):
+    def cli(self, did, fake, approved_hash=None, approved_thread=None, receipt=None):
+        env = {**os.environ, "WHOSAID_PYTHON": sys.executable}
+        argv = [str(ROOT / "whosaid"), "drafts", "send", did, "--cdp-port", str(fake.port)]
+        if receipt:
+            argv += ["--approval-file", str(receipt)]
+        else:
+            argv += ["--approved-by", "Fixture Operator", "--approval-words", "send it",
+                     "--decision-id", f"fixture-{did}", "--expect-hash", approved_hash]
+            if approved_thread is not None:
+                argv += ["--expect-thread-id", approved_thread]
+        result = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=30)
+        out = json.loads(result.stdout)
+        self.assertEqual(result.returncode, out["exit"], result.stderr)
+        return out
+
+    def mcp(self, did, fake, approved_hash, approved_thread):
+        env = {**os.environ, "WHOSAID_WORKSPACE": str(self.root), "WHOSAID_CDP_PORT": str(fake.port)}
+        args = {"id": did, "approved_by": "Fixture Operator", "approval_words": "send it",
+                "decision_id": f"fixture-{did}", "expect_hash": approved_hash}
+        if approved_thread is not None:
+            args["expect_thread_id"] = approved_thread
+        server = Server(env, "full")
+        try:
+            return payload(server.call("whosaid_draft_send", args))
+        finally:
+            server.close()
+            server.p.stdin.close()
+            server.p.stdout.close()
+
+    def check_cases(self, dispatch):
+        for scenario, refusal in (
+            ("unchanged", None),
+            ("changed_chat", "thread changed"),
+            ("changed_content", "content changed"),
+            ("changed_during_send", "thread changed"),
+            ("browser_chat_changed_during_send", "no longer matches the approved chat"),
+            ("old_approval", "approval needs the exact Teams thread id"),
+        ):
+            with self.subTest(scenario=scenario):
+                did = self.staged(to=f"Fixture Chat {scenario}")
+                approved_hash = drafts.content_hash(drafts.load(did))
+                fake = self.fake(tid=OTHER_TID if scenario == "changed_chat" else TID)
+                if scenario == "changed_chat":
+                    drafts.write(did, thread_id=OTHER_TID, force=True)
+                    self.assertEqual(drafts.content_hash(drafts.load(did)), approved_hash)
+                if scenario == "changed_content":
+                    drafts.write(did, text=MD + "\nA fresh line.", force=True)
+                    drafts.verify(did, voice="off", reason="test")
+                    m = drafts.load(did)
+                    m["status"], m["staged_hash"] = "staged", drafts.content_hash(m)
+                    drafts.save(m)
+                    self.assertEqual(drafts.state(m), "staged")
+                    self.assertNotEqual(m["staged_hash"], approved_hash)
+                if scenario in ("changed_during_send", "browser_chat_changed_during_send"):
+                    original = fake.evaluate
+
+                    def change_at_hit(expr, session):
+                        if expr.startswith("/*op:send_hit*/"):
+                            if scenario == "changed_during_send":
+                                drafts.write(did, thread_id=OTHER_TID, force=True)
+                            else:
+                                fake.tid = OTHER_TID
+                        return original(expr, session)
+
+                    fake.evaluate = change_at_hit
+                out = dispatch(did, fake, approved_hash, None if scenario == "old_approval" else TID)
+                if refusal:
+                    self.assertEqual((out["exit"], out["ok"], out["sent"]), (1, False, False), out)
+                    self.assertIn(refusal, out["error"])
+                    self.assertIn("fresh approval", out["error"])
+                    self.assertEqual(drafts.send_log(did), [])
+                    fake.no_input(self)
+                    self.assertEqual(fake.sent, 0)
+                    if "during_send" in scenario:
+                        self.assertTrue(any("/*op:send_hit*/" in args.get("expression", "")
+                                            for _, args in fake.calls))
+                    else:
+                        self.assertFalse(fake.calls)
+                else:
+                    self.assertEqual((out["exit"], out["ok"], out["sent"]), (0, True, True), out)
+                    self.assertEqual(out["thread_id"], TID)
+                    fake.one_press(self)
+                    self.assertEqual(drafts.send_log(did)[0]["approval"]["threadId"], TID)
+                print(f"{dispatch.__name__} {scenario}: {out['result']}, sends={fake.sent}")
+
+    def test_cli_approval_binding(self):
+        self.check_cases(self.cli)
+
+    def test_mcp_approval_binding(self):
+        self.check_cases(self.mcp)
+
+    def test_cli_snapshot_receipt_checks_payload(self):
+        did = self.staged()
+        fake = self.fake()
+        m = drafts.load(did)
+        h = drafts.content_hash(m)
+        receipt = self.root / "approval.json"
+        approved = {"id": did, "hash": h, "adapterHash": h, "threadId": TID, "words": "send it",
+                    "by": "Fixture Operator", "decision_id": "fixture-decision", "app": "teams",
+                    "destination": m["to"], "bodyHash": hashlib.sha256(MD.encode()).hexdigest(),
+                    "mentions": m["mentions"], "attachments": [
+                        {"name": self.page.name, "hash": hashlib.sha256(self.page.read_bytes()).hexdigest()}]}
+        for field, value in (("app", "other"), ("destination", "Other Fixture"), ("bodyHash", "a" * 64),
+                             ("attachments", []), ("mentions", [])):
+            with self.subTest(field=field):
+                receipt.write_text(json.dumps({**approved, field: value}))
+                out = self.cli(did, fake, receipt=receipt)
+                self.assertEqual((out["exit"], out["ok"], out["sent"]), (1, False, False), out)
+                self.assertIn("fresh approval", out["error"])
+                self.assertFalse(fake.calls)
+                self.assertFalse(self.log())
+                print(f"cli receipt {field} mismatch: {out['result']}, sends={fake.sent}")
+        receipt.write_text(json.dumps({k: v for k, v in approved.items() if k != "threadId"}))
+        out = self.cli(did, fake, receipt=receipt)
+        self.assertEqual((out["exit"], out["sent"], fake.sent), (1, False, 0), out)
+        self.assertIn("fresh approval", out["error"])
+        self.assertFalse(fake.calls)
+        print(f"cli receipt old approval: {out['result']}, sends={fake.sent}")
+        receipt.write_text(json.dumps(approved))
+        out = self.cli(did, fake, receipt=receipt)
+        self.assertEqual((out["exit"], out["sent"]), (0, True), out)
+        fake.one_press(self)
+        print(f"cli receipt unchanged: {out['result']}, sends={fake.sent}")
 
 
 class ChokePoint(unittest.TestCase):

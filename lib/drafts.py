@@ -17,8 +17,9 @@ when the user stages them.
     whosaid drafts stakeholders [WS] --topic T [--topic T2] [--repo DIR --path P ...] [--json]
     whosaid drafts stale-check [WS] [ID] [--json]         new statements since each draft was verified
     whosaid drafts stage ID|--all [--dry-run] [--tab TARGET] [--ws WS] [--force]
-    whosaid drafts send ID (--approved-by NAME --approval-words "..." --decision-id DID | --approval-file F)
-                       [--expect-hash H] [--dry-run] [--tab TARGET]
+    whosaid drafts send ID (--approved-by NAME --approval-words "..." --decision-id DID
+                         --expect-hash H --expect-thread-id TID | --approval-file F)
+                       [--dry-run] [--tab TARGET]
                                                           off unless WHOSAID_DRAFTS_SEND=1: press Send once on a
                                                           staged draft, with an approval record (#250)
     whosaid drafts merge INTO FROM [FROM ...] [--text-file F] [--dry-run] [--force]   fold rival drafts into one
@@ -3403,7 +3404,7 @@ def send_log(draft_id: str | None = None) -> list[dict]:
 def send(draft_id: str, approved_by: str | None = None, approval_words: str | None = None,
          decision_id: str | None = None, approval_file: str | None = None, expect_hash: str | None = None,
          dry_run: bool = False, tab: str | None = None, cdp_port: int | None = None,
-         ws: str | os.PathLike | None = None) -> dict:
+         ws: str | os.PathLike | None = None, *, expect_thread_id: str | None = None) -> dict:
     """Press Send once on a staged draft, under the outbox lock, with an approval record. Off unless
     WHOSAID_DRAFTS_SEND=1. Every refusal (and every check) is the sender's (drafts_sender.py); this runs
     it and returns its JSON result plus {exit}. Exit 0 sent or dry run passed, 3 pressed but unconfirmed,
@@ -3414,7 +3415,8 @@ def send(draft_id: str, approved_by: str | None = None, approval_words: str | No
     argv = [draft_id]
     for flag, v in (("--approved-by", approved_by), ("--approval-words", approval_words),
                     ("--decision-id", decision_id), ("--approval-file", approval_file),
-                    ("--expect-hash", expect_hash), ("--tab", tab), ("--ws", str(ws) if ws else None),
+                    ("--expect-hash", expect_hash), ("--expect-thread-id", expect_thread_id),
+                    ("--tab", tab), ("--ws", str(ws) if ws else None),
                     ("--cdp-port", str(cdp_port) if cdp_port else None)):
         if v not in (None, ""):
             argv += [flag, v]
@@ -3807,8 +3809,9 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--approved-by", help="who approved this send")
     a.add_argument("--approval-words", help="their words, quoted")
     a.add_argument("--decision-id", help="the decision that approved it (one decision, one draft)")
-    a.add_argument("--approval-file", help="JSON {id, hash, words, by, decision_id, ...} instead of the three flags")
-    a.add_argument("--expect-hash", help="refuse unless the draft's content hash is this")
+    a.add_argument("--approval-file", help="JSON {id, hash, threadId, words, by, decision_id} instead of approval flags")
+    a.add_argument("--expect-hash", help="approved content hash (required without --approval-file)")
+    a.add_argument("--expect-thread-id", help="approved Teams thread id (required without --approval-file)")
     a.add_argument("--dry-run", action="store_true", help="every check, no input dispatched, nothing logged")
     a.add_argument("--tab")
     a.add_argument("--cdp-port", type=int)
@@ -4009,7 +4012,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{r['id']}: {r['note']}. {r['stager']}")
         elif c == "send":
             r = send(args.id, args.approved_by, args.approval_words, args.decision_id, args.approval_file,
-                     args.expect_hash, args.dry_run, args.tab, args.cdp_port, args.ws)
+                     args.expect_hash, args.dry_run, args.tab, args.cdp_port, args.ws,
+                     expect_thread_id=args.expect_thread_id)
             if r.get("error"):
                 print(f"send: {r['error']}", file=sys.stderr)
             print(json.dumps(r))

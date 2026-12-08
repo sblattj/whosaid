@@ -506,10 +506,12 @@ whosaid drafts html                             # review page of every open draf
 - **Sending, explicitly and once (#250).** Off by default: `whosaid drafts send` and the MCP tool
   `whosaid_draft_send` refuse unless `WHOSAID_DRAFTS_SEND=1` is set where they run. It is a separate
   module (`lib/drafts_sender.py`); the stager's never-send guarantees are untouched. With the switch
-  on, `drafts send ID --approved-by NAME --approval-words "..." --decision-id DID` (or
-  `--approval-file F`, JSON `{id, hash, words, by, decision_id}`) presses Send once, and refuses,
+  on, `drafts send ID --approved-by NAME --approval-words "..." --decision-id DID --expect-hash H --expect-thread-id TID`
+  (or `--approval-file F`, JSON `{id, hash, threadId, words, by, decision_id}`) presses Send once, and refuses,
   with nothing pressed, unless all of these hold: the draft is staged with its current verified
-  content and passes the gate; the approval record is complete (all three fields non-blank), its words
+  content and passes the gate; the approval record has the exact content hash and Teams thread ID shown
+  with the approved draft (`content_hash` and `thread_id` from `whosaid drafts show ID --json`), and the
+  approver, words and decision ID are non-blank. The words
   plainly say send (a bare option letter, a yes, or a hedged or negated phrase like "don't send" or
   "send if it looks fine" is refused), and its
   decision id hasn't approved another draft; the draft never had a send attempt; its recorded thread
@@ -522,7 +524,11 @@ whosaid drafts html                             # review page of every open draf
   and the message to show up as yours, logs `sent` (exit 0) or `unconfirmed` (exit 3: check the
   chat) and marks the draft sent. A draft whose attempt line exists is never sent again, even after a
   crash. `--dry-run` runs every check, presses nothing and logs nothing. The last stdout line is
-  JSON `{ok, result, sent, id, chat, thread_id, hash, approval, mid, exit}`.
+  JSON `{ok, result, sent, id, chat, thread_id, hash, approval, mid, exit}`. A missing or changed
+  approved hash or thread asks for fresh approval and returns `sent: false` without pressing Send.
+  A snapshot receipt additionally binds `app: "teams"`, `destination`, `bodyHash` (SHA-256 of
+  the UTF-8 draft text), ordered `attachments` (each with `name` and SHA-256 `hash`), and
+  `mentions` when supplied.
 - **Correcting a message you already sent (#209).** A draft marked sent keeps the id of the
   message it went out as. Write the corrected message (`drafts text`, plus `drafts claims` for
   anything new, such as a link), `drafts verify` it like any draft, then `drafts stage <id> --edit`
@@ -697,7 +703,7 @@ turns) and `recap` (the per-point turns, also on `ok=false`); `whosaid_drafts(ac
 `whosaid_draft_stage` stages (and with `edit=true` loads a correction into Teams' Edit box);
 `whosaid_draft_send` (off unless the server runs with `WHOSAID_DRAFTS_SEND=1`) presses Send once on
 a staged draft, only with the user's approval record (`approved_by`, `approval_words`,
-`decision_id`, all required).
+`decision_id`, `expect_hash`, `expect_thread_id`, all required to send).
 
 ### Enroll from an existing recording
 
