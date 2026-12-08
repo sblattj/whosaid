@@ -54,7 +54,7 @@ def log_file(rows) -> bytes:
     return struct.pack("<IHB", 0, len(batch), 1) + batch
 
 
-def table_file(names) -> bytes:
+def table_file(names, per_block=99) -> bytes:
     def block(entries):
         body, restarts = b"", []
         for k, v in entries:
@@ -64,7 +64,8 @@ def table_file(names) -> bytes:
 
     out, index = b"", []
     later = (b"\x00\x01\x00\x00\x05" + struct.pack("<Q", 9 << 8 | 1), b"x")
-    for entries in ([(name_key(n) + struct.pack("<Q", 5 << 8 | 1), b"\x01") for n in sorted(names)], [later]):
+    rows = [(name_key(n) + struct.pack("<Q", 5 << 8 | 1), b"\x01") for n in sorted(names)]
+    for entries in [*(rows[i:i + per_block] for i in range(0, len(rows), per_block)), [later]]:
         b = block(entries)
         index.append((entries[-1][0], varint(len(out)) + varint(len(b))))
         out += b + b"\0" * 5
@@ -202,6 +203,33 @@ class Order(Base):
         calls.clear()
         with patch.object(ca, "_read_names", busy(99)), self.assertRaises(ca.Unreadable):
             ca.read_teams()
+
+    def test_a_log_that_changes_size_during_the_read(self):
+        one, two = log_file([(db(U1), 1)]), log_file([(db(U2), 1)])
+        log = self.store() / "000007.log"
+        real = os.fstat
+
+        def then(data):
+            def fstat(fd):
+                st = real(fd)
+                log.write_bytes(data)  # right after its size was taken
+                return st
+            return patch.object(ca.os, "fstat", fstat)
+        log.write_bytes(one + two)
+        self.assertEqual(sorted(ca._read_names([log])), sorted([db(U1), db(U2)]))  # control
+        with then(one), self.assertRaisesRegex(ca.Unreadable, "shorter"):
+            ca._read_names([log])
+        log.write_bytes(one)
+        with then(one + two):
+            self.assertEqual(ca._read_names([log]), [db(U1)])  # as it was at the start
+        self.assertEqual(len(ca._read_names([log])), 2)
+
+    def test_a_second_account_in_a_later_block_of_the_table(self):
+        s = self.store([db(U1)])
+        self.assertEqual(ca.read_teams()["accounts"], [A1])
+        for per_block in (1, 2):
+            (s / "000005.ldb").write_bytes(table_file([db(U1, "a-manager"), db(U1), db(U2)], per_block))
+            self.assertEqual(ca.read_teams()["accounts"], [A1, A2])
 
     def test_every_profile_and_every_store_is_read(self):
         os.environ.pop("WHOSAID_TEAMS_CACHE")
