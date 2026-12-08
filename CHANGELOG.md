@@ -6,6 +6,13 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.60.1] - 2026-12-07
+
+### Fixed
+- Bind Teams draft send approvals to the staged chat, thread and content (#266, #267). Existing `drafts send` and `whosaid_draft_send` callers must now pass the hash and thread ID. Use `--expect-hash` and `--expect-thread-id` on the CLI with values from `whosaid drafts show ID --json`. Approval files require `hash` and `threadId`. For drafts with more than one mention, pass the staged mention list in order with `--expect-mentions`, the MCP argument `expect_mentions`, or the approval file field `mentions`. Approval words must match one of the exact forms in the README. Old-style calls are refused before Send is pressed.
+- Allow at most one press per approval, even if the parent process dies. The send log refuses ambiguous damage and provides repair steps. If Send may have been pressed but delivery cannot be confirmed, the CLI reports an unconfirmed outcome and exits 3 (#267).
+- Check the compose box for unexpected formatting, attachments, cards and other content. Normal editor controls, links and fenced code blocks are supported. Attachment selections must match staged filenames and counts. File contents in the compose box are not compared. If Teams keeps a file selected from an earlier send, the next text-only draft can be refused before Send is pressed (#267, #268).
+
 ## [1.60.0] - 2026-12-03
 
 ### Added
