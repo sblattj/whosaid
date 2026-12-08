@@ -281,23 +281,36 @@ class SendAgainstFixtureDom(FixtureSendCase):
                 self.assertEqual(result.get("result"), "dry-run", result)
         self.check_unstaged_markup(f"{attach}.firstElementChild.style.clip='auto'")
 
-    def select_fixture_file(self):
+    def select_fixture_files(self, *groups):
         self.edit_fixture(
             "const button=document.querySelector('[data-tid=sendMessageCommands-FilePicker]');"
-            "button.innerHTML='<input type=\"file\" style=\"opacity:0\">';"
-            "Object.defineProperty(button.firstElementChild,'files',"
-            "{value:[new File(['fixture video'],'demo.mp4')]})"
+            "button.replaceChildren();"
+            f"for(const names of {json.dumps(groups)}){{"
+            "const input=button.appendChild(document.createElement('input'));"
+            "input.type='file';input.multiple=true;input.style.opacity='0';"
+            "if(names.length)Object.defineProperty(input,'files',"
+            "{value:names.map(name=>new File(['fixture video'],name))});}"
         )
 
     def test_hidden_input_with_selected_file_refuses_without_staged_attachment(self):
-        self.select_fixture_file()
+        self.select_fixture_files(["demo.mp4"])
         self.check_unstaged_markup("")
 
     def test_hidden_input_with_selected_file_passes_with_staged_attachment(self):
         self.stage_fixture_attachment("demo.mp4")
-        self.select_fixture_file()
+        self.select_fixture_files([])
+        self.assertEqual(self.send(dry_run=True).get("result"), "dry-run")
+        self.select_fixture_files(["demo.mp4"])
         self.remove_file_well_after_press()
         self.assert_confirmed_send()
+
+    def test_hidden_inputs_cannot_select_unstaged_or_extra_files(self):
+        self.stage_fixture_attachment("demo.mp4")
+        for groups in ((["other.mp4"],), (["demo.mp4", "other.mp4"],),
+                       (["demo.mp4", "demo.mp4"],), (["demo.mp4"], ["demo.mp4"])):
+            with self.subTest(groups=groups):
+                self.select_fixture_files(*groups)
+                self.check_unstaged_markup("", dry_run=True)
 
     def test_formatting_button_icon_font_passes_but_text_refuses(self):
         self.edit_fixture(
@@ -323,11 +336,11 @@ class SendAgainstFixtureDom(FixtureSendCase):
     def test_outside_refusal_uses_generic_tag_for_unknown_namespace_element(self):
         self.edit_fixture(
             "const node=document.createElementNS('urn:fixture','fixtureName');"
-            "node.setAttribute('role','group');ed.after(node)"
+            "node.setAttribute('role','img');ed.after(node)"
         )
         result = self.send()
         self.assertEqual((result["exit"], result["sent"], self.inputs()), (1, False, []), result)
-        self.assertIn("content outside the editor (tag element, role group)", result["error"])
+        self.assertIn("content outside the editor (tag element, role img)", result["error"])
         self.assertNotIn("fixtureName", result["error"])
 
     def test_toolbar_button_with_content_refuses(self):

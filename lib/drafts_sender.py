@@ -69,6 +69,7 @@ import time
 import unicodedata
 import urllib.request
 import uuid
+from collections import Counter
 from contextlib import contextmanager
 from html.parser import HTMLParser
 from pathlib import Path
@@ -141,13 +142,22 @@ JS_COMPOSE_STATE = (
     };
     const blank = n => n.nodeType === Node.COMMENT_NODE ||
       (n.nodeType === Node.TEXT_NODE && !n.textContent.trim());
-    const hiddenFile = n => {
+    // A selection can be present before its chip appears. Count it across all controls.
+    const attachmentCounts=new Map(A.attachmentCounts);
+    const allowedFileInput = n => {
       if (!n.matches('input[type="file" i]')) return false;
-      if (!A.hasAttachments && n.files?.length) return false;
       const css=getComputedStyle(n);
       const clipped=['absolute','fixed'].includes(css.position) && css.width==='1px' && css.height==='1px' &&
         /^rect\(0(?:px)?,\s*(?:0(?:px)?|1px),\s*(?:0(?:px)?|1px),\s*0(?:px)?\)$/.test(css.clip);
-      return css.opacity==='0' || clipped || ['hidden','collapse'].includes(css.visibility) || hiddenByDisplay(n);
+      if (!(css.opacity==='0' || clipped || ['hidden','collapse'].includes(css.visibility) || hiddenByDisplay(n))) {
+        return false;
+      }
+      for (const file of n.files || []) {
+        const count=attachmentCounts.get(file.name);
+        if (!count) return false;
+        attachmentCounts.set(file.name,count-1);
+      }
+      return true;
     };
     function hiddenByDisplay(n) {
       for (let node=n; node; node=node.parentElement) {
@@ -176,7 +186,7 @@ JS_COMPOSE_STATE = (
       if (n.nodeType!==Node.ELEMENT_NODE) return n.parentElement;
       if (n.namespaceURI!==htmlNamespace && n.namespaceURI!==svgNamespace) return n;
       if (extra(n,icons,n.matches('svg'))) return n;
-      if (n.matches('input,select,textarea')) return labeled && !formatText && hiddenFile(n) ? null : n;
+      if (n.matches('input,select,textarea')) return labeled && !formatText && allowedFileInput(n) ? null : n;
       if (n.matches('img,image,iframe,frame,canvas,video,audio,embed,object,svg text,foreignObject,' +
           'script,style,template,a[href]') || n.localName.toLowerCase()==='feimage') return n;
       if (!labeled && !n.matches('span,svg,svg *')) return n;
@@ -763,7 +773,8 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
                 raise SendRefused("the Teams page is hidden; bring it to the front and send again "
                                   "(the sender never raises it)")
 
-            compose_state = ds.op("compose_state", JS_COMPOSE_STATE, hasAttachments=bool(want["pages"]))
+            attachment_counts = Counter(os.path.basename(path) for path in want["pages"])
+            compose_state = ds.op("compose_state", JS_COMPOSE_STATE, attachmentCounts=list(attachment_counts.items()))
 
             async def diff() -> list[str]:
                 box = await c.ev(compose_state)
