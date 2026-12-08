@@ -99,31 +99,48 @@ MARKUP_TAGS = {"b": "strong", "strong": "strong", "i": "em", "em": "em", "code":
 JS_COMPOSE_STATE = (
     _FOOT + f"const e=ED();if(!e)return null;const ms={json.dumps(ds.MENTION_SEL)}, tags={json.dumps(MARKUP_TAGS)};"
     + f"const chips={json.dumps(ds.CHIP_SEL)}, controls={json.dumps(ds.ATTACH_SEL + ',' + ds.SEND_GUARD)};"
-    + """
+    + f"const remove={json.dumps(ds.CHIP_REMOVE_SEL)};"
+    + r"""
     const nodes=[...e.querySelectorAll('*')], ments=nodes.filter(n=>n.matches(ms));
     const neutral=new Set(['p','div','span','br','a']), markup=[], unexpected=[];
     const editorClasses={span:'ck-list-bogus-paragraph',a:'ck-link_selected',p:'ck-placeholder'};
     const footer=FOOT();
-    const payload='[contenteditable],[role="textbox"],[role="combobox"],' +
+    const payload='[contenteditable],' +
+      ['textbox','searchbox','combobox','listbox','checkbox','radio','slider','spinbutton','switch','img']
+        .map(role=>`[role~="${role}" i]`).join(',') + ',' +
       '[data-tid*="subject" i],[data-tid*="card" i],[data-tid*="reply" i]';
+    const removes = n => n.matches(remove) ||
+      (n.matches('button,[role~="button" i]') &&
+        [n.getAttribute('aria-label'),n.title].some(label=>/^\s*remove\b/i.test(label||'')));
+    const emptyGenerated = new Set(['','none','normal','""',"''"]);
+    const extra = n => {
+      if (n.shadowRoot || n.matches(payload) || removes(n)) return true;
+      const image=getComputedStyle(n).backgroundImage;
+      return (!!image && image!=='none') || ['::before','::after'].some(
+        pseudo=>!emptyGenerated.has(getComputedStyle(n,pseudo).content||''));
+    };
     const blank = n => n.nodeType === Node.COMMENT_NODE ||
       (n.nodeType === Node.TEXT_NODE && !n.textContent.trim());
-    const buttonDecoration = n => blank(n) || (n.nodeType === Node.ELEMENT_NODE &&
-      n.matches('span,svg,g,path,circle,ellipse,line,polygon,polyline,rect') && !n.matches(payload) &&
-      [...n.childNodes].every(buttonDecoration));
+    const buttonDecoration = (n, labeled) => blank(n) || (labeled && n.nodeType===Node.TEXT_NODE) ||
+      (n.nodeType===Node.ELEMENT_NODE &&
+        n.matches('span,svg,g,path,circle,ellipse,line,polygon,polyline,rect') && !extra(n) &&
+        [...n.childNodes].every(child=>buttonDecoration(child,labeled)));
     // Inspect layout containers even beside the compose root. A toolbar can also hold draft content.
     const outside = n => {
       if (n === e || blank(n)) return false;
       if (n.nodeType !== Node.ELEMENT_NODE) return true;
-      if (n.matches(chips)) return false;
-      if (n.matches(payload)) return true;
-      if (n.matches('button') && (n.matches(controls) || [...n.childNodes].every(buttonDecoration))) return false;
+      if (n.matches(chips)) return removes(n);
+      if (extra(n)) return true;
+      if (n.matches('button')) {
+        const labeled=n.matches(controls);
+        return ![...n.childNodes].every(child=>buttonDecoration(child,labeled));
+      }
       if (n.matches('div,span,section,form')) {
         return [...n.childNodes].some(outside);
       }
       return true;
     };
-    const outsideContent=!footer || [...footer.childNodes].some(outside);
+    const outsideContent=!footer || extra(footer) || [...footer.childNodes].some(outside);
     if(outsideContent){
       unexpected.push('content outside the editor');
     }
@@ -134,7 +151,9 @@ JS_COMPOSE_STATE = (
       }
       if(n.getAttribute('style')?.trim())unexpected.push('styled '+tag);
       if(n===e)continue;
-      if([...n.classList].some(name=>name!==editorClasses[tag] && !(n===mention && name==='mention'))){
+      const codeLanguage=tag==='code' && n.parentElement.localName==='pre' &&
+        n.classList.length===1 && /^language-.+$/.test(n.classList[0]);
+      if(!codeLanguage && [...n.classList].some(name=>name!==editorClasses[tag] && !(n===mention && name==='mention'))){
         unexpected.push('class on '+tag);
       }
       if(!mention && neutral.has(tag) && tag!=='a'){

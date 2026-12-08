@@ -36,7 +36,12 @@ CKEDITOR = json.loads((HERE / "fixtures" / "stager-edit-dom" / "ckeditor-output.
 CLAIMS = [{"key": "a", "text": "the hosts are in the runbook", "kind": "code", "verdict": "confirmed",
            "evidence": "docs/runbook.md:3"}]
 STAKE = [{"name": "Ann Lee", "speaker": "Ann_Lee", "why": "owns staging", "searched": ["staging hosts"]}]
-POSTS = ("(()=>{const s=document.querySelector('[data-tid=\"sendMessageCommands-send\"]');"
+POSTS = ("(()=>{"
+         # jsdom lacks computed pseudo-element styles. Feed fixture values through the CSSOM read.
+         "const computed=window.getComputedStyle.bind(window);"
+         "window.getComputedStyle=(n,pseudo)=>pseudo ? "
+         "{content:n.getAttribute('data-fixture-'+pseudo.slice(2))||'none'} : computed(n);"
+         "const s=document.querySelector('[data-tid=\"sendMessageCommands-send\"]');"
          "s.addEventListener('click',()=>{const ed=document.querySelector('#compose [data-tid=\"ckeditor\"]');"
          "const it=document.createElement('div');it.setAttribute('data-tid','chat-pane-item');"
          "it.innerHTML='<div class=\"fui-ChatMyMessage\"><div data-tid=\"chat-pane-message\"></div></div>';"
@@ -159,9 +164,9 @@ class SendAgainstFixtureDom(FixtureSendCase):
         self.assertNotEqual(r.get("result"), "dry-run", r)
         self.assertEqual(self.inputs(), [])
 
-    def check_unstaged_markup(self, edit):
+    def check_unstaged_markup(self, edit, **send_options):
         self.edit_fixture(edit)
-        r = self.send()
+        r = self.send(**send_options)
         self.assertEqual((r["exit"], r["sent"]), (1, False), r)
         self.assertIn("unexpected elements or formatting", r["error"])
         self.assertEqual(self.inputs(), [])
@@ -251,8 +256,32 @@ class SendAgainstFixtureDom(FixtureSendCase):
 
     def test_file_inside_button_refuses(self):
         self.check_unstaged_markup(
-            "ed.insertAdjacentHTML('afterend', '<button><img src=\"fixture.png\"></button>')"
+            "document.querySelector('[data-tid=sendMessageCommands-FilePicker]')"
+            ".appendChild(document.createElement('img'))"
         )
+
+    def test_outside_content_without_dom_text_refuses(self):
+        cases = {
+            "background image": '<div style="background-image:url(fixture.png)"></div>',
+            "before text": '<div data-fixture-before="&quot;Fixture note&quot;"></div>',
+            "after text on button icon": '<button><span data-fixture-after="&quot;Fixture note&quot;"></span></button>',
+            "image role": '<div role="img" aria-label="Fixture image"></div>',
+            "field role": '<div role="searchbox"></div>',
+            "remove label": '<div role="group" aria-label="fixture.pdf"><button aria-label="Remove attachment">'
+                            '<svg><path></path></svg></button></div>',
+            "remove data-tid counted as a chip": '<button data-tid="remove-attachment"></button>',
+            "open shadow root": '<button><span data-shadow-fixture></span></button>',
+        }
+        for name, html in cases.items():
+            with self.subTest(name=name):
+                self.edit_fixture("const box=document.createElement('div');box.dataset.fixturePayload='';"
+                                  f"box.innerHTML={json.dumps(html)};ed.after(box);"
+                                  "box.querySelector('[data-shadow-fixture]')?.attachShadow({mode:'open'});")
+                try:
+                    self.check_unstaged_markup("", dry_run=True)
+                finally:
+                    self.edit_fixture("document.querySelector('[data-fixture-payload]').remove()")
+        self.assert_confirmed_send()
 
     def test_subject_outside_editor_refuses(self):
         self.check_unstaged_markup(
@@ -279,6 +308,30 @@ class SelectedLinkAgainstFixtureDom(FixtureSendCase):
 
     def test_ckeditor_selected_link_at_end(self):
         self.replace_editor_fragment("p", "link_at_end")
+        self.assert_confirmed_send()
+
+
+class FencedCodeAgainstFixtureDom(FixtureSendCase):
+    text = "Example with a code block and `inline` code.\n\n```\nrun example\n```\n"
+    mentions = ()
+
+    def test_ckeditor_language_class_passes_only_on_fenced_code(self):
+        for edit in ("ed.querySelector('p code').className='language-plaintext'",
+                     "ed.querySelector('pre').className='language-plaintext'",
+                     "ed.querySelector('pre code').className='language-plaintext language-extra'",
+                     "ed.querySelector('pre code').className='language-plaintext fixture-highlight'"):
+            with self.subTest(edit=edit):
+                try:
+                    r = self.send(dry_run=True)
+                    self.assertEqual(r.get("result"), "dry-run", r)
+                    self.edit_fixture(edit)
+                    r = self.send()
+                    self.assertEqual((r["exit"], r["sent"]), (1, False), r)
+                    self.assertIn("unexpected elements or formatting", r["error"])
+                    self.assertEqual(self.inputs(), [])
+                finally:
+                    self.edit_fixture("ed.querySelectorAll('pre,code').forEach(n=>n.removeAttribute('class'))")
+        self.edit_fixture("ed.querySelector('pre code').className='language-plaintext'")
         self.assert_confirmed_send()
 
 
