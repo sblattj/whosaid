@@ -327,8 +327,20 @@ class Limits(Base):
             self.assertLess(time.monotonic() - t0, 5)
         self.assertEqual(ca.run_limited([sys.executable, "-c", "print('ok')"], 10), "ok\n")  # control
 
+    def test_a_step_never_reads_the_callers_stdin(self):
+        r, w = os.pipe()
+        os.write(w, b"typed")
+        saved = os.dup(0)
+        os.dup2(r, 0)
+        try:
+            self.assertEqual(ca.run_limited(["head", "-c", "5"], 10), "")
+        finally:
+            os.dup2(saved, 0)
+            for fd in (r, w, saved):
+                os.close(fd)
+
     def test_nothing_is_written_and_a_big_store_is_not_read(self):
-        s = self.store([db(U1)], log=[(db(U1), 1)])
+        s = self.store([db(U1)], log=[(db(U1), 1)] * 20)  # the log is bigger than the table
         tmp = self.d / "tmp"
         tmp.mkdir()
         tmp.chmod(0o500)  # a copy made here would fail
@@ -336,10 +348,12 @@ class Limits(Base):
         with patch.dict(os.environ, {"TMPDIR": str(tmp)}):
             self.assertEqual(ca.resolve(TEAMS), (A1, "teams"))
         self.assertEqual(before, {p: (p.stat().st_size, p.stat().st_mtime_ns) for p in s.iterdir()})
-        with open(s / "000007.log", "ab") as f:
-            f.truncate(ca.MAX_BYTES + 1)
-        with patch.object(ca.time, "sleep"), self.assertRaises(ca.Unreadable):
-            ca.read_teams()
+        self.assertLessEqual(ca.MAX_BYTES, 64 << 20)
+        log = (s / "000007.log").stat().st_size
+        for limit in (log - 1, log + 10):  # the log alone is too big, then the table's blocks on top of it
+            with patch.object(ca, "MAX_BYTES", limit), patch.object(ca.time, "sleep"), self.assertRaises(ca.Unreadable):
+                ca.read_teams()
+        self.assertEqual(ca.read_teams()["accounts"], [A1])
 
     def test_for_capture_never_raises_and_never_logs_the_value(self):
         lines = []
