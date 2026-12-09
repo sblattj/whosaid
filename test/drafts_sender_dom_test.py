@@ -141,6 +141,15 @@ class SendAgainstFixtureDom(FixtureSendCase):
         self.assertEqual([x["event"] for x in drafts.send_log()], ["attempt", "sent"])
         self.assertEqual(drafts.load(self.did)["status"], "sent")
 
+    def test_word_joiner_teams_puts_before_a_mention_still_sends(self):
+        # real Teams puts U+2060 (WORD JOINER) before the name inside the mention element; it renders as nothing
+        self.edit_fixture("const m=ed.querySelector('[itemtype*=Mention]'); m.textContent='\\u2060'+m.textContent")
+        self.assertEqual(self.f.ask({"eval": "document.querySelector('#compose [itemtype*=Mention]')"
+                                             ".textContent.charCodeAt(0)"})["value"], 0x2060)
+        r = self.send()
+        self.assertEqual(r.get("result"), "sent", r)
+        self.assertEqual(sum(p.get("type") == "mousePressed" for _, p in self.inputs()), 1)
+
     def test_one_changed_character_in_the_box_refuses(self):
         self.f.ask({"eval": "(()=>{const p=document.querySelector('#compose [data-tid=\"ckeditor\"] p');"
                             "p.firstChild.data=p.firstChild.data.replace('hosts','host');return true})()"})

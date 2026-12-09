@@ -283,6 +283,32 @@ class Refusals(SendBase):
         self.assertEqual(r["exit"], 0, r)
         f.no_input(self)
 
+    def test_word_joiner_teams_puts_before_a_mention_is_the_same(self):
+        # Teams puts U+2060 (WORD JOINER) before a mention's name, in the box text and in the mention element;
+        # it is invisible, so the box still holds the staged draft and the send goes through
+        did = self.staged()
+        f = self.fake(text="⁠" + BOX_TEXT, mentions=("@⁠Ann Lee",))
+        r = self.send(f, did)
+        self.assertEqual(r["exit"], 0, r)
+        f.one_press(self)
+
+    def test_word_joiner_does_not_hide_a_real_change(self):
+        did = self.staged()
+        f = self.fake(text="⁠" + BOX_TEXT.replace("two records", "two recordz"), mentions=("@⁠Ann Lee",))
+        r = self.send(f, did)
+        self.assertEqual(r["exit"], 1, r)
+        self.assertIn("text differs", r["error"])
+        self.assertNotIn("mentions differ", r["error"])
+        f.no_input(self)
+
+    def test_word_joiner_does_not_hide_a_wrong_mention(self):
+        did = self.staged()
+        f = self.fake(text="⁠" + BOX_TEXT, mentions=("@⁠Ann Leee",))
+        r = self.send(f, did)
+        self.assertEqual(r["exit"], 1, r)
+        self.assertIn("mentions differ", r["error"])
+        f.no_input(self)
+
     def test_extra_chip(self):
         did = self.staged()
         f = self.fake(chips=("page.html", "old.html"))

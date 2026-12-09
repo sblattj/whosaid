@@ -6,6 +6,9 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Fixed
+- `drafts send` no longer refuses every draft with an @mention: Teams puts an invisible U+2060 (WORD JOINER) before the name in the compose box, and the sender's compare now ignores it in the box text, the formatting and the mention names, like nbsp and the zero-width characters it already ignored. A real changed character or a wrong mention name still refuses.
+
 ## [1.61.0] - 2026-12-08
 
 ### Added

@@ -595,9 +595,19 @@ def _html_text(h: str) -> str:
     return htmllib.unescape(re.sub(r"<[^>]+>", "", h))
 
 
+# characters Teams' compose box carries that render as nothing: nbsp, zero-width space/non-joiner/joiner,
+# word joiner (Teams puts U+2060 before a mention's name) and BOM
+INVISIBLE = "\u00a0\u200b\u200c\u200d\u2060\ufeff"
+
+
 def squash(t: str) -> str:
-    """Whitespace aside: every whitespace character (and nbsp/zero-width) removed."""
-    return re.sub(r"[\s ​‌‍﻿]+", "", t or "")
+    """Whitespace aside: every whitespace character (and nbsp/zero-width/word joiner) removed."""
+    return re.sub(rf"[\s{INVISIBLE}]+", "", t or "")
+
+
+def mention_name(t: str) -> str:
+    """A mention's name as compared: invisible characters gone, whitespace runs one space, no leading @."""
+    return re.sub(r"\s+", " ", re.sub(f"[{INVISIBLE[1:]}]", "", t or "")).strip().lstrip("@").strip()
 
 
 class ComposeMarkup(HTMLParser):
@@ -662,8 +672,8 @@ def compare(want: dict, box: dict | None, chips: list[str] | None) -> list[str]:
                    f"(staged {a[max(0, i - 15):i + 15]!r}, box {b[max(0, i - 15):i + 15]!r})")
     if sorted(box.get("links") or []) != sorted(want["links"]):
         why.append(f"links differ: staged {sorted(want['links'])}, box {sorted(box.get('links') or [])}")
-    got_m = [re.sub(r"\s+", " ", x).strip().lstrip("@") for x in box.get("mentions") or []]
-    if got_m != [re.sub(r"\s+", " ", x).strip() for x in want["mentions"]]:
+    got_m = [mention_name(x) for x in box.get("mentions") or []]
+    if got_m != [mention_name(x) for x in want["mentions"]]:
         why.append(f"mentions differ: staged {want['mentions']}, box {got_m}")
     if chips is None:
         if want["pages"]:
