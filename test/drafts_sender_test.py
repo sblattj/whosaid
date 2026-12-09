@@ -1366,5 +1366,25 @@ class StagerUntouched(unittest.TestCase):
         self.assertNotIn("drafts_sender", Path(ds.__file__).read_text())
 
 
+class WordJoinerCompare(unittest.TestCase):
+    """compare() directly: the U+2060 Teams puts before a mention's name, inside a formatted element too."""
+
+    def want(self):
+        return {"text": "Ann Lee bold", "links": [], "mentions": ["Ann Lee"], "pages": [],
+                "markup": [["strong", "AnnLeebold"]]}
+
+    def box(self, text):
+        return {"text": text, "links": [], "mentions": ["@\u2060Ann Lee"], "markup": [["strong", text]],
+                "unexpected": []}
+
+    def test_word_joiner_inside_a_bold_mention_is_the_same(self):
+        self.assertEqual(dsend.compare(self.want(), self.box("\u2060Ann Lee bold"), []), [])
+
+    def test_word_joiner_inside_bold_does_not_hide_a_change(self):
+        why = dsend.compare(self.want(), self.box("\u2060Ann Lee bald"), [])
+        self.assertIn("the compose box formatting differs from the staged draft", why)
+        self.assertTrue(any("text differs" in w for w in why), why)
+
+
 if __name__ == "__main__":
     unittest.main()
