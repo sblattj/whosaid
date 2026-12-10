@@ -6,6 +6,8 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.62.0] - 2026-12-10
+
 ### Added
 - `whosaid teams live --json` and `whosaid_teams_live` messages with inline images carry `attachments`: one `{kind: "image", path, mime, size, source_id, url, alt}` per image, in message order, instead of only the literal `[image]` (which the text keeps). `source_id` is the AMS object id or Graph hostedContents id and `url` the https source. When the Teams app's service worker cache holds the image, it is copied read-only to `~/.cache/whosaid/teams-images/<sha256>.<ext>` (mode 600) and `path`, `mime` and `size` describe the copy; otherwise they are null. No bytes or `data:` URLs go in the JSON and nothing is fetched. `WHOSAID_TEAMS_IMAGE_CACHE` points at another CacheStorage directory.
 
