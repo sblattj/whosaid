@@ -3880,7 +3880,10 @@ _DESC_TEAMS_LIVE = (
     "Returns {ok, self, newest_message_at, read_at, cached, total, count, chats, messages: [{chat, "
     "chat_id, author, self, at, epoch_ms, message_id, text, attachments?}]}; a message with inline images "
     "carries attachments: [{kind: 'image', path, mime, size, source_id, url, alt}], one per image (path is a "
-    "local copy under ~/.cache/whosaid/teams-images when the app has the image cached, else null). action='chats': conversations with a "
+    "local copy under ~/.cache/whosaid/teams-images when the app has the image cached, else null). fetch_images=true "
+    "(off by default) also fetches each image the cache lacks through the running Teams app's DevTools port "
+    "(`whosaid teams launch`; a read-only GET from Teams image hosts, nothing typed or sent) and adds "
+    "images_fetch: {port, attempted, fetched, failed: [{url, error}], error}. action='chats': conversations with a "
     "message in the window, newest first: {ok, chats: [{chat, chat_id, kind, messages, members, "
     "last_at, last_from, last_text}]}. With a workspace (argument or WHOSAID_WORKSPACE), chats keep "
     "the names their ingested folders use. A first read takes a few seconds; repeats while Teams "
@@ -3892,7 +3895,8 @@ _DESC_TEAMS_LIVE = (
 @mcp.tool(name="whosaid_teams_live", description=_DESC_TEAMS_LIVE,
           annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
 def whosaid_teams_live(action: Literal["messages", "chats"] = "messages", chat: Optional[str] = None,
-                       since_minutes: int = 240, limit: int = 50, workspace: Optional[str] = None) -> dict:
+                       since_minutes: int = 240, limit: int = 50, workspace: Optional[str] = None,
+                       fetch_images: bool = False) -> dict:
     """Newest Teams chat messages (or chats) from the local Teams cache."""
     import teams_cache
     ws = None
@@ -3904,7 +3908,8 @@ def whosaid_teams_live(action: Literal["messages", "chats"] = "messages", chat: 
     try:
         if action == "chats":
             return teams_cache.chats(since_ms, ws)
-        return teams_cache.messages(chat, since_ms, max(1, min(int(limit), 500)), ws, images=True)
+        return teams_cache.messages(chat, since_ms, max(1, min(int(limit), 500)), ws, images=True,
+                                    fetch_images=bool(fetch_images))
     except teams_cache.CacheError as exc:
         return _ws_error(str(exc), "install and sign in to the new Teams desktop app on this Mac, or set "
                          "WHOSAID_TEAMS_CACHE to its IndexedDB directory; `whosaid teams cache-status` checks",

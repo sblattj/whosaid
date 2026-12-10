@@ -628,11 +628,132 @@ def _cache_body(f: Path) -> bytes | None:
     return b[start:end] if end > start else None
 
 
-class ImageResolver:
-    """Finds an inline image in the app's cache and copies it out, read-only toward Teams."""
+IMAGE_FETCH_HOSTS = ("teams.microsoft.com", "teams.cloud.microsoft", "teams.live.com", "asm.skype.com",
+                     "graph.microsoft.com")
+IMAGE_FETCH_SECONDS = 15  # one image's fetch in the page
+IMAGE_FETCH_BUDGET = 90   # every fetch of one run
 
-    def __init__(self, storage: Path | None, out: Path):
-        self.storage, self.out = storage, out
+
+def fetch_hosts() -> tuple[str, ...]:
+    """Hosts --fetch-images may GET from: WHOSAID_TEAMS_IMAGE_HOSTS (comma list), else Teams' own."""
+    env = os.environ.get("WHOSAID_TEAMS_IMAGE_HOSTS", "").strip()
+    return tuple(h.strip().lower().lstrip(".") for h in env.split(",") if h.strip()) if env else IMAGE_FETCH_HOSTS
+
+
+def fetchable(url: str | None) -> bool:
+    """An https URL on a Teams image host: a message body can name any src, so nothing else is fetched."""
+    from urllib.parse import urlsplit
+    try:
+        u = urlsplit(url or "")
+    except ValueError:
+        return False
+    host = (u.hostname or "").lower()
+    return u.scheme == "https" and bool(host) and any(host == h or host.endswith("." + h) for h in fetch_hosts())
+
+
+# Runs in the Teams page: the service worker's cache first, then a GET with the page's own session.
+# It returns base64 for the bytes and never navigates, clicks, types or posts.
+_JS_FETCH = r"""(async () => {
+  const url = %(url)s, max = %(max)d;
+  const read = async (r, via) => {
+    if (!r) return null;
+    if (!r.ok) return {via, status: r.status};
+    const b = await r.blob();
+    if (b.size > max) return {via, status: r.status, error: 'too big: ' + b.size + ' bytes'};
+    const d = await new Promise((ok, no) => {
+      const f = new FileReader(); f.onload = () => ok(f.result); f.onerror = () => no(f.error); f.readAsDataURL(b);
+    });
+    return {via, status: r.status, data: String(d).split(',')[1] || ''};
+  };
+  try {
+    const hit = await read(await caches.match(url, {ignoreSearch: true}), 'cache');
+    if (hit && hit.data !== undefined) return hit;
+  } catch (e) {}
+  const ac = new AbortController(), t = setTimeout(() => ac.abort(), %(ms)d);
+  try { return await read(await fetch(url, {method: 'GET', credentials: 'include', signal: ac.signal}), 'fetch'); }
+  catch (e) { return {via: 'fetch', error: String((e && e.message) || e)}; }
+  finally { clearTimeout(t); }
+})()"""
+
+
+class TeamsFetcher:
+    """Fetches an image through the running Teams app's DevTools port, read-only: one page socket that
+    sends only Runtime.evaluate (teams_live_transcript.ReadOnlyCDP), a GET per image, nothing typed."""
+
+    def __init__(self, port: int, cdp_class=None, budget: float = IMAGE_FETCH_BUDGET):
+        self.port, self.cdp_class = port, cdp_class
+        self.deadline = time.monotonic() + budget
+        self.cdp = None
+        self.error: str | None = None  # set once the port or page is out of reach: no more tries
+        self.attempted = self.fetched = 0
+        self.failed: list[dict] = []
+
+    def _connect(self):
+        import teams_live_transcript as tlt
+        try:
+            cls = self.cdp_class or tlt.ReadOnlyCDP
+            pages = [p for p in tlt.http_json(self.port, "/json/list")
+                     if p.get("type") == "page" and p.get("webSocketDebuggerUrl")]
+            pages.sort(key=lambda p: 0 if fetchable(p.get("url")) or "teams" in (p.get("url") or "") else 1)
+            if not pages:
+                raise tlt.LiveError(f"no page on the Teams DevTools port {self.port}", 6)
+            self.cdp = cls(pages[0]["webSocketDebuggerUrl"], timeout=IMAGE_FETCH_SECONDS + 5)
+        except tlt.LiveError as e:
+            self.error = str(e)
+        except ImportError as e:  # websockets: `whosaid teams live` adds it with uv
+            self.error = f"--fetch-images needs the websockets package ({e}); run it as `whosaid teams live`"
+
+    def fetch(self, url: str) -> bytes | None:
+        if self.error:
+            return None
+        if time.monotonic() > self.deadline:
+            self.failed.append({"url": url, "error": "skipped: this run's fetch time is used up"})
+            return None
+        if self.cdp is None:
+            self._connect()
+            if self.error:
+                return None
+        self.attempted += 1
+        import base64
+        import teams_live_transcript as tlt
+        try:
+            r = self.cdp.ev(_JS_FETCH % {"url": json.dumps(url), "max": IMAGE_MAX_BYTES,
+                                         "ms": IMAGE_FETCH_SECONDS * 1000})
+        except tlt.LiveError as e:
+            self.failed.append({"url": url, "error": str(e)})
+            return None
+        if not isinstance(r, dict) or r.get("data") is None:
+            r = r if isinstance(r, dict) else {}
+            why = r.get("error") or (f"HTTP {r['status']}" if r.get("status") else "no reply")
+            self.failed.append({"url": url, "error": f"{r.get('via', 'fetch')}: {why}"})
+            return None
+        try:
+            blob = base64.b64decode(r["data"], validate=True)
+        except (ValueError, TypeError):
+            self.failed.append({"url": url, "error": "bad base64 from the page"})
+            return None
+        if not sniff_image(blob):
+            self.failed.append({"url": url, "error": "not a png, jpeg, gif or webp"})
+            return None
+        self.fetched += 1
+        return blob
+
+    def report(self) -> dict:
+        return {"port": self.port, "attempted": self.attempted, "fetched": self.fetched,
+                "failed": self.failed, "error": self.error}
+
+    def close(self) -> None:
+        if self.cdp is not None:
+            self.cdp.close()
+            self.cdp = None
+
+
+class ImageResolver:
+    """Finds an inline image in the app's cache and copies it out, read-only toward Teams. With a
+    fetcher, an image the cache lacks is fetched through the running app instead."""
+
+    def __init__(self, storage: Path | None, out: Path, fetcher: TeamsFetcher | None = None):
+        self.storage, self.out, self.fetcher = storage, out, fetcher
         self._keys: list[tuple[str, Path]] | None = None
 
     def keys(self) -> list[tuple[str, Path]]:
@@ -655,16 +776,11 @@ class ImageResolver:
         hits.sort(key=lambda h: (0 if "imgpsh_fullsize" in h[0] else 1 if h[0].endswith("/imgo") else 2, h[0]))
         return hits[0][1] if hits else None
 
-    def resolve(self, ref: dict) -> dict:
-        entry = {"kind": "image", "path": None, "mime": None, "size": None,
-                 "source_id": ref.get("source_id"), "url": ref.get("url"), "alt": ref.get("alt")}
-        if not (ref.get("source_id") or ref.get("url")):
-            return entry
-        f = self.find(ref)
-        blob = _cache_body(f) if f else None
+    def store(self, blob: bytes) -> tuple[Path, str] | None:
+        """Write blob to out/<sha256>.<ext> (0600, atomically); (path, mime), or None when not an image."""
         kind = sniff_image(blob) if blob else None
         if not kind or len(blob) > IMAGE_MAX_BYTES:
-            return entry
+            return None
         mime, ext = kind
         dest = self.out / f"{hashlib.sha256(blob).hexdigest()}.{ext}"
         try:
@@ -677,7 +793,23 @@ class ImageResolver:
                 os.chmod(tmp, 0o600)
                 os.replace(tmp, dest)
         except OSError:
+            return None
+        return dest, mime
+
+    def resolve(self, ref: dict) -> dict:
+        entry = {"kind": "image", "path": None, "mime": None, "size": None,
+                 "source_id": ref.get("source_id"), "url": ref.get("url"), "alt": ref.get("alt")}
+        if not (ref.get("source_id") or ref.get("url")):
             return entry
+        f = self.find(ref)
+        blob = _cache_body(f) if f else None
+        got = self.store(blob) if blob else None
+        if got is None and self.fetcher is not None and fetchable(ref.get("url")):
+            blob = self.fetcher.fetch(ref["url"])
+            got = self.store(blob) if blob else None
+        if got is None:
+            return entry
+        dest, mime = got
         entry.update(path=str(dest.resolve()), mime=mime, size=len(blob))
         return entry
 
@@ -872,17 +1004,25 @@ def _meta(data: dict) -> dict:
 
 def messages(chat: str | None = None, since_ms: int | None = None, limit: int | None = 50,
              ws: Path | None = None, exact: bool = False, path=None, channels: bool = False,
-             images: bool = False) -> dict:
+             images: bool = False, fetch_images: bool = False, port: int | None = None,
+             fetcher: TeamsFetcher | None = None) -> dict:
     """Newest messages, oldest first, optionally of chats whose name matches `chat`.
 
     A message with inline images carries attachments: [{kind, path, mime, size, source_id,
     url, alt}], one per image in order. With images=True an image the app has cached is
-    copied to images_out_dir() and path/mime/size describe that file; else they are None."""
+    copied to images_out_dir() and path/mime/size describe that file; else they are None.
+    fetch_images=True (implies images) also fetches an image the cache lacks through the running
+    Teams app's DevTools port (read-only GET, Teams hosts only) and adds images_fetch:
+    {port, attempted, fetched, failed: [{url, error}], error}."""
     data = load(path, channels=channels)
     cname = name_chats(data, ws)
     want = (chat or "").strip().lower()
     rows = []
-    resolver = ImageResolver(image_cache_storage(path) if images else None, images_out_dir())
+    if fetch_images and fetcher is None:
+        import teams_live_transcript as tlt
+        fetcher = TeamsFetcher(port if port is not None else tlt.resolve_port(None))
+    resolver = ImageResolver(image_cache_storage(path) if images or fetch_images else None, images_out_dir(),
+                             fetcher if fetch_images else None)
     for m in data["messages"]:
         if since_ms is not None and m["epoch_ms"] < since_ms:
             continue
@@ -894,14 +1034,21 @@ def messages(chat: str | None = None, since_ms: int | None = None, limit: int | 
     total = len(rows)
     if limit:
         rows = rows[-int(limit):]
-    for r in rows:  # only the rows returned: copy images out of the app's cache for these alone
-        refs = r.pop("images", None)
-        if refs:
-            r["attachments"] = attachments(refs, resolver)
+    try:
+        for r in rows:  # only the rows returned: copy images out of the app's cache for these alone
+            refs = r.pop("images", None)
+            if refs:
+                r["attachments"] = attachments(refs, resolver)
+    finally:
+        if resolver.fetcher is not None:
+            resolver.fetcher.close()
     newest = max((m["epoch_ms"] for m in data["messages"]), default=0)
-    return {"ok": True, **_meta(data), "self": data["self"].get("name"),
-            "newest_message_at": _iso(newest) if newest else None,
-            "chats": sorted({r["chat"] for r in rows}), "total": total, "count": len(rows), "messages": rows}
+    res = {"ok": True, **_meta(data), "self": data["self"].get("name"),
+           "newest_message_at": _iso(newest) if newest else None,
+           "chats": sorted({r["chat"] for r in rows}), "total": total, "count": len(rows), "messages": rows}
+    if resolver.fetcher is not None:
+        res["images_fetch"] = resolver.fetcher.report()
+    return res
 
 
 def chats(since_ms: int | None = None, ws: Path | None = None, path=None, channels: bool = False) -> dict:
@@ -1015,6 +1162,11 @@ def main(argv: list[str] | None = None) -> int:
     pl.add_argument("--chat", help="chat name (case-insensitive substring) or chat id")
     pl.add_argument("--since", default=None, help="90m, 2h, 3d, 1w or ISO (default 2h; 14d with --chat)")
     pl.add_argument("--limit", type=int, default=50)
+    pl.add_argument("--fetch-images", action="store_true",
+                    help="fetch inline images the app's cache lacks through the running Teams app's "
+                         "DevTools port (read-only GET; start it with `whosaid teams launch`)")
+    pl.add_argument("--port", default=None, help="DevTools port for --fetch-images (default "
+                    "$WHOSAID_TEAMS_CDP_PORT, else 9333)")
     pc = sub.add_parser("chats", help="conversations in the cache with their last message")
     pc.add_argument("--since", default="7d")
     ps = sub.add_parser("sync", help="ingest new cache messages into a workspace")
@@ -1047,7 +1199,20 @@ def main(argv: list[str] | None = None) -> int:
         ws = Path(a.ws).expanduser() if getattr(a, "ws", None) else None
         if a.cmd == "live":
             since = parse_since(a.since, "14d" if a.chat else "2h")
-            res = messages(a.chat, since, a.limit, ws, path=a.cache, channels=a.channels, images=True)
+            port = None
+            if a.fetch_images:
+                import teams_live_transcript as tlt
+                try:
+                    port = tlt.resolve_port(a.port)
+                except tlt.LiveError as e:
+                    print(f"whosaid teams live: {e}", file=sys.stderr)
+                    return 2
+            res = messages(a.chat, since, a.limit, ws, path=a.cache, channels=a.channels, images=True,
+                           fetch_images=a.fetch_images, port=port)
+            fx = res.get("images_fetch")
+            if fx and not a.json and (fx["error"] or fx["failed"]):
+                print(f"whosaid teams live: --fetch-images: {fx['error'] or str(len(fx['failed'])) + ' image(s) not fetched'}",
+                      file=sys.stderr)
             if a.json:
                 print(json.dumps(res, indent=2, ensure_ascii=False))
             elif a.chat and not res["messages"]:

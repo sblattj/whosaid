@@ -301,7 +301,7 @@ USAGE
                                         from the meeting start, plus a sidecar
                                         tagged source.kind = "teams-transcript".
                                         Idempotent on the transcript id.
-  whosaid teams live [--chat NAME] [--since 2h|3d|ISO] [--limit N] [--ws DIR] [--json]
+  whosaid teams live [--chat NAME] [--since 2h|3d|ISO] [--limit N] [--ws DIR] [--fetch-images [--port P]] [--json]
                                         Newest chat messages read from the Teams
                                         desktop app's own local cache (no network,
                                         no Graph, nothing to rate-limit; only what
@@ -2652,7 +2652,12 @@ cmd_teams_pair_api() {
 
 cmd_teams() {
   case "${1:-}" in
-    live|chats|sync) exec "$WHOSAID_PY" "$REPO_DIR/lib/teams_cache.py" "$@" ;;
+    live|chats|sync)
+      # --fetch-images talks to the app's DevTools port over a websocket: uv adds the package
+      case " $* " in
+        *" --fetch-images "*) exec uv run --quiet --with websockets python "$REPO_DIR/lib/teams_cache.py" "$@" ;;
+      esac
+      exec "$WHOSAID_PY" "$REPO_DIR/lib/teams_cache.py" "$@" ;;
     cache-status) exec "$WHOSAID_PY" "$REPO_DIR/lib/teams_cache.py" status "${@:2}" ;;
     calendar) exec "$WHOSAID_PY" "$REPO_DIR/lib/teams_calendar.py" "${@:2}" ;;
     launch) WHOSAID_BIN="$REPO_DIR/whosaid" exec "$WHOSAID_PY" "$REPO_DIR/lib/teams_launch.py" "${@:2}" ;;
@@ -3436,7 +3441,8 @@ case "${1:-}" in
     # WHOSAID_WORKSPACE (inherited from the client's env) is the default
     # workspace for the read-only search tools and whosaid://workspace/...
     # resources; the server never rebuilds the index itself.
-    exec uv run --quiet --with "mcp[cli]>=2,<3" python "$REPO_DIR/lib/mcp_server.py"
+    # websockets: whosaid_teams_live fetch_images reads the Teams DevTools port.
+    exec uv run --quiet --with "mcp[cli]>=2,<3" --with "websockets>=12" python "$REPO_DIR/lib/mcp_server.py"
     ;;
   help|-h|--help|"")
     cmd_help
