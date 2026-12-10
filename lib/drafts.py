@@ -3689,7 +3689,9 @@ def send(draft_id: str, approved_by: str | None = None, approval_words: str | No
                1: ("not_sent", False), 2: ("not_sent", False), 3: ("unconfirmed", None)}
     expected = results.get(child.returncode)
     if (not isinstance(out, dict) or "sent" not in out or expected is None
-            or out.get("result") != expected[0] or out["sent"] is not expected[1]
+            or out.get("result") != expected[0]
+            # exit 3 with sent true: the press posted more than one copy (delivered, but not cleanly)
+            or not (out["sent"] is expected[1] or (child.returncode == 3 and out["sent"] is True))
             or out.get("ok") is not (child.returncode == 0)):
         reason = f"The sender exited without a reliable result (exit {child.returncode})"
         detail = stderr.decode(errors="replace").strip()[-500:]

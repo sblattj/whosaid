@@ -103,8 +103,11 @@ attempt_at, approval, exit
 ```
 
 The values are `ok: true`, `result: "sent"`, `sent: true`, `box_emptied: true`, `message_shown: true`
-and `exit: 0`. `mid` is `null`: Teams gives the posted message no id the sender can read. A confirmed
-press counts as delivered because the box emptied and your message showed up in the chat.
+and `exit: 0`. A confirmed press counts as delivered because the box emptied and exactly one new
+copy of your message showed up in the chat. `mid` (a string) is that message's id, read from its
+`content-<id>` element, when the copy is your last message and has exactly one such id; it is the same
+id the Teams cache calls `message_id`. Otherwise `mid` is `null`. A matching message that was already
+in the chat before the press never counts.
 
 `approval` echoes the receipt: `{id, hash, by, words, decision_id, file, session}`. `file` is the
 receipt's absolute path and `session` is the calling agent session, when known. When the receipt
@@ -116,3 +119,31 @@ The other results:
 - a refusal before any press: exit 1 or 2, `sent: false`;
 - a press that couldn't be confirmed: exit 3, `result: "unconfirmed"`, `sent: null`. Check the chat
   before doing anything else.
+- a press that posted more than one copy: exit 3, `result: "unconfirmed"`, `ok: false`, `sent: true`,
+  `mid: null`, and `error` says `posted N copies`. Nothing is pressed again.
+
+## Was it posted? (`drafts posted`)
+
+A read-only check from the Teams desktop app's offline cache. It opens no browser and never types or
+sends.
+
+```
+whosaid drafts posted --thread THREAD_ID [--since ISO] [--body-file FILE] [--json]
+```
+
+It prints one JSON object: `{thread_id, since, self: {name}, posts: [...], match?, exit, error?}`.
+`posts` holds only your own posts in that thread at or after `since`, oldest first. Each post is
+`{mid, message_id, mine: true, epoch_ms, at, text}`. Another person's post never appears, even with the
+same text.
+
+`text` is the plain text Teams stores, normalized: U+2060, U+200B to U+200D and U+FEFF removed, U+00A0
+turned into a space, whitespace runs collapsed, trimmed, case kept. A link reads `label (url)`.
+
+With `--body-file`, the Markdown body gets the same treatment (a link becomes its label, emphasis and
+list markers go) and each post gains `matches: true|false`. The ` (url)` after a link label is ignored
+for the compare. `match` is `{bodyHash, matched: [mid], count, near: [{message_id, ratio}]}`. A near
+miss (ratio 0.85 or more) is listed and never counts. Mentions read `@Name` in the cache, so the body
+needs the same `@Name`.
+
+Exit codes: without `--body-file`, 0. With it: 0 for exactly one match, 1 for none, 3 for two or more.
+2 for a usage error, a bad thread id, an unreadable body file or a missing cache.

@@ -137,7 +137,7 @@ Wave 2 ops:
                                   never inside a chat-pane-item (null: none; a fake may omit the op)
   preview_hit  {x, y}             bool, the element at x,y is (inside) such a control
 Wave 3 ops (--edit-sent):
-  own_msgs     {}                 [{text}] your messages rendered in the chat, oldest first
+  own_msgs     {}                 [{text}] your messages rendered in the chat, oldest first (the sender's own op adds mid)
   msg_more     {key}              null when none of your messages starts with key, else scrolls it into view and
                                   returns {"at": {x,y} of its body, "more": {x,y} of its "More options" or null}
   menu_item    {label}            {x,y} of the menu item whose first line is label, or null

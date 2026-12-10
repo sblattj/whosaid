@@ -620,7 +620,7 @@ class PostedMessageIdAgainstFixtureDom(FixtureSendCase):
     def test_two_copies_through_drafts_send_exit_3(self):
         self.post("content-1765400000201", "content-1765400000202")
         r = self.send()
-        self.assertEqual((r["exit"], r["ok"], r.get("mid")), (3, False, None), r)
+        self.assertEqual((r["exit"], r["ok"], r["sent"], r.get("mid")), (3, False, True, None), r)
         self.assertIn("posted 2 copies", r["error"])
         self.assertEqual(self.presses(), 1)
 

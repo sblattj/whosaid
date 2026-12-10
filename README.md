@@ -541,7 +541,9 @@ whosaid drafts html                             # review page of every open draf
   draft fails before the press, the sender reports that nothing was pressed and records an abort
   to let you retry after fixing storage. `--dry-run` runs the checks without input or attempt records.
 
-  The CLI prints a final JSON line. Confirmed sends return exit 0 and `sent: true`. Refusals before
+  The CLI prints a final JSON line. Confirmed sends return exit 0 and `sent: true`, with `mid` set
+  to the posted message's id when exactly one new copy is your last message (else `null`). A press
+  that posted two or more copies returns exit 3, `sent: true`, `ok: false` and `posted N copies`. Refusals before
   any press return exit 1 or 2 and `sent: false`. An error after dispatch begins or a missing
   sender result returns exit 3 with `result: "unconfirmed"` and `sent: null`, including if the
   CLI catches SIGTERM or SIGHUP while delivery is uncertain. Check the chat before taking further
@@ -557,7 +559,9 @@ whosaid drafts html                             # review page of every open draf
   `whosaid drafts stage-file FILE` (JSON `{id, destination, threadId, body_file, attachments, mentions}`;
   stages only) and sends with `whosaid drafts send ID --snapshot --approval-file RECEIPT`, which reads the
   outbox's snapshot receipt, checks the body and attachment hashes again before the press, and never
-  touches `~/.drafts`. The contract and the output are in [docs/fleet-snapshot-send.md](docs/fleet-snapshot-send.md).
+  touches `~/.drafts`. `whosaid drafts posted --thread T [--since ISO] [--body-file F]` checks, read-only
+  from the Teams cache, whether your own post with that body is in the chat. The contract and the
+  output are in [docs/fleet-snapshot-send.md](docs/fleet-snapshot-send.md).
 
   **Repairing the send log**
 

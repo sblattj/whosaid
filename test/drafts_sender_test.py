@@ -1297,7 +1297,7 @@ class ApprovalBinding(SendBase):
 
 
 # The receipt fields a confirmed native send prints (what an outbox reading the receipt checks), and the
-# approval echo it binds. A snapshot send must print exactly this shape, with mid null.
+# approval echo it binds. A snapshot send must print exactly this shape (mid null here: the fake page gives no message id).
 RECEIPT_FIELDS = {"id", "chat", "thread_id", "hash", "target", "title", "ok", "result", "sent", "box_emptied",
                   "message_shown", "mid", "attempt_at", "approval", "exit"}
 SNAP_TID = "19:5e1f0a9c2b7d4e33@thread.v2"
