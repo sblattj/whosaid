@@ -6,6 +6,17 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.65.0] - 2026-12-10
+
+### Fixed
+- `drafts send` no longer refuses every draft on the current Teams web layout with "content outside the editor (tag div, role none), styled div". Teams' own compose chrome now counts as chrome: the editor's `overflow:hidden` style, the bottom toolbar's hint text, the avatar picture in the gutter, and the editor's helpers beside it (empty cards, the spelling layer, a `<style>`, the hidden screen-reader region). Each is allowed only in that place and shape. Text, pictures or other elements anywhere else outside the editor still refuse. The refusal now names the compose region it found them in (for example `in chat-pane-gutter-box`).
+- `test/drafts_test.py` ran only the test classes above its `__main__` block. All of them run now.
+
+### Added
+- `whosaid drafts send ID --snapshot --approval-file RECEIPT` sends a draft kept outside whosaid's store, from an outbox's snapshot receipt (`body_file`, `attachments` with paths and hashes, `threadId`, `number`, `version`). It refuses a changed body or attachment hash, before any page read and again right before the press. A confirmed press prints the same receipt fields as a native send, with `mid: null`. The store is never written. See [docs/fleet-snapshot-send.md](docs/fleet-snapshot-send.md).
+- `whosaid drafts stage-file FILE` stages such a draft from a JSON stage file (`id, destination, threadId, body_file, attachments, mentions`). An optional `bodyHash` is checked against the body and an optional `app` must be `teams`; other keys are ignored. It uses the built-in stager under the outbox lock with all of its checks, and never sends. Exit 0 means staged (or a dry run); a stage the stager did not prove exits 1.
+- Docs: staging and sending need a visible Teams page. A hidden surface (CDP type `other`) is never used.
+
 ## [1.64.0] - 2026-12-10
 
 ### Fixed
