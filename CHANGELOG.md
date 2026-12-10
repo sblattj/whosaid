@@ -6,6 +6,9 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Added
+- `whosaid teams live --fetch-images` (and `fetch_images` on `whosaid_teams_live`), off by default: an inline image the Teams app's cache lacks is fetched through the running app's DevTools port (`whosaid teams launch`, `--port`), read-only. One page socket sends only `Runtime.evaluate`, which checks the service worker cache and then makes a GET with the app's own session. Only https URLs on Teams image hosts are fetched (`WHOSAID_TEAMS_IMAGE_HOSTS` overrides), with a 15 s limit per image and 90 s per run. The image is copied under the same rules as a cached one (`~/.cache/whosaid/teams-images`, mode 600, png/jpeg/gif/webp checked by its first bytes), and `images_fetch: {port, attempted, fetched, failed, error}` reports what happened. The MCP server now starts with `websockets`.
+
 ## [1.62.0] - 2026-12-10
 
 ### Added

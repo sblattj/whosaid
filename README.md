@@ -987,14 +987,25 @@ whosaid teams cache-status                 # where the cache is, when Teams last
 `--json` on each gives machine output (`teams live` messages carry `account`, the signed-in account
 they were read for, as `teams:<tenant>/<user>`; left out when the store doesn't say); `--since` takes `90m`, `2h`, `3d`, `1w` or an ISO time.
 Inline images stay `[image]` (or `[image: alt]`) in the text. With `--json`, a message that has some
-also carries `attachments`, one entry per image in message order:
+also carries `attachments` (the plain text output copies the same files but does not list them), one entry per image in message order:
 `{"kind": "image", "path", "mime", "size", "source_id", "url", "alt"}`. `source_id` is the image's
 AMS object id (or Graph `hostedContents` id) and `url` its https source (`null` for an inline
 `data:` image: bytes never go in the JSON). When the app's service worker cache
 (`EBWebView/WV2Profile_tfw/Service Worker/CacheStorage`, or `WHOSAID_TEAMS_IMAGE_CACHE`) holds the
 image, it is copied read-only to `~/.cache/whosaid/teams-images/<sha256>.<ext>` (mode 600), and
 `path`, `mime` (png, jpeg, gif or webp) and `size` describe that copy. Otherwise all three are
-`null`: nothing is fetched from the network. The key is left out when a message has no images.
+`null`, and nothing is fetched from the network unless you ask. The key is left out when a message has no images.
+
+`--fetch-images` (off by default; `fetch_images=true` on the MCP tool) also fetches each image the
+cache lacks through the running Teams app's DevTools port (`whosaid teams launch`; `--port`, else
+`WHOSAID_TEAMS_CDP_PORT`, else 9333). It is read-only: one page socket that sends only
+`Runtime.evaluate`, which looks in the app's service worker cache and then makes a GET with the
+app's own session. Nothing is typed, clicked or sent. Only https URLs on Teams image hosts are
+fetched (`WHOSAID_TEAMS_IMAGE_HOSTS`, a comma list, replaces that list), each image in at most
+15 s and a run in at most 90 s. A fetched image lands in the same `teams-images` dir under the
+same rules, and `--json` adds
+`images_fetch: {port, attempted, fetched, failed: [{url, error}], error}` (`error` when the port
+or page is out of reach; then every `path` the cache could not fill stays `null`).
 `sync` writes the same chat-day folders as `teams ingest` (scraper `teams-local-cache@1`) and
 passes only message ids the workspace does not have, so folders an earlier scrape wrote are
 merged into, not duplicated. Chat names come from `[teams.chat_names]`, else the folders already
@@ -2027,6 +2038,7 @@ the absolute path to the `whosaid` script for `command` if it is not on the clie
 | `WHOSAID_OLLAMA` | Ollama base URL for embeddings and the built-in summarizer (default: `http://127.0.0.1:11434`). Localhost is the only supported destination. |
 | `WHOSAID_SUMMARIZER_MODEL` | Ollama model for `--engine ollama` (default: `qwen2.5:14b`); overrides `[summarizer] model`. |
 | `WHOSAID_CLAUDE_BIN` | The `claude` binary for `--engine claude` when `[summarizer] claude_bin` is unset (default: `claude` on `PATH`, else `~/.local/bin/claude`). |
+| `WHOSAID_TEAMS_IMAGE_HOSTS` | Comma list of hosts `whosaid teams live --fetch-images` may GET inline images from (subdomains included; default the Teams and Skype image hosts and `graph.microsoft.com`). |
 | `WHOSAID_TEAMS_IMAGE_CACHE` | The Teams service worker CacheStorage directory `whosaid teams live --json` and `whosaid_teams_live` look up inline images in (default: `Service Worker/CacheStorage` beside the Teams IndexedDB directory). |
 | `WHOSAID_TEAMS_CACHE` | The Teams IndexedDB directory `whosaid teams live/chats/sync/calendar`, `whosaid_teams_live` and `whosaid_teams_calendar` read (default: the new Teams desktop app's on macOS); `off` keeps `whosaid drafts` from reading it. |
 | `WHOSAID_BIN` | The `whosaid` command the watcher runs (default: the script that launched `whosaid watch`). |
