@@ -562,5 +562,147 @@ class FencedCodeAgainstFixtureDom(FixtureSendCase):
         self.assert_confirmed_send()
 
 
+# The live Teams compose footer's layout, rebuilt by hand from a structure-only probe (tags, data-tid values,
+# inline styles; no text): the editor sits inside message-pane-footer with a gutter, a formatting toolbar,
+# helper elements beside it in its viewport, and a bottom toolbar holding the hint text and the Send button.
+TEAMS_FOOTER = r"""
+const ap=(parent,html)=>{parent.insertAdjacentHTML('beforeend',html);return parent.lastElementChild;};
+const compose=document.getElementById('compose');
+const send=compose.querySelector('[data-tid=sendMessageCommands-send]');
+const pick=compose.querySelector('[data-tid=sendMessageCommands-FilePicker]');
+const footer=ap(compose,'<div data-tid="message-pane-footer"></div>');
+const inner=ap(footer,'<div data-tid="chat-pane-compose-message-footer"></div>');
+ap(inner,'<div style="width: 0px;"></div>');
+const gutter=ap(inner,'<div data-tid="chat-pane-gutter-box"><div></div><div><div data-fixture="avatar"></div></div></div>');
+const main=ap(inner,'<div></div>');
+const top=ap(ap(main,'<div></div>'),'<div></div>');
+ap(top,'<div></div>');
+const column=ap(ap(top,'<div></div>'),'<div></div>');
+ap(column,'<div data-tid="simplified-formatting-toolbar"><div><div>'+
+  '<button data-tid="newMessageCommands-InsertHyperlink" aria-label="Insert link"><svg viewBox="0 0 8 8"><path d="M0 0"/></svg></button>'+
+  '<div></div><div style="visibility: hidden;"><button data-tid="newMessageCommands-more-options" aria-label="More options">'+
+  '<svg viewBox="0 0 8 8"><path d="M0 0"/></svg></button></div></div><div></div></div></div>');
+const viewport=ap(ap(column,'<div></div>'),'<div data-tid="compose-editor-viewport"></div>');
+viewport.append(ed);
+ed.setAttribute('style','overflow:hidden;');
+ap(viewport,'<editor-critique-card></editor-critique-card>');
+ap(viewport,'<editor-undo-card></editor-undo-card>');
+ap(viewport,'<div><style>.fixture-squiggle{color:inherit}</style></div>');
+ap(viewport,'<editor-squiggler-0a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5d></editor-squiggler-0a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5d>');
+const hidden='width: 0px; height: 0px; color: transparent; background: none; overflow: hidden; pointer-events: none;';
+ap(viewport,'<editor-aria-handler><div style="'+hidden+'">Fixture announcement</div><div style="'+hidden+'"></div></editor-aria-handler>');
+const bottom=ap(main,'<div data-tid="simplified-compose-bottom-toolbar"></div>');
+ap(bottom,'<div><div><div data-fixture="hint">Shift+Enter starts a new line.</div><div style="visibility: hidden;">'+
+  '<button data-tid="newMessageCommands-more-options" aria-label="More options"><svg viewBox="0 0 8 8"><path d="M0 0"/></svg></button>'+
+  '</div></div><div></div></div>');
+const tools=ap(bottom,'<div></div>');
+tools.append(pick);
+const sendBox=ap(ap(bottom,'<div><div></div></div>'),'<div></div>');
+sendBox.append(send);
+ap(sendBox,'<div></div>');
+gutter.querySelector('[data-fixture=avatar]').style.backgroundImage='url("https://example.com/avatar.png")';
+"""
+
+
+class LiveTeamsFooterAgainstFixtureDom(FixtureSendCase):
+    """The compose footer as the live Teams web app lays it out: its chrome is not draft content."""
+
+    def setUp(self):
+        super().setUp()
+        self.edit_fixture(TEAMS_FOOTER)
+        self.assertTrue(self.f.ask({"eval": "!!document.querySelector('[data-tid=message-pane-footer] "
+                                            "[data-tid=compose-editor-viewport] > [data-tid=ckeditor]')"})["value"])
+
+    def refuses(self, edit, why):
+        self.edit_fixture(edit)
+        r = self.send(dry_run=True)
+        self.assertEqual((r["exit"], r["sent"]), (1, False), r)
+        self.assertIn(why, r["error"])
+        self.assertNotIn("Fixture", r["error"])
+        self.assertEqual(self.inputs(), [])
+
+    def test_dry_run_passes_with_the_live_footer(self):
+        r = self.send(dry_run=True)
+        self.assertEqual(r.get("result"), "dry-run", r)
+        self.assertEqual(self.inputs(), [])
+
+    def test_send_confirms_with_the_live_footer(self):
+        self.assert_confirmed_send()
+
+    def test_each_piece_of_chrome_alone_passes(self):
+        # one at a time on the plain fixture: the toolbar hint, the gutter avatar, the editor's own style
+        pieces = {
+            "toolbar hint": "ed.insertAdjacentHTML('afterend','<div data-tid=\"simplified-compose-bottom-toolbar\">"
+                            "<div><div>Shift+Enter starts a new line.</div></div></div>')",
+            "gutter avatar": "ed.insertAdjacentHTML('afterend','<div data-tid=\"chat-pane-gutter-box\"><div>"
+                             "<div style=\"background-image:url(https://example.com/a.png)\"></div></div></div>')",
+            "editor overflow": "ed.setAttribute('style','overflow: hidden')",
+        }
+        for name, edit in pieces.items():
+            with self.subTest(name):
+                fresh = FixtureSendCase("run")
+                fresh.setUp()
+                try:
+                    fresh.edit_fixture(edit)
+                    r = fresh.send(dry_run=True)
+                    self.assertEqual(r.get("result"), "dry-run", r)
+                finally:
+                    fresh.tearDown()
+
+    def test_real_text_outside_the_editor_still_refuses(self):
+        cases = {
+            "text beside the editor": ("viewport_text", "document.querySelector('[data-tid=compose-editor-viewport]')"
+                                       ".insertAdjacentHTML('beforeend','<div>Fixture leftover text</div>')",
+                                       "in compose-editor-viewport"),
+            "text in the gutter": ("gutter_text", "document.querySelector('[data-fixture=avatar]').textContent="
+                                   "'Fixture leftover text'", "in chat-pane-gutter-box"),
+            "text in the formatting toolbar": ("fmt_text", "document.querySelector("
+                                               "'[data-tid=simplified-formatting-toolbar] > div > div > div')"
+                                               ".textContent='Fixture leftover text'",
+                                               "in simplified-formatting-toolbar"),
+            "picture in the bottom toolbar": ("bottom_pic", "document.querySelector('[data-fixture=hint]').style"
+                                              ".backgroundImage='url(https://example.com/x.png)'",
+                                              "in simplified-compose-bottom-toolbar"),
+            "image in the bottom toolbar": ("bottom_img", "document.querySelector('[data-fixture=hint]')"
+                                            ".append(document.createElement('img'))",
+                                            "in simplified-compose-bottom-toolbar"),
+            "text in a card": ("card_text", "document.querySelector('editor-critique-card').textContent="
+                               "'Fixture leftover text'", "in compose-editor-viewport"),
+            "image in the screen-reader region": ("aria_img", "document.querySelector('editor-aria-handler div')"
+                                                  ".append(document.createElement('img'))",
+                                                  "in compose-editor-viewport"),
+            "unknown element beside the editor": ("other_el", "document.querySelector("
+                                                  "'[data-tid=compose-editor-viewport]').append("
+                                                  "document.createElement('editor-quote-card'))",
+                                                  "in compose-editor-viewport"),
+            "text before the footer": ("pre_text", "document.querySelector('[data-tid=chat-pane-compose-message-footer]')"
+                                       ".insertAdjacentHTML('afterbegin','<div>Fixture leftover text</div>')",
+                                       "in chat-pane-compose-message-footer"),
+        }
+        for name, (_, edit, where) in cases.items():
+            with self.subTest(name):
+                fresh = LiveTeamsFooterAgainstFixtureDom("run")
+                fresh.setUp()
+                try:
+                    fresh.refuses(edit, "content outside the editor")
+                    r = fresh.send(dry_run=True)
+                    self.assertIn(where, r["error"])
+                finally:
+                    fresh.tearDown()
+
+    def test_any_other_style_on_the_editor_still_refuses(self):
+        for style in ("overflow:hidden;font-weight:bold", "color:red", "overflow:visible"):
+            with self.subTest(style):
+                fresh = LiveTeamsFooterAgainstFixtureDom("run")
+                fresh.setUp()
+                try:
+                    fresh.refuses(f"ed.setAttribute('style',{json.dumps(style)})", "styled div")
+                finally:
+                    fresh.tearDown()
+
+    def test_a_style_on_a_box_inside_the_editor_still_refuses(self):
+        self.refuses("ed.querySelector('p').setAttribute('style','overflow:hidden')", "styled p")
+
+
 if __name__ == "__main__":
     unittest.main()

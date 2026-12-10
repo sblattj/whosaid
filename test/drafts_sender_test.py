@@ -1296,6 +1296,143 @@ class ApprovalBinding(SendBase):
             drafts.release_lock()
 
 
+# The receipt fields a confirmed native send prints (what an outbox reading the receipt checks), and the
+# approval echo it binds. A snapshot send must print exactly this shape, with mid null.
+RECEIPT_FIELDS = {"id", "chat", "thread_id", "hash", "target", "title", "ok", "result", "sent", "box_emptied",
+                  "message_shown", "mid", "attempt_at", "approval", "exit"}
+SNAP_TID = "19:5e1f0a9c2b7d4e33@thread.v2"
+
+
+class SnapshotReceipt(SendBase):
+    """`drafts send ID --snapshot --approval-file F`: an outbox snapshot receipt (body file, attachment files,
+    thread) sent without any draft in this store."""
+
+    def snapshot(self, draft_id="ob-7f3a", body=MD, mentions=("Ann Lee",), number=4, **over) -> Path:
+        d = self.root / f"send-{draft_id}"
+        d.mkdir(exist_ok=True)
+        (d / "body").write_text(body, encoding="utf-8")
+        (d / "attachment-0").write_bytes(self.page.read_bytes())
+        h = hashlib.sha256(body.encode()).hexdigest()
+        rec = {"id": draft_id, "hash": h, "bodyHash": h, "words": f"send {number}", "by": "Fixture Approver",
+               "decision_id": "fixture-decision-1", "at": "2026-01-01T00:00:00Z", "approval": "a" * 12,
+               "number": number, "version": "b" * 12, "app": "teams", "destination": "Ann Lee",
+               "threadId": SNAP_TID, "body_file": str(d / "body"),
+               "attachments": [{"name": "page.html", "hash": hashlib.sha256(self.page.read_bytes()).hexdigest(),
+                                "path": str(d / "attachment-0")}]}
+        if mentions is not None:
+            rec["mentions"] = list(mentions)
+        rec.update(over)
+        receipt = d / "approval.json"
+        receipt.write_text(json.dumps(rec))
+        return receipt
+
+    def cli(self, draft_id, receipt, fake, *extra):
+        env = {**os.environ, "WHOSAID_PYTHON": sys.executable}
+        p = subprocess.run([str(ROOT / "whosaid"), "drafts", "send", draft_id, "--snapshot", "--approval-file",
+                            str(receipt), "--cdp-port", str(fake.port), *extra],
+                           env=env, capture_output=True, text=True, timeout=60)
+        out = json.loads(p.stdout.strip().splitlines()[-1])
+        self.assertEqual(p.returncode, out["exit"], (p.stderr, out))
+        return out
+
+    def no_store(self, draft_id):
+        self.assertFalse(drafts.ddir(draft_id).exists(), "a snapshot send wrote the draft store")
+
+    def test_dry_run_passes_from_the_receipt_alone(self):
+        fake = self.fake(tid=SNAP_TID)
+        out = self.cli("ob-7f3a", self.snapshot(), fake, "--dry-run")
+        self.assertEqual((out["exit"], out["result"], out["sent"]), (0, "dry-run", False), out)
+        fake.no_input(self)
+        self.assertEqual(self.log(), [])
+        self.no_store("ob-7f3a")
+
+    def test_changed_hash_or_receipt_refuses_before_any_page_read(self):
+        cases = {
+            "body edited after approval": lambda r: Path(r).parent.joinpath("body").write_text(MD + "x"),
+            "hash changed": {"hash": "c" * 64},
+            "bodyHash changed": {"bodyHash": "c" * 64},
+            "attachment bytes changed": lambda r: Path(r).parent.joinpath("attachment-0").write_bytes(b"other"),
+            "attachment hash changed": {"attachments": [{"name": "page.html", "hash": "c" * 64,
+                                                         "path": "attachment-0"}]},
+            "send N is not the receipt number": {"words": "send 9"},
+            "words not a plain send": {"words": "send it?"},
+            "other id": {"id": "ob-other"},
+            "other app": {"app": "mail"},
+            "not a real chat id": {"threadId": "19:preview"},
+            "no number": {"number": "4"},
+            "no version": {"version": ""},
+            "no approval id": {"approval": None},
+        }
+        for name, change in cases.items():
+            with self.subTest(name):
+                fake = self.fake(tid=SNAP_TID)
+                if callable(change):
+                    receipt = self.snapshot()
+                    change(receipt)
+                else:
+                    receipt = self.snapshot(**change)
+                out = self.cli("ob-7f3a", receipt, fake)
+                self.assertEqual((out["exit"], out["sent"]), (1, False), out)
+                self.assertEqual(fake.calls, [], "the page was read before the refusal")
+                self.assertEqual(self.log(), [])
+        self.no_store("ob-7f3a")
+
+    def test_an_id_that_is_also_a_store_draft_refuses(self):
+        did = self.staged()
+        fake = self.fake(tid=SNAP_TID)
+        out = self.cli(did, self.snapshot(draft_id=did), fake)
+        self.assertEqual((out["exit"], out["sent"]), (1, False), out)
+        self.assertIn("also a whosaid draft", out["error"])
+        self.assertEqual(fake.calls, [])
+
+    def test_snapshot_changed_during_send_refuses(self):
+        receipt = self.snapshot()
+        snap = dsend.read_snapshot("ob-7f3a", str(receipt))
+        m, appr = dsend.snapshot_draft(snap), dsend.snapshot_approval(snap)
+        want = dsend.expected(m, {**appr, "body": snap["body"]})
+        self.assertEqual(dsend.recheck_snapshot(m, appr, want), m)
+        receipt.parent.joinpath("body").write_text(MD + "x")
+        with self.assertRaisesRegex(dsend.SendRefused, "content changed after approval"):
+            dsend.recheck_snapshot(m, appr, want)
+
+    def test_confirmed_press_without_message_id_is_sent_with_the_native_receipt_shape(self):
+        for mentions, box in ((("Ann Lee",), BOX_TEXT), (None, BOX_TEXT.removeprefix("Ann Lee "))):
+            with self.subTest(mentions=mentions):
+                draft_id = "ob-7f3a" if mentions else "ob-9c4e"
+                fake = self.fake(tid=SNAP_TID, text=box, mentions=mentions or ())
+                receipt = self.snapshot(draft_id=draft_id, mentions=mentions, decision_id=f"fixture-{draft_id}")
+                out = self.cli(draft_id, receipt, fake)
+                self.assertEqual(out["exit"], 0, out)
+                fake.one_press(self)
+                self.assertEqual(set(out), RECEIPT_FIELDS)
+                self.assertEqual((out["exit"], out["ok"], out["result"], out["sent"], out["mid"]),
+                                 (0, True, "sent", True, None), out)
+                self.assertTrue(out["box_emptied"] and out["message_shown"], out)
+                rec = json.loads(receipt.read_text())
+                self.assertEqual((out["id"], out["chat"], out["thread_id"], out["hash"]),
+                                 (draft_id, rec["destination"], rec["threadId"], rec["hash"]))
+                echo = {k: rec[k] for k in ("id", "hash", "by", "words", "decision_id")}
+                echo.update(file=os.path.abspath(receipt), session="sess-250")
+                if mentions:
+                    echo.update({k: rec[k] for k in ("threadId", "app", "destination", "bodyHash", "mentions")},
+                                attachments=[{k: x[k] for k in ("name", "hash")} for x in rec["attachments"]])
+                self.assertEqual(out["approval"], echo)
+                log = [x for x in self.log() if x["id"] == draft_id]
+                self.assertEqual([x["event"] for x in log], ["attempt", "sent"])
+                self.assertEqual(log[0]["snapshot"], {k: rec[k] for k in ("approval", "number", "version")})
+                self.no_store(draft_id)
+                again = self.cli(draft_id, receipt, self.fake(tid=SNAP_TID))
+                self.assertEqual((again["exit"], again["sent"]), (1, False), again)
+
+    def test_press_not_confirmed_is_unclear(self):
+        fake = self.fake(tid=SNAP_TID, sends_ok=False)
+        out = self.cli("ob-7f3a", self.snapshot(), fake)
+        fake.one_press(self)
+        self.assertEqual((out["exit"], out["result"], out["sent"]), (3, "unconfirmed", None), out)
+        self.assertEqual([x["event"] for x in self.log()], ["attempt", "unconfirmed"])
+        self.no_store("ob-7f3a")
+
+
 class ChokePoint(unittest.TestCase):
     """SenderCDP refuses every input but the one armed press, before anything leaves the process."""
 

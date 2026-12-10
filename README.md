@@ -549,6 +549,16 @@ whosaid drafts html                             # review page of every open draf
   `bodyHash` (SHA-256 of the UTF-8 draft text), and ordered `attachments`
   (each with `name` and SHA-256 `hash`).
 
+  Staging and sending both need a visible Teams page (a CDP target of type `page`). A hidden or
+  background surface (CDP type `other`, for example) is never used, by design. The stager brings a
+  hidden Teams tab forward, and the sender refuses one.
+
+  **Drafts kept outside this store.** An outbox with its own ledger stages with
+  `whosaid drafts stage-file FILE` (JSON `{id, destination, threadId, body_file, attachments, mentions}`;
+  stages only) and sends with `whosaid drafts send ID --snapshot --approval-file RECEIPT`, which reads the
+  outbox's snapshot receipt, checks the body and attachment hashes again before the press, and never
+  touches `~/.drafts`. The contract and the output are in [docs/fleet-snapshot-send.md](docs/fleet-snapshot-send.md).
+
   **Repairing the send log**
 
   1. Stop any running draft senders and pause callers that could start another. Leave `.send.lock`

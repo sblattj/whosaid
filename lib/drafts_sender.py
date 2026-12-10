@@ -7,7 +7,7 @@ choke point. Run it through `whosaid drafts send` (which holds the outbox lock);
 $TEAMS_OUTBOX_LOCK naming an existing path.
 
     drafts_sender.py ID (--approved-by NAME --approval-words "..." --decision-id DID
-                         --expect-hash H --expect-thread-id TID [--expect-mentions JSON] | --approval-file F) [--dry-run] [--tab TARGET] [--cdp-port N] [--ws WS]
+                         --expect-hash H --expect-thread-id TID [--expect-mentions JSON] | --approval-file F [--snapshot]) [--dry-run] [--tab TARGET] [--cdp-port N] [--ws WS]
 
 OFF BY DEFAULT: nothing happens unless WHOSAID_DRAFTS_SEND=1 is set in the environment (checked first,
 dry runs included). With it set, the send still refuses (exit 1, no input dispatched) unless ALL hold:
@@ -134,12 +134,11 @@ JS_COMPOSE_STATE = (
       // Private-use glyphs can serve as icons in controls. Other generated text is still content.
       return !!text && !(icons && /^\p{Co}+$/u.test(text));
     };
-    const extra = (n,icons=false,buttonSvg=false) => {
-      if (n.shadowRoot || n.matches(payload) || removes(n) ||
-          (!buttonSvg && n.matches('[role~="img" i]'))) return true;
-      return /\b(?:url|image-set)\s*\(/i.test(getComputedStyle(n).backgroundImage||'') ||
-        ['::before','::after'].some(pseudo=>generatedText(n,pseudo,icons));
-    };
+    const pictured = n => /\b(?:url|image-set)\s*\(/i.test(getComputedStyle(n).backgroundImage||'');
+    const extraBesidesPicture = (n,icons=false,buttonSvg=false) =>
+      !!n.shadowRoot || n.matches(payload) || removes(n) || (!buttonSvg && n.matches('[role~="img" i]')) ||
+      ['::before','::after'].some(pseudo=>generatedText(n,pseudo,icons));
+    const extra = (n,icons=false,buttonSvg=false) => extraBesidesPicture(n,icons,buttonSvg) || pictured(n);
     const blank = n => n.nodeType === Node.COMMENT_NODE ||
       (n.nodeType === Node.TEXT_NODE && !n.textContent.trim());
     // A selection can be present before its chip appears. Count it across all controls.
@@ -192,11 +191,48 @@ JS_COMPOSE_STATE = (
       if (!labeled && !n.matches('span,svg,svg *')) return n;
       return unexpectedChild(n,child=>buttonContent(child,labeled,icons,formatText));
     };
+    // Teams chrome around the editor that is never sent (seen on a live compose footer): the bottom toolbar's
+    // hint text ("Shift+Enter starts a new line."), the gutter's avatar picture, and the editor's own helpers
+    // beside it in the viewport (an empty card, a spelling layer, a <style>, a hidden screen-reader region).
+    // Each is allowed only in that exact place and shape; anything else there still refuses.
+    const BOTTOM='[data-tid="simplified-compose-bottom-toolbar"]', GUTTER='[data-tid="chat-pane-gutter-box"]';
+    const VIEWPORT='[data-tid="compose-editor-viewport"]';
+    const helperTag=/^editor-(?:critique-card|undo-card|aria-handler|squiggler-[0-9a-f-]+)$/;
+    const textFree = n => !n.textContent.trim();
+    const plainBox = n => n.nodeType===Node.ELEMENT_NODE && n.namespaceURI===htmlNamespace &&
+      n.matches('div,span') && !extraBesidesPicture(n);
+    // A helper's own subtree (and its open shadow root, if any): text-free plain boxes only, no picture.
+    const quietTree = root => [...root.querySelectorAll('*')].every(d =>
+      (d.matches('style,slot') && !d.closest('svg')) || (plainBox(d) && !pictured(d))) && textFree(root);
+    const editorHelper = n => {
+      if (!helperTag.test(n.localName) || !n.parentElement || !n.parentElement.matches(VIEWPORT) ||
+          !e.parentElement || e.parentElement!==n.parentElement || n.matches(payload) || removes(n) ||
+          n.matches('[role~="img" i]') || pictured(n)) return false;
+      if (n.shadowRoot && !quietTree(n.shadowRoot)) return false;
+      if (n.localName==='editor-aria-handler') {
+        // Its live regions hold announcement text (never sent): plain boxes with text only, nothing nested.
+        return [...n.childNodes].every(c => blank(c) ||
+          (plainBox(c) && !pictured(c) && !c.shadowRoot && c.children.length===0));
+      }
+      return quietTree(n);
+    };
+    const viewportStyle = n => n.matches('div') && n.parentElement && n.parentElement.matches(VIEWPORT) &&
+      n.parentElement===e.parentElement && !extra(n) && n.children.length>0 &&
+      [...n.childNodes].every(c => blank(c) || (c.nodeType===Node.ELEMENT_NODE && c.localName==='style'));
+    const gutterPicture = n => n.closest(GUTTER) && plainBox(n) && pictured(n) && textFree(n) &&
+      [...n.querySelectorAll('*')].every(plainBox);
     // Inspect layout containers even beside the compose root. A toolbar can also hold draft content.
     const outside = n => {
       if (n === e || blank(n)) return null;
+      if (n.nodeType === Node.TEXT_NODE) {
+        const parent=n.parentElement;
+        // hint text in the bottom toolbar: plain text in a plain box, never in a control
+        return parent && parent.closest(BOTTOM) && plainBox(parent) && !pictured(parent) ? null : parent;
+      }
       if (n.nodeType !== Node.ELEMENT_NODE) return n.parentElement;
       if (n.namespaceURI!==htmlNamespace) return n;
+      if (editorHelper(n) || viewportStyle(n)) return null;
+      if (gutterPicture(n)) return null;
       // Chip IDs may include the filename. A standalone attachment control is not a chip.
       if (n.matches(chips) && !n.matches(button+',input,a')) return null;
       if (n.matches(button)) {
@@ -230,14 +266,23 @@ JS_COMPOSE_STATE = (
         'heading','img','link','list','listitem','menu','menuitem','none','note','option','presentation',
         'region','status','tab','table','tabpanel','toolbar','tooltip']);
       const role=(offender.getAttribute('role')||'').toLowerCase().split(/\s+/).find(r=>roles.has(r));
-      unexpected.push('content outside the editor (tag '+tag+', role '+(role||'none')+')');
+      // where it sits, from a fixed list of Teams' own compose regions (never the page's own values)
+      const regions=['compose-editor-viewport','simplified-formatting-toolbar','simplified-compose-bottom-toolbar',
+        'chat-pane-gutter-box','chat-pane-compose-message-footer','message-pane-footer'];
+      const where=regions.find(t=>offender.closest('[data-tid="'+t+'"]'));
+      unexpected.push('content outside the editor (tag '+tag+', role '+(role||'none')+
+        (where ? ', in '+where : '')+')');
     }
     for(const n of [e,...nodes]){
       const tag=n.localName, style=getComputedStyle(n), mention=n.closest(ms);
       if((style.textDecorationLine+' '+style.textDecoration).includes('line-through')){
         unexpected.push('strikethrough');
       }
-      if(n.getAttribute('style')?.trim())unexpected.push('styled '+tag);
+      const inline=(n.getAttribute('style')||'').trim();
+      // Teams sets overflow:hidden on the editor itself; that one style, on that element, is chrome.
+      if(inline && !(n===e && inline.toLowerCase().replace(/\s+/g,'').replace(/;$/,'')==='overflow:hidden')){
+        unexpected.push('styled '+tag);
+      }
       if(n===e)continue;
       const codeLanguage=tag==='code' && n.parentElement.localName==='pre' &&
         n.classList.length===1 && /^language-.+$/.test(n.classList[0]);
@@ -588,6 +633,114 @@ def preflight(draft_id: str, appr: dict, ws, log: list[dict]) -> tuple[dict, lis
     return m, why
 
 
+# ---- a fleet outbox snapshot receipt (--snapshot) ------------------------------------------
+
+SEND_N = re.compile(r"(?:^|\s)send (?:draft )?([0-9]+)(?:\s|$)")
+SNAPSHOT_TEXT = ("id", "hash", "bodyHash", "words", "by", "decision_id", "approval", "version", "app",
+                 "destination", "threadId", "body_file")
+
+
+def _sha_file(path: object) -> str | None:
+    try:
+        return hashlib.sha256(Path(str(path)).read_bytes()).hexdigest() if isinstance(path, str) and path else None
+    except OSError:
+        return None
+
+
+def read_snapshot(draft_id: str, path: str) -> dict:
+    """The fleet outbox snapshot receipt at path, checked against the snapshot files it names. Nothing in
+    whosaid's draft store is read. Raises SendRefused (exit 1) on any field, hash or file that does not hold."""
+    def refuse(msg: str):
+        raise SendRefused(f"{msg}. Get fresh approval for this draft and chat")
+    try:
+        rec = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise SendRefused(f"can't read the snapshot receipt {path}: {exc}")
+    if not isinstance(rec, dict):
+        raise SendRefused("the snapshot receipt must hold one JSON object")
+    for k in SNAPSHOT_TEXT:
+        if not isinstance(rec.get(k), str) or not rec[k].strip():
+            refuse(f"the snapshot receipt has no {k}")
+    if type(rec.get("number")) is not int:
+        refuse("the snapshot receipt has no number")
+    if rec["id"] != draft_id:
+        refuse(f"the snapshot receipt is for {rec['id']}, not {draft_id}")
+    if rec["app"] != "teams":
+        refuse("the snapshot receipt must specify the Teams app")
+    if not REAL_THREAD.fullmatch(rec["threadId"]):
+        refuse(f"the snapshot receipt's thread is not a real Teams chat id. {APPROVAL_HELP}")
+    words = rec["words"]
+    if not plain_approval(words, {"to": rec["destination"], "id": draft_id}):
+        raise SendRefused(f"the approver's words are not a plain approval. {APPROVAL_WORDS}")
+    n = SEND_N.search(" ".join(words.translate(QUOTES).casefold().split()))
+    if n and int(n.group(1)) != rec["number"]:
+        refuse(f"the words say send {n.group(1)}, but the receipt is number {rec['number']}")
+    if "adapterHash" in rec and rec["adapterHash"] != rec["hash"]:
+        refuse("the approval's adapter hash differs from its content hash")
+    mentions = rec.get("mentions", [])
+    if not isinstance(mentions, list) or not all(isinstance(x, str) and x.strip() for x in mentions):
+        refuse("the snapshot receipt's mentions must be a list of names")
+    try:
+        raw = Path(rec["body_file"]).read_bytes()
+        body = raw.decode("utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise SendRefused(f"can't read the snapshot body: {exc}")
+    digest = hashlib.sha256(raw).hexdigest()
+    if not digest == rec["bodyHash"] == rec["hash"]:
+        refuse("the content changed after approval: the snapshot body, bodyHash and hash differ")
+    atts = rec.get("attachments", [])
+    if not isinstance(atts, list) or not all(isinstance(x, dict) for x in atts):
+        refuse("the snapshot receipt's attachments must be a list")
+    for x in atts:
+        name = x.get("name")
+        if not isinstance(name, str) or not name.strip() or os.path.basename(name) != name:
+            refuse("a snapshot attachment has no plain file name")
+        if not isinstance(x.get("hash"), str) or _sha_file(x.get("path")) != x["hash"]:
+            refuse(f"the content changed after approval: attachment {name} does not match its approved hash")
+    return {"rec": rec, "file": os.path.abspath(path), "body": body, "mentions": list(mentions),
+            "attachments": [{"name": x["name"], "hash": x["hash"]} for x in atts],
+            "names": [x["name"] for x in atts]}
+
+
+def snapshot_draft(snap: dict) -> dict:
+    """The draft the sender works on, built from the snapshot only."""
+    rec = snap["rec"]
+    return {"id": rec["id"], "to": rec["destination"], "thread_id": rec["threadId"], "mentions": snap["mentions"],
+            "pages": snap["names"], "snapshot": True}
+
+
+def snapshot_approval(snap: dict) -> dict:
+    """The approval echo: the shape a native whosaid receipt carries (see the README's snapshot contract)."""
+    rec = snap["rec"]
+    appr = {k: rec[k] for k in ("id", "hash", "by", "words", "decision_id")}
+    appr.update(decision_id=appr["decision_id"].strip(), file=snap["file"])
+    if "mentions" in rec:  # the chat binding is echoed whole or not at all
+        appr.update(threadId=rec["threadId"], app=rec["app"], destination=rec["destination"],
+                    bodyHash=rec["bodyHash"], mentions=snap["mentions"], attachments=snap["attachments"])
+    return appr
+
+
+def snapshot_preflight(draft_id: str, snap: dict, log: list[dict]) -> list[str]:
+    why = []
+    try:
+        drafts.load(draft_id)
+    except (drafts.DraftsError, OSError, ValueError):
+        pass
+    else:
+        why.append(f"{draft_id} is also a whosaid draft: send it without --snapshot, or use a new id")
+    why.extend(log_refusals(draft_id, snap["rec"]["decision_id"].strip(), log))
+    return why
+
+
+def recheck_snapshot(m: dict, appr: dict, want: dict) -> dict:
+    """At dispatch: the receipt and its files must still be what was approved."""
+    snap = read_snapshot(m["id"], appr["file"])
+    if (snapshot_approval(snap) != {k: v for k, v in appr.items() if k != "session"}
+            or snapshot_draft(snap) != m or snap["body"] != want["markdown"]):
+        raise SendRefused("the snapshot changed during send. Get fresh approval for this draft and chat")
+    return m
+
+
 # ---- what the compose box must hold -------------------------------------------------------
 
 def _html_text(h: str) -> str:
@@ -640,9 +793,9 @@ class ComposeMarkup(HTMLParser):
 def expected(m: dict, appr: dict) -> dict:
     """What the stager put in the box: the mentions (in order), then the rendered draft."""
     mentions = list(m.get("mentions") or [])
-    md = drafts._draft_text(m)
+    md = appr["body"] if m.get("snapshot") else drafts._draft_text(m)
     pages = list(m.get("pages") or [])
-    if "app" in appr:
+    if "app" in appr and not m.get("snapshot"):
         attachments = [{"name": Path(path).name, "hash": hashlib.sha256(Path(path).read_bytes()).hexdigest()}
                        for path in pages]
         if (hashlib.sha256(md.encode("utf-8")).hexdigest() != appr["bodyHash"]
@@ -763,8 +916,10 @@ async def find_chat_page(c: SenderCDP, tid: str, want_tab: str | None) -> tuple[
 
 
 async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
-    tid, h = appr["threadId"], appr["hash"]
-    check_current_draft(m, appr, want)
+    snapshot = bool(m.get("snapshot"))
+    tid, h = m["thread_id"] if snapshot else appr["threadId"], appr["hash"]
+    recheck = recheck_snapshot if snapshot else check_current_draft
+    recheck(m, appr, want)
     ds.resolve_port(a)
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{a.cdp_port}/json/version", timeout=5) as r:
@@ -796,11 +951,14 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
                 raise SendRefused("the compose box is not the staged draft: " + "; ".join(why))
             title = await c.ev(ds.op("title", "return document.title"))
             base = {"id": m["id"], "chat": m["to"], "thread_id": tid, "hash": h, "target": target, "title": title}
-            m = check_current_draft(m, appr, want)
+            m = recheck(m, appr, want)
             rec = {"event": "attempt", "id": m["id"], "decision_id": appr["decision_id"],
                    "attempt_id": uuid.uuid4().hex, "at": drafts.now(), "pid": os.getpid(), "chat": m["to"],
                    "thread_id": tid, "hash": h, "approval": appr}
-            drafts._event(m, "send-attempt", approval=appr, hash=h)
+            if snapshot:
+                rec["snapshot"] = a.snapshot_meta
+            else:
+                drafts._event(m, "send-attempt", approval=appr, hash=h)
             # Keep the final page checks adjacent to dispatch. All draft reads and hashing are above.
             # Recheck the attempts after the page checks, immediately before writing one.
             why = await diff()
@@ -819,7 +977,8 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
             except OSError as exc:
                 raise SendRefused(f"Could not write the send attempt. Nothing was pressed. {LOG_REPAIR}: {exc}") from exc
             try:
-                drafts.save(m)
+                if not snapshot:
+                    drafts.save(m)
             except (OSError, drafts.SendInterrupted) as exc:
                 try:
                     append_log({"event": "aborted", "id": m["id"], "attempt_id": rec["attempt_id"],
@@ -864,7 +1023,9 @@ async def confirm(c: SenderCDP, text: str, compose_state: str) -> dict:
 def finish(m: dict, out: dict, appr: dict) -> None:
     ev = "sent" if out["result"] == "sent" else "unconfirmed"
     append_log({"event": ev, "id": m["id"], "at": drafts.now(), "box_emptied": out.get("box_emptied"),
-                "message_shown": out.get("message_shown")})
+                "message_shown": out.get("message_shown"), **({"via": "snapshot"} if m.get("snapshot") else {})})
+    if m.get("snapshot"):
+        return
     m = drafts.load(m["id"])
     drafts._mark_sent(m, None, "send" if ev == "sent" else "send-unconfirmed", by=appr.get("by"))
     m["history"][-1]["approval"] = appr
@@ -883,6 +1044,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument("--expect-hash")
     p.add_argument("--expect-thread-id")
     p.add_argument("--expect-mentions")
+    p.add_argument("--snapshot", action="store_true")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--tab")
     p.add_argument("--cdp-port", type=int, default=None)
@@ -902,15 +1064,36 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     return a
 
 
-def send_locked(a, attempt: dict) -> dict:
-    appr = approval_from(a)
-    ws = drafts._stage_ws(a.ws)
-    m, why = preflight(a.id, appr, ws, read_log())
+def snapshot_inputs(a) -> tuple[dict, dict, dict]:
+    """(draft, want, approval) for --snapshot: everything from the receipt, nothing from the draft store."""
+    if not a.approval_file:
+        raise SendRefused("--snapshot needs --approval-file (the snapshot receipt)", 2)
+    if any(v is not None for v in (a.approved_by, a.approval_words, a.decision_id,
+                                   a.expect_hash, a.expect_thread_id, a.expect_mentions)):
+        raise SendRefused("pass --approval-file or the approval flags", 2)
+    snap = read_snapshot(a.id, a.approval_file)
+    why = snapshot_preflight(a.id, snap, read_log())
     if why:
         raise SendRefused("not sending: " + "; ".join(why))
+    m, appr = snapshot_draft(snap), snapshot_approval(snap)
+    a.snapshot_meta = {k: snap["rec"][k] for k in ("approval", "number", "version")}
+    want = expected(m, {**appr, "body": snap["body"]})
+    return m, want, appr
+
+
+def send_locked(a, attempt: dict) -> dict:
+    if a.snapshot:
+        m, want, appr = snapshot_inputs(a)
+    else:
+        appr = approval_from(a)
+        ws = drafts._stage_ws(a.ws)
+        m, why = preflight(a.id, appr, ws, read_log())
+        if why:
+            raise SendRefused("not sending: " + "; ".join(why))
+        want = None
     appr["session"] = os.environ.get("CLAUDE_CODE_SESSION_ID") or None
     try:
-        out = asyncio.run(run(a, m, expected(m, appr), appr, attempt))
+        out = asyncio.run(run(a, m, want if want is not None else expected(m, appr), appr, attempt))
         if not a.dry_run:
             finish(m, out, appr)
         return out

@@ -17,8 +17,9 @@ when the user stages them.
     whosaid drafts stakeholders [WS] --topic T [--topic T2] [--repo DIR --path P ...] [--json]
     whosaid drafts stale-check [WS] [ID] [--json]         new statements since each draft was verified
     whosaid drafts stage ID|--all [--dry-run] [--tab TARGET] [--ws WS] [--force]
+    whosaid drafts stage-file FILE [--dry-run] [--replace] [--tab TARGET]
     whosaid drafts send ID (--approved-by NAME --approval-words "..." --decision-id DID
-                         --expect-hash H --expect-thread-id TID | --approval-file F)
+                         --expect-hash H --expect-thread-id TID | --approval-file F [--snapshot])
                        [--dry-run] [--tab TARGET]
                                                           off unless WHOSAID_DRAFTS_SEND=1: press Send once on a
                                                           staged draft, with an approval record (#250)
@@ -3144,6 +3145,110 @@ def record_bypass_stage(draft_id: str, staged_text: str, out: dict | None = None
     return kind
 
 
+STAGE_FILE_THREAD = re.compile(r"^(?:19:[^\s@]+@(?:thread\.(?:v2|skype|tacv2)|unq\.gbl\.spaces)|48:notes)$")
+
+
+def read_stage_file(path: str | os.PathLike) -> dict:
+    """A stage file from an outbox outside this store: {id, destination, threadId, body_file,
+    attachments: [absolute paths of the original files], mentions: [names]}, optionally app ("teams") and
+    bodyHash (sha256 of body_file's bytes, checked when present). Other keys are ignored. Raises DraftsError
+    on anything that must not reach the browser; returns it checked, with bodyHash computed."""
+    try:
+        rec = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise DraftsError(f"stage file unreadable: {type(exc).__name__}") from None
+    if not isinstance(rec, dict):
+        raise DraftsError("stage file is not a JSON object")
+    for k in ("id", "destination", "threadId", "body_file"):
+        v = rec.get(k)
+        if not isinstance(v, str) or not v.strip() or "\n" in v or "\r" in v:
+            raise DraftsError(f"stage file needs a single-line {k}")
+    if not STAGE_FILE_THREAD.match(rec["threadId"].strip()):
+        raise DraftsError("stage file threadId is not a real Teams chat id")
+    body = Path(rec["body_file"])
+    if not body.is_absolute():
+        raise DraftsError("stage file body_file must be an absolute path")
+    try:
+        raw = body.read_bytes()
+        raw.decode("utf-8")
+    except OSError as exc:
+        raise DraftsError(f"body_file unreadable: {type(exc).__name__}") from None
+    except UnicodeDecodeError:
+        raise DraftsError("body_file is not valid UTF-8") from None
+    if not raw.strip():
+        raise DraftsError("body_file is empty")
+    got = hashlib.sha256(raw).hexdigest()
+    if "bodyHash" in rec and rec["bodyHash"] != got:
+        raise DraftsError("body_file does not match bodyHash: the content changed after the stage file was written")
+    if "app" in rec and rec["app"] != "teams":
+        raise DraftsError("stage file app is not teams")
+    atts, ments = rec.get("attachments", []), rec.get("mentions", [])
+    if not isinstance(atts, list) or not all(isinstance(a, str) and os.path.isabs(a) and os.path.isfile(a)
+                                             for a in atts):
+        raise DraftsError("stage file attachments must be a list of absolute paths to existing files")
+    if not isinstance(ments, list) or not all(isinstance(x, str) and x.strip() and "\n" not in x for x in ments):
+        raise DraftsError("stage file mentions must be a list of single-line names")
+    return {"id": rec["id"].strip(), "destination": rec["destination"].strip(), "threadId": rec["threadId"].strip(),
+            "body_file": str(body), "attachments": list(atts), "mentions": list(ments),
+            "bodyHash": got}
+
+
+def stage_file(path: str | os.PathLike, dry_run: bool = False, tab: str | None = None,
+               replace: bool = False) -> dict:
+    """Stage one draft that lives outside this store (an outbox's own ledger) from a stage file: open its chat
+    by thread id, paste the body, attach the files, under the outbox lock with every stager check (a visible
+    tab, the right chat). Never sends and never writes the store. The send that follows is
+    `drafts send ID --snapshot --approval-file F` (docs/fleet-snapshot-send.md).
+    Returns {id, staged, exit, bodyHash, ...}: exit 0 staged (staged: true) or dry-run (result "dry-run"),
+    1 refused, failed or not proven staged, 2 bad file."""
+    try:
+        sf = read_stage_file(path)
+    except DraftsError as exc:
+        return {"id": None, "staged": False, "exit": 2, "error": str(exc)}
+    out = {"id": sf["id"], "to": sf["destination"], "thread_id": sf["threadId"], "bodyHash": sf["bodyHash"]}
+    if (ddir(sf["id"]) / "draft.json").exists():
+        return {**out, "staged": False, "exit": 1, "error": f"{sf['id']} is also a whosaid draft: stage it with "
+                "`whosaid drafts stage`, or use a new id"}
+    argv = ["--chat", sf["destination"], "--thread-id", sf["threadId"], "--md", sf["body_file"]]
+    for a in sf["attachments"]:
+        argv += ["--attach", a]
+    for x in sf["mentions"]:
+        argv += ["--mention", x]
+    if replace:
+        argv += ["--replace", "--only-these-attachments"]
+    if tab:
+        argv += ["--tab", tab]
+    cmd = stager()
+    if dry_run:
+        return {**out, "staged": False, "exit": 0, "result": "dry-run", "would_run": cmd + argv}
+    try:
+        acquire_lock(f"stage-file {sf['id']}")
+    except DraftsError as exc:
+        return {**out, "staged": False, "exit": 1, "error": str(exc)}
+    try:
+        env = {**os.environ, "TEAMS_OUTBOX_LOCK": str(_lock_path())}
+        print(f"{sf['id']}: staging into {sf['destination']}; hands off the chat app (no Enter, no Send) until it "
+              "finishes", file=sys.stderr, flush=True)
+        try:
+            r = subprocess.run(cmd + argv, capture_output=True, text=True, env=env, timeout=300)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            r = subprocess.CompletedProcess(cmd, 1, "", str(exc))
+    finally:
+        release_lock()
+    tail = (r.stdout or "").strip().splitlines()[-1:] or [""]
+    if r.returncode != 0:
+        return {**out, "staged": False, "exit": 1, "error": f"stager exit {r.returncode}: {_stager_msg(r)}"}
+    try:  # exit 0 means staged only with the stager's proof: its result line, text in the box, nothing sent
+        res = json.loads(tail[0])
+    except ValueError:
+        res = None
+    if not isinstance(res, dict) or res.get("sent") is not False or not isinstance(res.get("chars"), int) \
+            or res["chars"] <= 0:
+        return {**out, "staged": False, "exit": 1, "stager": tail[0],
+                "error": "the stager exited 0 without a result showing the text in the compose box: not staged"}
+    return {**out, "staged": True, "exit": 0, "result": "staged", "stager": tail[0]}
+
+
 def stager() -> list[str]:
     """WHOSAID_DRAFTS_STAGER when set (any chat app), else the built-in Teams web stager."""
     cmd = os.environ.get("WHOSAID_DRAFTS_STAGER", "").strip()
@@ -3433,14 +3538,16 @@ def send(draft_id: str, approved_by: str | None = None, approval_words: str | No
          decision_id: str | None = None, approval_file: str | None = None, expect_hash: str | None = None,
          dry_run: bool = False, tab: str | None = None, cdp_port: int | None = None,
          ws: str | os.PathLike | None = None, *, expect_thread_id: str | None = None,
-         expect_mentions: list[str] | None = None) -> dict:
-    """Run the sender under the outbox lock. Exit 1 means no input, 2 means usage, and 3 means delivery unclear."""
+         expect_mentions: list[str] | None = None, snapshot: bool = False) -> dict:
+    """Run the sender under the outbox lock. Exit 1 means no input, 2 means usage, and 3 means delivery unclear.
+    snapshot: send the fleet outbox snapshot receipt in approval_file, not a draft from this store."""
     if os.environ.get(SEND_SWITCH) != "1":
         return send_error(f"sending is off: set {SEND_SWITCH}=1 to allow it (off by default)", draft_id=draft_id)
-    try:
-        load(draft_id)
-    except (DraftsError, OSError, ValueError) as exc:
-        return send_error(str(exc), draft_id=draft_id)
+    if not snapshot:
+        try:
+            load(draft_id)
+        except (DraftsError, OSError, ValueError) as exc:
+            return send_error(str(exc), draft_id=draft_id)
 
     argv = [draft_id]
     for flag, v in (("--approved-by", approved_by), ("--approval-words", approval_words),
@@ -3451,6 +3558,8 @@ def send(draft_id: str, approved_by: str | None = None, approval_words: str | No
                     ("--cdp-port", str(cdp_port) if cdp_port else None)):
         if v is not None:
             argv += [flag, v]
+    if snapshot:
+        argv.append("--snapshot")
     if dry_run:
         argv.append("--dry-run")
     try:
@@ -3852,6 +3961,13 @@ def build_parser() -> argparse.ArgumentParser:
                    help="with --edit: the new text may be much longer than the sent one")
     a.add_argument("--force", action="store_true",
                    help="stage a new-chat draft even though its text already went out in some chat")
+    a = sub.add_parser("stage-file", help="stage one draft kept outside this store from a stage file (JSON: id, "
+                                          "destination, threadId, body_file, attachments, mentions); never sends")
+    a.add_argument("file")
+    a.add_argument("--dry-run", action="store_true")
+    a.add_argument("--tab")
+    a.add_argument("--replace", action="store_true",
+                   help="overwrite text already in the compose box and drop its old attachments")
     a = sub.add_parser("send", help="off unless WHOSAID_DRAFTS_SEND=1: press Send once on a staged draft, with an "
                                     "approval record (who, their words, a decision id); at most once per draft")
     a.add_argument("id")
@@ -3862,6 +3978,9 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--expect-hash", help="approved content hash (required without --approval-file)")
     a.add_argument("--expect-thread-id", help="approved Teams thread id (required without --approval-file)")
     a.add_argument("--expect-mentions", help="approved ordered JSON mentions array (required for multiple mentions)")
+    a.add_argument("--snapshot", action="store_true",
+                   help="send the fleet outbox snapshot receipt in --approval-file (its body_file, attachments and "
+                        "threadId), not a draft from this outbox")
     a.add_argument("--dry-run", action="store_true", help="every check, no input dispatched, nothing logged")
     a.add_argument("--tab")
     a.add_argument("--cdp-port", type=int)
@@ -4078,11 +4197,18 @@ def main(argv: list[str] | None = None) -> int:
                     with send_signal_handlers():
                         r = send(args.id, args.approved_by, args.approval_words, args.decision_id, args.approval_file,
                                  args.expect_hash, args.dry_run, args.tab, args.cdp_port, args.ws,
-                                 expect_thread_id=args.expect_thread_id, expect_mentions=mentions)
+                                 expect_thread_id=args.expect_thread_id, expect_mentions=mentions,
+                                 snapshot=args.snapshot)
                 except SendInterrupted as exc:
                     r = send_error(str(exc), exit_code=1 if args.dry_run else 3, draft_id=args.id)
             if r.get("error"):
                 print(f"send: {r['error']}", file=sys.stderr)
+            print(json.dumps(r))
+            return int(r["exit"])
+        elif c == "stage-file":
+            r = stage_file(args.file, args.dry_run, args.tab, args.replace)
+            if r.get("error"):
+                print(f"stage-file: {r['error']}", file=sys.stderr)
             print(json.dumps(r))
             return int(r["exit"])
         elif c == "stage":
