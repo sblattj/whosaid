@@ -234,6 +234,8 @@
   // The @ picker on the compose box. Like the real one (as far as #209 knows), it finds nobody for a query
   // holding a one-letter word ("@Ana B"); "@Ana" lists everyone whose name starts with it.
   const people = ["Ana B", "Ana Bell", "Bo Chen"];
+  // ?addsome=1: the @ list also offers an "Add someone to the chat" row; clicking it must never happen
+  if (new URLSearchParams(location.search).get("addsome") === "1") people.push("Add someone to the chat");
   const box = document.querySelector('#compose [data-tid="ckeditor"]');
   let list = null;
   const close = () => { if (list) { list.remove(); list = null; } };
@@ -253,6 +255,7 @@
       o.setAttribute("data-rect", `220,${600 + 30 * i},300,28`);
       o.innerHTML = `<div>${p}</div><div>Available</div>`;
       o.addEventListener("click", () => {
+        if (p.startsWith("Add someone")) fx.add_someone_clicks = (fx.add_someone_clicks || 0) + 1;
         const last = [...box.childNodes].reverse().find(n => n.nodeType === 3 && n.data.includes("@"));
         last.data = last.data.slice(0, last.data.lastIndexOf("@"));
         const m = document.createElement("span");
@@ -268,7 +271,40 @@
   };
   box.addEventListener("input", refresh);
   box.addEventListener("keydown", e => { if (e.key === "Escape") close(); if (e.key === "Enter") fx.sent = true; });
-  box.addEventListener("paste", e => { e.preventDefault(); box.insertAdjacentHTML("beforeend", e.clipboardData.getData("text/html")); });
+  // Link preview card (fake Teams): ?preview=ok adds a card with a "Remove URL Preview" button inside #compose once a
+  // pasted draft holds a link, which the button removes; ?preview=stuck is a button that does nothing;
+  // ?preview=late adds it 25 ms after the paste; ?preview=again adds a second card when the first is removed.
+  // ?sentpreview=1: a sent message in the list has its own "Remove URL Preview" button (fx.sent_preview_clicks).
+  const pv = q.get("preview");
+  fx.preview_clicks = 0; fx.sent_preview_clicks = 0; fx.preview_removed = 0;
+  const addCard = (n) => {
+    const card = document.createElement("div");
+    card.setAttribute("data-tid", "link-preview"); card.setAttribute("data-rect", `210,${650 - 40 * n},500,36`);
+    const b = document.createElement("button");
+    b.setAttribute("aria-label", "Remove URL Preview"); b.setAttribute("data-rect", `680,${654 - 40 * n},24,24`);
+    b.addEventListener("click", () => {
+      fx.preview_clicks++;
+      if (pv === "stuck") return;
+      card.remove(); fx.preview_removed++;
+      if (pv === "again" && fx.preview_removed === 1) addCard(1);
+    });
+    card.appendChild(b);
+    document.getElementById("compose").appendChild(card);
+  };
+  if (q.get("sentpreview") === "1") {
+    const it = document.createElement("div");
+    it.setAttribute("data-tid", "chat-pane-item"); it.setAttribute("data-rect", "200,340,800,60");
+    it.innerHTML = '<div data-tid="chat-pane-message" data-rect="220,345,500,30">see https://example.com/old</div>' +
+      '<button aria-label="Remove URL Preview" data-rect="900,350,24,24"></button>';
+    it.querySelector("button").addEventListener("click", () => { fx.sent_preview_clicks++; });
+    document.querySelector('[data-tid="message-pane-body"]').appendChild(it);
+  }
+  box.addEventListener("paste", e => {
+    e.preventDefault();
+    const h = e.clipboardData.getData("text/html");
+    box.insertAdjacentHTML("beforeend", h);
+    if (pv && /<a /.test(h)) { if (pv === "late") setTimeout(() => addCard(0), 25); else addCard(0); }
+  });
 })();
 </script>
 </body></html>

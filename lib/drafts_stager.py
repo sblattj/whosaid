@@ -72,8 +72,18 @@ the paste, the edit box inside the message item is re-read for up to 0.8 s (#221
 mode a click on a Done/Save control is refused too. Messages from others after it in the chat view stop
 it (exit 1) unless --allow-newer (#209). Not combinable with --attach/--mention/--replace/--new-chat (exit 2). Output: {"sent": false, "saved": false, "edit": true, "chat", "chars", "links"}.
 
+LINK PREVIEWS: Teams web adds an automatic preview card to the compose box when the pasted draft holds a URL,
+and the sender then refuses it or sends the card. After the paste and the attachments the stager waits up to
+$WHOSAID_STAGER_PREVIEW_WAIT seconds (default 3, scaled by $WHOSAID_STAGER_TIME_SCALE; 0 = look once, no wait) for a
+card (none is waited for when the draft has no URL), then presses every "Remove URL Preview" control inside the
+compose FOOTER with a real mouse press (hit-tested to still be that control, inside the footer and never inside a
+sent message, [data-tid="chat-pane-item"]). Teams can add the card late or re-add one, so after a removal it
+looks once more after a short wait. A card still there at the end is exit 1 "a link preview is still in the
+compose box". Nothing else is ever pressed by this step.
+MENTIONS NEVER PICK AN "ADD SOMEONE" ROW: a --mention NAME that reads like "Add someone to the chat" is exit 2.
+
 Output: the last stdout line is {"sent": false, "chat": <title>, "chars": n, "links": n,
-"attachments": n, "mentions": n}. Errors go to stderr, exit 1; usage errors exit 2.
+"attachments": n, "mentions": n, "previews_removed": n}. Errors go to stderr, exit 1; usage errors exit 2.
 Runtime dep: websockets (`uv run --with websockets`). Poll intervals scale by
 $WHOSAID_STAGER_TIME_SCALE (float, default 1; tests use a small one).
 
@@ -123,6 +133,9 @@ Wave 2 ops:
   group_name_value {}             the Group name input's value, or null
   mention_count {}                int, mention elements in the compose box
   mention_find {name}             {"total": n, "matches": [{x,y}]} like people_find, for the @ list
+  preview_find {}                 {"total": n, "xy": [{x,y}]} "Remove URL Preview" controls in the compose footer,
+                                  never inside a chat-pane-item (null: none; a fake may omit the op)
+  preview_hit  {x, y}             bool, the element at x,y is (inside) such a control
 Wave 3 ops (--edit-sent):
   own_msgs     {}                 [{text}] your messages rendered in the chat, oldest first
   msg_more     {key}              null when none of your messages starts with key, else scrolls it into view and
@@ -651,6 +664,15 @@ JS_TO_FIELD = ("const nm=t=>(t||'').replace(/\\s+/g,' ').trim();"
                ".map(e=>nm(((e.innerText||e.textContent)||'').split('\\n')[0])).filter(Boolean))];"
                "const names=aria.replace(/^To:\\s*/i,'').split(',').map(nm).filter(Boolean);"
                "return {aria,text,chips,names}")
+# Link preview cards: only controls inside the compose FOOTER, and never inside a sent message.
+PREVIEW_REMOVE_SEL = '[aria-label="Remove URL Preview" i]'
+SENT_ITEM_SEL = '[data-tid="chat-pane-item"]'
+_PREVIEWS = (_FOOTER_JS + "const foot=FOOT();const prev=e=>e.matches(" + json.dumps(PREVIEW_REMOVE_SEL) + ")&&!e.closest("
+             + json.dumps(SENT_ITEM_SEL) + ");")
+JS_PREVIEW_FIND = (_XY + _PREVIEWS + "if(!foot)return {total:0,xy:[]};const l=[...foot.querySelectorAll("
+                   + json.dumps(PREVIEW_REMOVE_SEL) + ")].filter(prev);return {total:l.length,xy:l.map(xy).filter(Boolean)}")
+JS_PREVIEW_HIT = (_PREVIEWS + "const e=document.elementFromPoint(A.x,A.y);const b=e&&e.closest("
+                  + json.dumps(PREVIEW_REMOVE_SEL) + ");return !!(foot&&b&&prev(b)&&foot.contains(b))")
 JS_MENTION_COUNT = f"return (ED()?.querySelectorAll({json.dumps(MENTION_SEL)}).length)||0"
 JS_MENTION_FIND = _XY + _OPTS
 _OWN = (f"const own=()=>[...document.querySelectorAll({json.dumps(OWN_MSG_SEL)})];"
@@ -1384,6 +1406,57 @@ async def mention_list_open(c: CDP, name: str, secs: float = 2.5) -> bool:
     return False
 
 
+# A picker row that adds people to the chat instead of naming one ("Add someone to the chat").
+ADD_SOMEONE_RE = re.compile(r"^\s*add\s+(someone|people|a person|members?|participants?)\b", re.I)
+
+
+def preview_wait() -> float:
+    """Seconds to wait for Teams to add a link preview card ($WHOSAID_STAGER_PREVIEW_WAIT, default 3)."""
+    try:
+        return max(0.0, float(os.environ.get("WHOSAID_STAGER_PREVIEW_WAIT") or 3))
+    except ValueError:
+        return 3.0
+
+
+async def remove_link_previews(c: CDP, expect: bool) -> int:
+    """Press "Remove URL Preview" on every link preview card in the compose footer; return how many were pressed.
+    EXPECT (the draft holds a URL): first wait up to preview_wait() for a card, polling every 0.25 s (scaled).
+    Teams adds the card some time after the paste and may add another once the first is gone, so after a removal
+    it looks once more after a short wait. A card left at the end raises."""
+    async def find() -> dict:
+        return (await c.ev(op("preview_find", JS_PREVIEW_FIND))) or {"total": 0, "xy": []}
+
+    seen = await find()
+    for _ in range(int(preview_wait() / 0.25) if expect else 0):
+        if seen["total"]:
+            break
+        await nap(0.25)
+        seen = await find()
+    removed, rechecked = 0, False
+    for _ in range(10):
+        if not seen["total"]:
+            if not removed or rechecked:
+                break
+            rechecked = True  # the one late look: Teams may add a second card once the first is gone
+            await nap(1.0)
+            seen = await find()
+            continue
+        if not seen["xy"] or removed >= 4:  # a control that does nothing is pressed a few times, not forever
+            break
+        pt = seen["xy"][0]
+        if not await c.ev(op("preview_hit", JS_PREVIEW_HIT, x=pt["x"], y=pt["y"])):
+            raise StagerError("a link preview's remove control is not inside the compose box; stopping")
+        await c.click(pt["x"], pt["y"])
+        removed += 1
+        await nap(0.5)
+        seen = await find()
+    seen = await find()
+    if seen["total"]:
+        raise StagerError("a link preview is still in the compose box; remove it in Teams by hand "
+                          "(its Remove URL Preview button) before sending")
+    return removed
+
+
 def mention_queries(name: str) -> list[str]:
     """What to type after @ for NAME: the full name, then (when it has a one-letter token, like "Ana B")
     the name without those tokens, since the picker finds nothing for a one-letter word. The pick is
@@ -1443,6 +1516,8 @@ async def watch_box(c: CDP, inserted: int, typed: bool = True, min_len: int = 0)
 async def insert_mentions(c: CDP, names: list[str]):
     inserted = 0  # mentions this stage put in the box; a drop below it means the box was emptied (sent?)
     for name in names:
+        if ADD_SOMEONE_RE.match(name):
+            raise StagerError(f"refusing --mention {name!r}: that is an add-people row, not a person", 2)
         await watch_box(c, inserted, typed=inserted > 0)  # between steps (#221)
         before = await c.ev(op("mention_count", JS_MENTION_COUNT))
         m = None
@@ -1723,6 +1798,8 @@ async def stage(a) -> dict:
             if a.focus:  # opt-in: raising the browser takes the user's focus
                 step("focusing the tab")
                 await bring_to_front(c, tid)
+            step("removing link previews")
+            previews = await remove_link_previews(c, bool(pasted.get("links")) or "http" in plain)
             await c.ev(op("caret_end", JS_CARET))
             fin = await c.ev(op("final", JS_FINAL))
             measured = max(len(await chip_names(c) or []),  # chips actually in the compose box, not what was asked
@@ -1732,7 +1809,7 @@ async def stage(a) -> dict:
                 title = await c.ev(op("title", "return document.title")) or title  # "chat": where the text is now
             out = {"sent": False, "chat": title, "chars": fin["len"], "links": fin["links"],
                    "attachments": measured, "mentions": len(a.mention), "focused": bool(a.focus),
-                   "tab": a.tab_state}
+                   "tab": a.tab_state, "previews_removed": previews}
             if reused:
                 out["existing_chat"] = True  # New message landed in the chat these people already have
             if a.thread_id and known:
@@ -2158,6 +2235,8 @@ def check_args(a: argparse.Namespace, env=os.environ) -> None:
     for m in a.mention:
         if not m.strip() or "\n" in m or "\r" in m:
             raise StagerError("--mention must be a single-line name", 2)
+        if ADD_SOMEONE_RE.match(m):
+            raise StagerError(f"refusing --mention {m!r}: that is an add-people row, not a person", 2)
     if not os.path.isfile(a.md):
         raise StagerError(f"--md file not found: {a.md}", 2)
     try:
