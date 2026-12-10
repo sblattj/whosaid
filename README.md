@@ -1028,7 +1028,11 @@ live_cache_since = "14d"   # how far back each pass looks (default 14d)
 The first read takes a few seconds (the store is copied, then decoded with the vendored MIT
 `ccl_chromium_reader`, see `lib/vendor/README.md`); the decoded result is cached in
 `~/.cache/whosaid/teams-live.json` (mode 600) until Teams writes again. `WHOSAID_TEAMS_CACHE`
-points at a different IndexedDB directory (`off` disables the cache in `whosaid drafts`). Over MCP,
+points at a different IndexedDB directory (`off` disables the cache in `whosaid drafts`), such as a
+browser profile's when you use Teams on the web. Teams keeps its store under the site it runs at,
+`teams.microsoft.com` or `teams.cloud.microsoft` (where Teams web now runs); when the directory
+holds both, the one written last is read, and `--origin` or `WHOSAID_TEAMS_ORIGIN` picks one
+(`whosaid teams cache-status` says which it read). Over MCP,
 `whosaid_teams_live` reads the same data. `whosaid drafts stage` and `mark-sent --check` also look
 at the cache, so a message you sent minutes ago counts before it is ingested. It is your own
 data on your own disk, but check your organization's policy before syncing chats into files.
@@ -2041,6 +2045,7 @@ the absolute path to the `whosaid` script for `command` if it is not on the clie
 | `WHOSAID_TEAMS_IMAGE_HOSTS` | Comma list of hosts `whosaid teams live --fetch-images` may GET inline images from (subdomains included; default the Teams and Skype image hosts and `graph.microsoft.com`). |
 | `WHOSAID_TEAMS_IMAGE_CACHE` | The Teams service worker CacheStorage directory `whosaid teams live --json` and `whosaid_teams_live` look up inline images in (default: `Service Worker/CacheStorage` beside the Teams IndexedDB directory). |
 | `WHOSAID_TEAMS_CACHE` | The Teams IndexedDB directory `whosaid teams live/chats/sync/calendar`, `whosaid_teams_live` and `whosaid_teams_calendar` read (default: the new Teams desktop app's on macOS); `off` keeps `whosaid drafts` from reading it. |
+| `WHOSAID_TEAMS_ORIGIN` | Which Teams store in that directory to read: `teams.microsoft.com` or `teams.cloud.microsoft` (default: whichever Teams wrote last). Same as `--origin` on `whosaid teams live/chats/sync/cache-status`. |
 | `WHOSAID_BIN` | The `whosaid` command the watcher runs (default: the script that launched `whosaid watch`). |
 | `WHOSAID_COMMITMENTS_HOOK` | Default hook for dev-commitments extraction (`ingest --commitments`), overridden per-run by `--hook`. Receives the transcript on stdin plus `WHOSAID_SPEAKERS`/`WHOSAID_ROLES`. |
 | `HF_HOME` | Hugging Face cache location (where the Whisper model lands). |

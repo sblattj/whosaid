@@ -6,6 +6,12 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Fixed
+- The Teams cache reader (`whosaid teams live|chats|sync|cache-status|calendar`, `whosaid_teams_live`, and the drafts checks) now finds the `teams.cloud.microsoft` store as well as `teams.microsoft.com`. Teams on the web now runs at `teams.cloud.microsoft`, so a browser profile's IndexedDB directory set in `WHOSAID_TEAMS_CACHE` held only `https_teams.cloud.microsoft_0.indexeddb.leveldb` and the reader said there was no cache. When both stores are there, the one Teams wrote last is read.
+
+### Added
+- `--origin teams.microsoft.com|teams.cloud.microsoft` on `whosaid teams live|chats|sync|cache-status`, and `WHOSAID_TEAMS_ORIGIN`, force which store is read. A `WHOSAID_TEAMS_CACHE` that names one `<origin>.leveldb` directory reads that one. `cache-status --json` reports `origin`, and the "no Teams cache" message names both stores it looked for.
+
 ## [1.63.0] - 2026-12-10
 
 ### Added

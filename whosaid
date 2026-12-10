@@ -307,7 +307,11 @@ USAGE
                                         no Graph, nothing to rate-limit; only what
                                         the app has synced). --chat matches a name
                                         substring or chat id. WHOSAID_TEAMS_CACHE
-                                        points at another IndexedDB dir.
+                                        points at another IndexedDB dir; it may
+                                        hold the teams.microsoft.com or the
+                                        teams.cloud.microsoft store, and the one
+                                        written last is read (--origin or
+                                        WHOSAID_TEAMS_ORIGIN picks one).
   whosaid teams chats [--since 7d] [--ws DIR] [--json]
                                         Conversations in the cache, newest first.
   whosaid teams sync [DIR] [--since 14d] [--dry-run] [--json]

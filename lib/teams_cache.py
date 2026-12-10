@@ -22,8 +22,11 @@ ids the workspace does not have yet, so folders an earlier scrape wrote are left
 unless something is new. status says where the cache is and how fresh it is.
 
 Cache location: WHOSAID_TEAMS_CACHE (the IndexedDB directory, or one
-https_teams.microsoft.com_0.indexeddb.leveldb inside it), else the macOS new-Teams path
+https_teams.<host>_0.indexeddb.leveldb inside it), else the macOS new-Teams path
 ~/Library/Containers/com.microsoft.teams2/.../EBWebView/WV2Profile_tfw/IndexedDB.
+Teams keeps its store under the origin it runs at: teams.microsoft.com, or teams.cloud.microsoft
+(where Teams web now runs). When the directory holds both, the one written last is read;
+WHOSAID_TEAMS_ORIGIN (or --origin) forces one, and a leveldb path names its own.
 The store is copied to a temp dir before reading (Teams holds a lock on it and keeps
 writing); the decoded result is kept in ~/.cache/whosaid/teams-live.json keyed on the
 store's file sizes and mtimes, so repeat reads while nothing changed are instant.
@@ -61,7 +64,8 @@ _LIB = Path(__file__).resolve().parent
 sys.path.insert(0, str(_LIB))
 import call_account  # noqa: E402
 
-ORIGIN = "https_teams.microsoft.com_0.indexeddb"
+ORIGIN = "https_teams.microsoft.com_0.indexeddb"  # the desktop app's origin, and the default
+ORIGINS = (ORIGIN, "https_teams.cloud.microsoft_0.indexeddb")  # Teams web now runs at teams.cloud.microsoft
 DEFAULT_CACHE = (Path.home() / "Library/Containers/com.microsoft.teams2/Data/Library/Application Support"
                  / "Microsoft/MSTeams/EBWebView/WV2Profile_tfw/IndexedDB")
 SCRAPER = "teams-local-cache@1"
@@ -80,22 +84,76 @@ class CacheError(Exception):
 
 # ---- where and how fresh -------------------------------------------------------------
 
+_PINNED: dict[Path, str] = {}  # IndexedDB dir -> origin, for a cache given as one <origin>.leveldb path
+
+
 def cache_dir(path: str | os.PathLike | None = None) -> Path:
-    """The IndexedDB directory holding <ORIGIN>.leveldb."""
+    """The IndexedDB directory holding <origin>.leveldb (see origin())."""
     p = Path(os.path.expanduser(str(path or os.environ.get("WHOSAID_TEAMS_CACHE") or DEFAULT_CACHE)))
     if p.name.endswith(".indexeddb.leveldb"):
+        _PINNED[p.parent] = p.name[: -len(".leveldb")]
         p = p.parent
+    else:
+        _PINNED.pop(p, None)
     return p
 
 
+def _origin_name(value: str) -> str:
+    """WHOSAID_TEAMS_ORIGIN as a store name: teams.cloud.microsoft, https://teams.cloud.microsoft
+    and https_teams.cloud.microsoft_0.indexeddb all mean https_teams.cloud.microsoft_0.indexeddb."""
+    v = value.strip().rstrip("/")
+    if v.endswith(".leveldb"):
+        v = v[: -len(".leveldb")]
+    if v.startswith("https_") and v.endswith(".indexeddb"):
+        return v
+    host = v.split("://", 1)[-1]
+    return f"https_{host}_0.indexeddb"
+
+
+def _written(ldb: Path) -> float:
+    """When Teams last wrote a store: its newest file's mtime (0 when it has none)."""
+    try:
+        return max((f.stat().st_mtime for f in ldb.iterdir() if f.is_file() and f.name != "LOCK"), default=0)
+    except OSError:
+        return 0
+
+
+def origin(d: Path) -> str:
+    """The store name (https_<host>_0.indexeddb) to read in IndexedDB dir d.
+
+    WHOSAID_TEAMS_ORIGIN forces one, then a cache given as a <origin>.leveldb path keeps its own;
+    otherwise, of the known origins present, the one written last (the desktop app's when none is)."""
+    forced = os.environ.get("WHOSAID_TEAMS_ORIGIN")
+    if forced:
+        return _origin_name(forced)
+    if d in _PINNED:
+        return _PINNED[d]
+    present = [o for o in ORIGINS if (d / f"{o}.leveldb").is_dir()]
+    if not present:
+        return ORIGIN
+    return max(present, key=lambda o: _written(d / f"{o}.leveldb"))
+
+
+def _host(o: str) -> str:
+    return o.removeprefix("https_").removesuffix("_0.indexeddb")
+
+
 def _leveldb(d: Path) -> Path:
-    return d / f"{ORIGIN}.leveldb"
+    return d / f"{origin(d)}.leveldb"
+
+
+def _missing(d: Path) -> str:
+    """The 'no Teams cache' message, naming every origin looked for."""
+    if os.environ.get("WHOSAID_TEAMS_ORIGIN") or d in _PINNED:
+        return f"no Teams cache at {_leveldb(d)}"
+    return f"no Teams cache in {d} (looked for {' and '.join(f'{o}.leveldb' for o in ORIGINS)})"
 
 
 def fingerprint(d: Path) -> str:
     """Changes whenever Teams writes: names, sizes and mtimes of the store's files."""
     h = hashlib.sha256(str(CACHE_VERSION).encode())
-    for sub in (_leveldb(d), d / f"{ORIGIN}.blob"):
+    o = origin(d)
+    for sub in (d / f"{o}.leveldb", d / f"{o}.blob"):
         if not sub.is_dir():
             continue
         for f in sorted(sub.rglob("*")):
@@ -109,11 +167,12 @@ def status(path=None) -> dict:
     d = cache_dir(path)
     ldb = _leveldb(d)
     if not ldb.is_dir():
-        return {"ok": False, "cache": str(d), "error": f"no Teams cache at {ldb}",
-                "hint": "install and sign in to the new Teams desktop app, or set WHOSAID_TEAMS_CACHE"}
+        return {"ok": False, "cache": str(d), "error": _missing(d),
+                "hint": "install and sign in to the new Teams desktop app, or set WHOSAID_TEAMS_CACHE "
+                        "(and WHOSAID_TEAMS_ORIGIN to pick teams.microsoft.com or teams.cloud.microsoft)"}
     files = [f for f in ldb.iterdir() if f.is_file()]
     newest = max((f.stat().st_mtime for f in files), default=0)
-    return {"ok": True, "cache": str(d), "files": len(files),
+    return {"ok": True, "cache": str(d), "origin": _host(ldb.name.removesuffix(".leveldb")), "files": len(files),
             "bytes": sum(f.stat().st_size for f in files),
             "written_at": datetime.fromtimestamp(newest, timezone.utc).isoformat()[:19] + "Z",
             "written_seconds_ago": int(time.time() - newest)}
@@ -141,9 +200,9 @@ def _plain(v):
     return str(v)
 
 
-def _snapshot(d: Path) -> Path:
+def _snapshot(d: Path, o: str) -> Path:
     tmp = Path(tempfile.mkdtemp(prefix="whosaid-teams-"))
-    for sub in (f"{ORIGIN}.leveldb", f"{ORIGIN}.blob"):
+    for sub in (f"{o}.leveldb", f"{o}.blob"):
         src = d / sub
         if src.is_dir():
             shutil.copytree(src, tmp / sub, ignore=shutil.ignore_patterns("LOCK"))
@@ -160,14 +219,15 @@ def read_dbs(reader, path=None):
     """
     d = cache_dir(path)
     if not _leveldb(d).is_dir():
-        raise CacheError(f"no Teams cache at {_leveldb(d)} (set WHOSAID_TEAMS_CACHE)")
+        raise CacheError(f"{_missing(d)} (set WHOSAID_TEAMS_CACHE)")
+    o = origin(d)
     sys.path.insert(0, str(_LIB / "vendor"))
     from ccl_chromium_reader import ccl_chromium_indexeddb as idb  # vendored, MIT
     last: Exception | None = None
     for attempt in range(2):  # Teams may be mid-write when we copy; a second copy settles it
-        snap = _snapshot(d)
+        snap = _snapshot(d, o)
         try:
-            w = idb.WrappedIndexDB(str(snap / f"{ORIGIN}.leveldb"), str(snap / f"{ORIGIN}.blob"))
+            w = idb.WrappedIndexDB(str(snap / f"{o}.leveldb"), str(snap / f"{o}.blob"))
             dbs: dict[str, int] = {}
             accounts: dict[str, str] = {}  # whose database each one is, from its name
             for x in w.database_ids:
@@ -527,7 +587,7 @@ def load(path=None, channels: bool = False, use_cache: bool = True) -> dict:
     """decode(read_store()) with a cache keyed on the store's fingerprint."""
     d = cache_dir(path)
     if not _leveldb(d).is_dir():
-        raise CacheError(f"no Teams cache at {_leveldb(d)} (set WHOSAID_TEAMS_CACHE)")
+        raise CacheError(f"{_missing(d)} (set WHOSAID_TEAMS_CACHE)")
     fp = fingerprint(d) + (":channels" if channels else "") + ":rosters1:account1:images1"  # bump when decode()'s output grows
     cf = _cache_file()
     if use_cache:
@@ -1181,10 +1241,15 @@ def main(argv: list[str] | None = None) -> int:
         if p in (pl, pc, ps):
             p.add_argument("--cache", default=None, help="IndexedDB dir (default: WHOSAID_TEAMS_CACHE or the Teams app's)")
             p.add_argument("--channels", action="store_true", help="include team channel posts")
+        p.add_argument("--origin", default=None,
+                       help="store to read: teams.microsoft.com or teams.cloud.microsoft (default: WHOSAID_TEAMS_ORIGIN, "
+                            "else whichever was written last)")
         if p in (pl, pc) and not any(a.dest == "ws" for a in p._actions):
             p.add_argument("--ws", default=os.environ.get("WHOSAID_WORKSPACE"),
                            help="workspace whose ingested chat names to reuse")
     a = ap.parse_args(argv)
+    if a.origin:
+        os.environ["WHOSAID_TEAMS_ORIGIN"] = a.origin
     try:
         if a.cmd == "status":
             res = status()
