@@ -146,11 +146,19 @@ final class AppModel {
     guard let ws = paths.workspace else { return }
     Task {
       let w = await Task.detached {
-        FolderWatcher(path: ws) { Task { @MainActor in await AppModelLocator.model?.refreshHealth() } }
+        FolderWatcher(path: ws) { Task { @MainActor in await AppModelLocator.model?.workspaceChanged() } }
       }.value
       // two quick calls: the first to land wins, the other is cancelled, never two live watchers
       if paths.workspace == ws, watcher == nil { watcher = w } else { w?.cancel() }
     }
+  }
+
+  /// Refresh the visible library after the watcher finishes indexing new meetings.
+  func workspaceChanged() async {
+    let ws = paths.workspace
+    await refreshHealth()
+    guard ws == paths.workspace, meetingsLoaded, case .ready = health else { return }
+    await loadMeetings(force: true)
   }
 
   func restartStream() {
@@ -232,9 +240,9 @@ final class AppModel {
 
   func loadMeetings(force: Bool = false) async {
     guard let ws = paths.workspace, let mcp, force || !meetingsLoaded else { return }
-    let r = try? await mcp.call("whosaid_meetings", ["workspace": .string(ws), "limit": .number(500), "compact": .bool(false)],
-                                timeout: 60)
-    meetings = (r?["meetings"]?.array ?? []).compactMap(MeetingSummary.init)
+    guard let r = try? await mcp.call("whosaid_meetings", ["workspace": .string(ws), "limit": .number(500), "compact": .bool(false)],
+                                      timeout: 60), paths.workspace == ws, let rows = r["meetings"]?.array else { return }
+    meetings = rows.compactMap(MeetingSummary.init)
     meetingsLoaded = true
   }
 

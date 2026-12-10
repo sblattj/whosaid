@@ -6,6 +6,9 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Corregido — 2026-12-10
+- La biblioteca actualiza la lista de reuniones cuando el vigilante termina de indexar, sin cerrar la aplicación.
+
 ## [1.61.1] - 2026-12-09
 
 ### Fixed
