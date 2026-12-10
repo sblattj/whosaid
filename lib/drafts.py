@@ -3223,14 +3223,16 @@ def posted(thread_id: str, since: str | None = None, body_file: str | os.PathLik
                    if m.get("chat_id") == tid and m.get("self") and int(m.get("epoch_ms") or 0) >= floor),
                   key=lambda m: (int(m["epoch_ms"]), str(m.get("message_id"))))
     out["self"] = {"name": (data.get("self") or {}).get("name")}
-    out["posts"] = [{"message_id": m.get("message_id"), "epoch_ms": int(m["epoch_ms"]),
+    out["posts"] = [{"mid": str(m.get("message_id")), "message_id": m.get("message_id"), "mine": True,
+                     "epoch_ms": int(m["epoch_ms"]),
                      "at": _iso_z(int(m["epoch_ms"])), "text": readback_norm(m.get("text") or "")} for m in rows]
     if body is None:
         return {**out, "exit": 0}
     matched, near = [], []
     for m, p in zip(rows, out["posts"]):
         key = _post_key(m.get("text") or "")
-        if key == body:
+        p["matches"] = key == body
+        if p["matches"]:
             matched.append(p["message_id"])
         else:
             ratio = difflib.SequenceMatcher(None, key, body).ratio()

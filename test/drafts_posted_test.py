@@ -66,6 +66,7 @@ class PostedTest(PostedBase):
         self.assertEqual(r["posts"][0]["at"], "2025-10-09T08:53:20Z")
         self.assertEqual(r["match"]["bodyHash"], __import__("hashlib").sha256(self.body.read_bytes()).hexdigest())
         self.assertEqual(r["match"]["near"], [])
+        self.assertEqual([(x["mid"], x["mine"], x["matches"]) for x in r["posts"]], [("%d" % (T0 + 1), True, True)])
 
     def test_no_body_lists_posts_and_exits_0_even_with_none(self):
         r = drafts.posted(THREAD, data=make_data())
