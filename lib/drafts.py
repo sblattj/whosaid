@@ -18,6 +18,7 @@ when the user stages them.
     whosaid drafts stale-check [WS] [ID] [--json]         new statements since each draft was verified
     whosaid drafts stage ID|--all [--dry-run] [--tab TARGET] [--ws WS] [--force]
     whosaid drafts stage-file FILE [--dry-run] [--replace] [--tab TARGET]
+    whosaid drafts posted --thread TID [--since ISO] [--body-file F] [--json]   read-only: your own posts in a thread
     whosaid drafts send ID (--approved-by NAME --approval-words "..." --decision-id DID
                          --expect-hash H --expect-thread-id TID | --approval-file F [--snapshot])
                        [--dry-run] [--tab TARGET]
@@ -3148,6 +3149,97 @@ def record_bypass_stage(draft_id: str, staged_text: str, out: dict | None = None
 STAGE_FILE_THREAD = re.compile(r"^(?:19:[^\s@]+@(?:thread\.(?:v2|skype|tacv2)|unq\.gbl\.spaces)|48:notes)$")
 
 
+# ---- posted: was this draft posted? (offline Teams cache, read-only) ----------------------
+
+_READBACK_DROP = dict.fromkeys(map(ord, "⁠​‌‍﻿"))
+_NEAR_RATIO = 0.85
+
+
+def readback_norm(text: str) -> str:
+    """Comparable text for reading a post back: drop U+2060, U+200B, U+200C, U+200D, U+FEFF, turn U+00A0
+    into a space, collapse every whitespace run to one space, strip. Case and punctuation are kept."""
+    s = (text or "").translate(_READBACK_DROP).replace(" ", " ")
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def body_plain(markdown: str) -> str:
+    """A markdown body as the cache shows it once posted: [label](url) becomes label, the markers * _ `
+    and leading list, heading and quote markers go, case is kept, then readback_norm. (The cache renders a
+    link as "label (url)"; posted() drops that " (url)" from the post side before comparing.)"""
+    s = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", markdown or "")
+    s = re.sub(r"^[ \t]*(?:[-+*]|\d+\.|#{1,6}|>)[ \t]+", "", s, flags=re.M)
+    s = re.sub(r"[*_`]", "", s)
+    return readback_norm(s)
+
+
+def _post_key(text: str) -> str:
+    """A cached post's text for matching: readback_norm, minus the " (url)" the cache adds after a link label."""
+    return re.sub(r" \(<?https?://[^\s)]*>?\)", "", readback_norm(text))
+
+
+def _iso_z(ms: int) -> str:
+    return datetime.fromtimestamp(ms / 1000, timezone.utc).isoformat()[:19] + "Z"
+
+
+def posted(thread_id: str, since: str | None = None, body_file: str | os.PathLike | None = None,
+           data: dict | None = None) -> dict:
+    """The signed-in user's own recent posts in one thread, read from the offline Teams cache (data is a
+    teams_cache.decode()-shaped dict, None reads the cache); with body_file, which of them are that body.
+    Never types or sends. exit: no body 0; with a body 0 one match, 1 none, 3 several; 2 on a usage error,
+    a bad thread id or --since, an unreadable body file, or no cache (then "error" says why)."""
+    out: dict = {"thread_id": thread_id, "since": since or None}
+
+    def fail(msg: str) -> dict:
+        return {**out, "error": msg, "exit": 2}
+
+    tid = (thread_id or "").strip()
+    if not STAGE_FILE_THREAD.match(tid):
+        return fail(f"not a Teams thread id: {thread_id!r} (they look like 19:...@thread.v2)")
+    out["thread_id"] = tid
+    floor = 0
+    if since:
+        try:
+            dt = datetime.fromisoformat(since.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return fail(f"--since {since!r}: use an ISO time")
+        if dt.tzinfo is None:
+            dt = dt.astimezone()
+        floor = int(dt.timestamp() * 1000)
+    body = bhash = None
+    if body_file is not None:
+        try:
+            raw = Path(body_file).read_bytes()
+            body = body_plain(raw.decode("utf-8"))
+        except (OSError, ValueError) as exc:
+            return fail(f"body file unreadable: {type(exc).__name__}")
+        bhash = hashlib.sha256(raw).hexdigest()
+    if data is None:
+        import teams_cache
+        try:
+            data = teams_cache.load()
+        except teams_cache.CacheError as exc:
+            return fail(str(exc))
+    rows = sorted((m for m in data.get("messages") or []
+                   if m.get("chat_id") == tid and m.get("self") and int(m.get("epoch_ms") or 0) >= floor),
+                  key=lambda m: (int(m["epoch_ms"]), str(m.get("message_id"))))
+    out["self"] = {"name": (data.get("self") or {}).get("name")}
+    out["posts"] = [{"message_id": m.get("message_id"), "epoch_ms": int(m["epoch_ms"]),
+                     "at": _iso_z(int(m["epoch_ms"])), "text": readback_norm(m.get("text") or "")} for m in rows]
+    if body is None:
+        return {**out, "exit": 0}
+    matched, near = [], []
+    for m, p in zip(rows, out["posts"]):
+        key = _post_key(m.get("text") or "")
+        if key == body:
+            matched.append(p["message_id"])
+        else:
+            ratio = difflib.SequenceMatcher(None, key, body).ratio()
+            if ratio >= _NEAR_RATIO:
+                near.append({"message_id": p["message_id"], "ratio": round(ratio, 3)})
+    out["match"] = {"bodyHash": bhash, "matched": matched, "count": len(matched), "near": near}
+    return {**out, "exit": 0 if len(matched) == 1 else 1 if not matched else 3}
+
+
 def read_stage_file(path: str | os.PathLike) -> dict:
     """A stage file from an outbox outside this store: {id, destination, threadId, body_file,
     attachments: [absolute paths of the original files], mentions: [names]}, optionally app ("teams") and
@@ -3968,6 +4060,12 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--tab")
     a.add_argument("--replace", action="store_true",
                    help="overwrite text already in the compose box and drop its old attachments")
+    a = sub.add_parser("posted", help="read-only: your own recent posts in a thread, from the offline Teams cache; "
+                                      "with --body-file, which of them are that body (exit 0 one, 1 none, 3 several)")
+    a.add_argument("--thread", required=True, help="Teams thread id (19:...@thread.v2)")
+    a.add_argument("--since", help="only posts at or after this ISO time")
+    a.add_argument("--body-file", help="a markdown body to match against the posts")
+    a.add_argument("--json", action="store_true", help="accepted; the output is always JSON")
     a = sub.add_parser("send", help="off unless WHOSAID_DRAFTS_SEND=1: press Send once on a staged draft, with an "
                                     "approval record (who, their words, a decision id); at most once per draft")
     a.add_argument("id")
@@ -4203,6 +4301,12 @@ def main(argv: list[str] | None = None) -> int:
                     r = send_error(str(exc), exit_code=1 if args.dry_run else 3, draft_id=args.id)
             if r.get("error"):
                 print(f"send: {r['error']}", file=sys.stderr)
+            print(json.dumps(r))
+            return int(r["exit"])
+        elif c == "posted":
+            r = posted(args.thread, args.since, args.body_file)
+            if r.get("error"):
+                print(f"posted: {r['error']}", file=sys.stderr)
             print(json.dumps(r))
             return int(r["exit"])
         elif c == "stage-file":

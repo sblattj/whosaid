@@ -1050,6 +1050,7 @@ DRAFTS
   whosaid drafts stage ID|--all [--queue] [--dry-run] [--replace] [--force] [--tab TARGET] [--ws WS] | stage ID --edit [--allow-newer] [--allow-longer] [--dry-run] | edit-sent ID [--dry-run] [--match-file F] [--allow-longer] [--allow-newer] | mark-sent ID [--ws WS] [--message MID] | mark-sent --check [WS] [--backfill] | drop ID [--reason R]
   whosaid drafts audit [ID|--staged-before 48h] [--ws WS] [--json]
   whosaid drafts stage-file FILE [--dry-run] [--replace] [--tab TARGET]   stage a draft kept outside this store (docs/fleet-snapshot-send.md); never sends
+  whosaid drafts posted --thread TID [--since ISO] [--body-file F] [--json]   read-only: your own posts in a thread from the Teams cache; with a body, exit 0 one match, 1 none, 3 several
   whosaid drafts send ID (--approved-by NAME --approval-words "..." --decision-id DID --expect-hash H --expect-thread-id TID [--expect-mentions JSON] | --approval-file F [--snapshot]) [--dry-run] [--tab TARGET]
                                      off unless WHOSAID_DRAFTS_SEND=1: one Send press on a staged draft, once ever;
                                      --snapshot sends a fleet outbox snapshot receipt instead (docs/fleet-snapshot-send.md)
