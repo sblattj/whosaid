@@ -35,13 +35,17 @@ its CDP wrapper refuses every Input.* call except the one mouse press on Send, a
 Order under the sender's own file lock: re-read the draft, read the compose box again, hit test
 the Send button, re-read the send log, append and sync an `attempt` line with the approval record
 in <drafts dir>/.send-log.jsonl, save the draft, then press Send once (pressed + released). It then waits (WHOSAID_SENDER_CONFIRM seconds, default 15) for the compose
-box to empty and the message to show up as yours, logs `sent` (or `unconfirmed`) and marks the draft sent
+box to empty and exactly one new message to show up as yours, logs `sent` (with mid when proven) or `unconfirmed` and marks the draft sent
 (history event "sent", how "send" or "send-unconfirmed", with the approval). --dry-run runs every check,
 dispatches no input and writes nothing (no attempt line, the decision id stays unused).
 
 Output: the last stdout line is JSON {ok, id, result: "sent"|"unconfirmed"|"dry-run"|"not_sent", sent, chat,
 thread_id, hash, approval, mid, attempt_at}. Exit 0 sent or dry run passed. Exit 3 with sent=null means
-delivery is uncertain and the chat needs checking. Exit 1 is a refusal before any press, and 2 is usage.
+delivery is uncertain and the chat needs checking; exit 3 with sent=true means the press posted two or more
+copies (the error says how many) and the chat needs checking. Exit 1 is a refusal before any press, and 2 is
+usage. mid is the posted message's Teams id (the n of its content-<n> element, epoch ms, as a string) when
+exactly one new message of yours reads as the draft, carries one parseable id and is your last message;
+otherwise null. A message of yours that already read as the draft before the press does not count.
 
 FAKE-CDP CONTRACT (ops this module adds; the stager's ops are documented in drafts_stager.py):
   send_targets {}        [{x, y, tid}] Send controls (SEND_GUARD) in the compose footer carrying
@@ -51,7 +55,9 @@ FAKE-CDP CONTRACT (ops this module adds; the stager's ops are documented in draf
                          unexpected: [unstaged elements or styles]} or null without a compose box
   send_hit {x, y, tid}   bool, the element at x,y is (inside) a Send control in the compose footer whose
                          data-track-thread-id is tid
-Also used: visibility, footer_chip_names, own_msgs, title (drafts_stager.py).
+  own_msgs {}            [{text, mid}] your messages, oldest first (the stager's own_msgs plus mid: the n of
+                         the one content-<n> element in the message, digits, else null)
+Also used: visibility, footer_chip_names, title (drafts_stager.py).
 """
 
 from __future__ import annotations
@@ -311,6 +317,15 @@ JS_COMPOSE_STATE = (
     return {text:e.innerText,rawText:e.textContent,links:nodes.filter(a=>a.matches('a[href]')&&!a.closest(ms))
       .map(a=>a.getAttribute('href')),mentions:ments.map(n=>n.innerText),markup,unexpected,leftover};
     """)
+# Your messages with Teams' message id: the body carries an element id content-<n>, n the post time in
+# epoch ms (the id the desktop cache stores as message_id). mid is n only when exactly one content-<n> in
+# the message parses (digits, a safe integer); otherwise null. Never invented.
+JS_OWN_MSGS = ds._OWN + r"""return own().map(m=>{
+  const els=[m,...m.querySelectorAll('[id^="content-"]')].filter(e=>/^content-/.test(e.id||''));
+  const ids=els.map(e=>(/^content-(\d{1,16})$/.exec(e.id)||[])[1]);
+  const ok=ids.length===1 && ids[0] && Number.isSafeInteger(Number(ids[0]));
+  return {text:body(m).innerText, mid:ok?ids[0]:null};
+})"""
 JS_SEND_HIT = (_FOOT + f"const f=FOOT();const e=document.elementFromPoint(A.x,A.y);"
                f"const b=e&&e.closest({json.dumps(ds.SEND_GUARD)});"
                "return !!(f&&b&&f.contains(b)&&b.getAttribute('data-track-thread-id')===A.tid)")
@@ -949,8 +964,10 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
             why = await diff()
             if why:
                 raise SendRefused("the compose box is not the staged draft: " + "; ".join(why))
+            # Your messages that already read as this draft, before the attempt line: a stale copy is not the send.
+            before = await own_matches(c, want["markdown"])
             title = await c.ev(ds.op("title", "return document.title"))
-            base = {"id": m["id"], "chat": m["to"], "thread_id": tid, "hash": h, "target": target, "title": title}
+            base ={"id": m["id"], "chat": m["to"], "thread_id": tid, "hash": h, "target": target, "title": title}
             m = recheck(m, appr, want)
             rec = {"event": "attempt", "id": m["id"], "decision_id": appr["decision_id"],
                    "attempt_id": uuid.uuid4().hex, "at": drafts.now(), "pid": os.getpid(), "chat": m["to"],
@@ -991,39 +1008,72 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
                                   f"Fix the save error, then retry: {exc}") from exc
             attempt.update(base, attempt_at=rec["at"], approval=appr)
             await c.press(btn["x"], btn["y"])
-            out = await confirm(c, want["markdown"], compose_state)
+            out = await confirm(c, want["markdown"], compose_state, before)
             return {**base, **out, "attempt_at": rec["at"], "approval": appr}
         finally:
             c.reader.cancel()
 
 
-async def confirm(c: SenderCDP, text: str, compose_state: str) -> dict:
-    """After the press: the box empties and the message shows up as ours."""
+def _mid(x: dict) -> str | None:
+    """A message's content-<n> id as the page reported it: digits only, else None."""
+    mid = x.get("mid")
+    return mid if isinstance(mid, str) and re.fullmatch(r"[0-9]{1,16}", mid) else None
+
+
+async def read_own(c: SenderCDP, text: str) -> tuple[list, list[tuple[int, dict]]]:
+    """(your messages oldest first, [(index, message)] of those that read as text)."""
+    own = await c.ev(ds.op("own_msgs", JS_OWN_MSGS)) or []
+    return own, [(i, x) for i, x in enumerate(own) if drafts.same_message(text, x.get("text") or "")]
+
+
+async def own_matches(c: SenderCDP, text: str) -> dict:
+    """The baseline before the press: ids of your messages that already read as text, and how many have no id."""
+    _, hits = await read_own(c, text)
+    ids = {_mid(x) for _, x in hits}
+    return {"ids": ids - {None}, "no_id": sum(_mid(x) is None for _, x in hits)}
+
+
+async def confirm(c: SenderCDP, text: str, compose_state: str, before: dict) -> dict:
+    """After the press: the box empties and exactly one new message shows up as ours. A message counts as new
+    when its content-<n> id was not there before the press; one with no id counts by how many id-less copies
+    there were before. mid is that id when the new message is the last of yours; else null."""
     try:
         secs = float(os.environ.get("WHOSAID_SENDER_CONFIRM") or 15)
     except ValueError:
         secs = 15.0
     end = time.monotonic() + secs
     emptied = shown = False
+    copies, mid = 0, None
     while True:
         box = await c.ev(compose_state)
         chips = await c.ev(ds.op("footer_chip_names", ds.JS_FOOTER_CHIP_NAMES))
         emptied = (bool(box) and chips == [] and not box["leftover"]
                    and not squash(box["text"]) and not squash(box["rawText"]))
-        own = await c.ev(ds.op("own_msgs", ds.JS_OWN_MSGS)) or []
-        shown = any(drafts.same_message(text, x.get("text") or "") for x in own)
-        if (emptied and shown) or time.monotonic() >= end:
+        own, hits = await read_own(c, text)
+        fresh = [(i, _mid(x)) for i, x in hits if _mid(x) is not None and _mid(x) not in before["ids"]]
+        no_id = max(0, sum(_mid(x) is None for _, x in hits) - before["no_id"])
+        copies = len(fresh) + no_id
+        last = copies == 1 and len(fresh) == 1 and fresh[0][0] == len(own) - 1
+        shown = copies == 1 and (no_id == 1 or last)
+        mid = fresh[0][1] if last else None
+        if (emptied and shown) or copies > 1 or time.monotonic() >= end:
             break
         await ds.nap(0.25)
+    if copies > 1:
+        # Delivered, more than once. Never pressed again: the chat needs a person.
+        return {"ok": False, "result": "unconfirmed", "sent": True,
+                "error": f"Send posted {copies} copies of the message. Check the chat before taking any further action",
+                "exit": EXIT_UNCONFIRMED, "box_emptied": emptied, "message_shown": True, "mid": None}
     out = {"ok": True, "result": "sent", "sent": True} if emptied and shown else drafts.send_error(
         "The compose box did not empty or the message did not appear", exit_code=EXIT_UNCONFIRMED)
-    return {**out, "box_emptied": emptied, "message_shown": shown, "mid": None}
+    return {**out, "box_emptied": emptied, "message_shown": shown, "mid": mid if emptied and shown else None}
 
 
 def finish(m: dict, out: dict, appr: dict) -> None:
     ev = "sent" if out["result"] == "sent" else "unconfirmed"
     append_log({"event": ev, "id": m["id"], "at": drafts.now(), "box_emptied": out.get("box_emptied"),
-                "message_shown": out.get("message_shown"), **({"via": "snapshot"} if m.get("snapshot") else {})})
+                "message_shown": out.get("message_shown"), **({"mid": out["mid"]} if out.get("mid") else {}),
+                **({"via": "snapshot"} if m.get("snapshot") else {})})
     if m.get("snapshot"):
         return
     m = drafts.load(m["id"])

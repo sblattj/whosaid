@@ -36,6 +36,9 @@ CKEDITOR = json.loads((HERE / "fixtures" / "stager-edit-dom" / "ckeditor-output.
 CLAIMS = [{"key": "a", "text": "the hosts are in the runbook", "kind": "code", "verdict": "confirmed",
            "evidence": "docs/runbook.md:3"}]
 STAKE = [{"name": "Ann Lee", "speaker": "Ann_Lee", "why": "owns staging", "searched": ["staging hosts"]}]
+POSTED_MID = "1765400000123"  # a made-up epoch-ms message id
+RECEIPT_FIELDS = {"id", "chat", "thread_id", "hash", "target", "title", "ok", "result", "sent", "box_emptied",
+                  "message_shown", "mid", "attempt_at", "approval", "exit"}
 POSTS = ("(()=>{"
          # jsdom lacks computed pseudo-element styles. Feed fixture values through the CSSOM read.
          "const computed=window.getComputedStyle.bind(window);"
@@ -43,10 +46,14 @@ POSTS = ("(()=>{"
          "{content:n.getAttribute('data-fixture-'+pseudo.slice(2))||'none'} : computed(n);"
          "const s=document.querySelector('[data-tid=\"sendMessageCommands-send\"]');"
          "s.addEventListener('click',()=>{const ed=document.querySelector('#compose [data-tid=\"ckeditor\"]');"
+         # window.fxPost.ids: the element id of each posted copy (null for none); default one copy whose
+         # body carries content-<epoch ms>, as live Teams web renders it
+         f"const ids=(window.fxPost||{{}}).ids||['content-{POSTED_MID}'];"
+         "for(const id of ids){"
          "const it=document.createElement('div');it.setAttribute('data-tid','chat-pane-item');"
          "it.innerHTML='<div class=\"fui-ChatMyMessage\"><div data-tid=\"chat-pane-message\"></div></div>';"
-         "it.querySelector('[data-tid=\"chat-pane-message\"]').textContent=ed.innerText;"
-         "document.querySelector('[data-tid=\"message-pane-body\"]').appendChild(it);ed.innerHTML='';});"
+         "const b=it.querySelector('[data-tid=\"chat-pane-message\"]');b.textContent=ed.innerText;if(id)b.id=id;"
+         "document.querySelector('[data-tid=\"message-pane-body\"]').appendChild(it);}ed.innerHTML='';});"
          "return true})()")
 
 
@@ -560,6 +567,106 @@ class FencedCodeAgainstFixtureDom(FixtureSendCase):
                     self.edit_fixture("ed.querySelectorAll('pre,code').forEach(n=>n.removeAttribute('class'))")
         self.edit_fixture("ed.querySelector('pre code').className='language-plaintext'")
         self.assert_confirmed_send()
+
+
+class PostedMessageIdAgainstFixtureDom(FixtureSendCase):
+    """The confirm step proves the send by Teams' own message id: exactly one new message of yours, read as the
+    draft, whose body is content-<n> and which is your last message. Then mid is n."""
+
+    def post(self, *ids):
+        self.assertTrue(self.f.ask({"eval": f"(()=>{{window.fxPost={{ids:{json.dumps(list(ids))}}};"
+                                            "return true})()"})["value"])
+
+    def add_own_copy(self, element_id):
+        # an earlier message of yours with the same text as the draft, there before the press
+        self.edit_fixture("const it=document.createElement('div');it.setAttribute('data-tid','chat-pane-item');"
+                          "it.innerHTML='<div class=\"fui-ChatMyMessage\"><div data-tid=\"chat-pane-message\">"
+                          "</div></div>';const b=it.querySelector('[data-tid=chat-pane-message]');"
+                          f"b.textContent=ed.innerText;const id={json.dumps(element_id)};if(id)b.id=id;"
+                          "document.querySelector('[data-tid=message-pane-body]').appendChild(it)")
+
+    def raw_send(self):
+        """The sender's own last stdout line, without the drafts.send wrapper's exit/result check."""
+        argv = [sys.executable, SENDER, self.did, "--approved-by", "Test Approver", "--approval-words", "send it",
+                "--decision-id", "D-1", "--expect-hash", drafts.content_hash(drafts.load(self.did)),
+                "--expect-thread-id", ANN, "--cdp-port", str(self.f.port)]
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=120,
+                           env={**os.environ, "TEAMS_OUTBOX_LOCK": str(Path(self.tmp.name) / "lock")})
+        out = json.loads(p.stdout.strip().splitlines()[-1])
+        self.assertEqual(p.returncode, out.get("exit", 0), (p.stderr, out))
+        return p.returncode, out
+
+    def presses(self):
+        return sum(p.get("type") == "mousePressed" for _, p in self.inputs())
+
+    def test_one_copy_gives_its_message_id(self):
+        r = self.send()
+        self.assertEqual((r["exit"], r["ok"], r["result"], r["sent"], r["mid"]),
+                         (0, True, "sent", True, POSTED_MID), r)
+        self.assertTrue(r["box_emptied"] and r["message_shown"], r)
+        self.assertEqual(set(r), RECEIPT_FIELDS)
+        self.assertEqual(self.presses(), 1)
+        self.assertEqual([(x["event"], x.get("mid")) for x in drafts.send_log()],
+                         [("attempt", None), ("sent", POSTED_MID)])
+
+    def test_two_copies_exit_3_with_the_count_and_no_id(self):
+        self.post("content-1765400000201", "content-1765400000202")
+        code, out = self.raw_send()
+        self.assertEqual((code, out["ok"], out["sent"], out["mid"]), (3, False, True, None), out)
+        self.assertIn("posted 2 copies", out["error"])
+        self.assertEqual(self.presses(), 1)
+        self.assertEqual([x["event"] for x in drafts.send_log()], ["attempt", "unconfirmed"])
+
+    def test_two_copies_through_drafts_send_exit_3(self):
+        self.post("content-1765400000201", "content-1765400000202")
+        r = self.send()
+        self.assertEqual((r["exit"], r["ok"], r.get("mid")), (3, False, None), r)
+        self.assertIn("posted 2 copies", r["error"])
+        self.assertEqual(self.presses(), 1)
+
+    def test_two_copies_without_ids_exit_3(self):
+        self.post(None, None)
+        code, out = self.raw_send()
+        self.assertEqual((code, out["sent"], out["mid"]), (3, True, None), out)
+        self.assertIn("posted 2 copies", out["error"])
+        self.assertEqual(self.presses(), 1)
+
+    def test_an_identical_message_already_there_does_not_count(self):
+        for stale in ("content-1765300000999", None):
+            with self.subTest(stale=stale):
+                fresh = PostedMessageIdAgainstFixtureDom("run")
+                fresh.setUp()
+                try:
+                    fresh.add_own_copy(stale)
+                    r = fresh.send()
+                    self.assertEqual((r["exit"], r["result"], r["sent"], r["mid"]), (0, "sent", True, POSTED_MID), r)
+                    self.assertEqual(fresh.presses(), 1)
+                finally:
+                    fresh.tearDown()
+
+    def test_only_the_stale_identical_message_is_unconfirmed(self):
+        self.add_own_copy("content-1765300000999")
+        self.post()  # the press posts nothing
+        with patch.dict(os.environ, {"WHOSAID_SENDER_CONFIRM": "0"}):
+            r = self.send()
+        self.assertEqual((r["exit"], r["sent"], r.get("message_shown"), r.get("mid")), (3, None, False, None), r)
+        self.assertEqual(self.presses(), 1)
+
+    def test_a_message_without_a_parseable_id_is_sent_with_mid_null(self):
+        # the control case (digits) proves the id path; the others keep the old result: sent, mid null
+        for element_id, mid in ((f"content-{POSTED_MID}", POSTED_MID), (None, None), ("content-abc", None),
+                                ("content-", None), ("content-12x", None)):
+            with self.subTest(element_id=element_id):
+                fresh = PostedMessageIdAgainstFixtureDom("run")
+                fresh.setUp()
+                try:
+                    fresh.post(element_id)
+                    r = fresh.send()
+                    self.assertEqual((r["exit"], r["result"], r["sent"], r["mid"]), (0, "sent", True, mid), r)
+                    self.assertEqual(set(r), RECEIPT_FIELDS)
+                    self.assertEqual(fresh.presses(), 1)
+                finally:
+                    fresh.tearDown()
 
 
 # The live Teams compose footer's layout, rebuilt by hand from a structure-only probe (tags, data-tid values,
