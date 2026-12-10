@@ -6,6 +6,8 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.66.0] - 2026-12-10
+
 ### Added
 - `whosaid drafts posted --thread T [--since ISO] [--body-file F] --json` answers "was this posted?" read-only from the Teams desktop cache: your own posts in that thread (`mid`, time, normalized text, `mine: true`) and, with a body file, an exact match per post (`matches`) that tolerates the invisible characters Teams puts around a mention pill. Exit 0 for exactly one match, 1 for none, 3 for more. Another person's post with the same text never counts.
 - `drafts send` now proves exactly one copy posted. A matching message already in the chat before the press no longer counts, the receipt's `mid` is the posted message's id (from its `content-<id>` element, the same id the cache uses) when the one new copy is your last message, and two or more new copies return exit 3 with `sent: true` and `posted N copies`. The receipt's field set is unchanged.
