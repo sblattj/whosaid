@@ -1523,5 +1523,46 @@ class WordJoinerCompare(unittest.TestCase):
         self.assertTrue(any("text differs" in w for w in why), why)
 
 
+class CompareKeepsMessageTextOut(unittest.TestCase):
+    """A refusal reaches logs, an outbox and relays: it names the mismatch (counts, the first differing
+    position, short hashes), never the draft's text, its links or the people it mentions."""
+
+    SECRET = "zqxsecretwordzqx"
+    URL = "https://example.com/private-zqx"
+    NAME = "Zqx Person"
+
+    def want(self):
+        return {"text": self.NAME + " the " + self.SECRET + " plan", "links": [self.URL], "mentions": [self.NAME],
+                "pages": [], "markup": []}
+
+    def box(self, **kw):
+        b = {"text": self.NAME + " the " + self.SECRET + " plam", "links": [self.URL + "x"],
+             "mentions": ["Other Zqx"], "markup": [], "unexpected": []}
+        b.update(kw)
+        return b
+
+    def test_mismatch_reasons_carry_no_message_content(self):
+        why = dsend.compare(self.want(), self.box(), [])
+        joined = "; ".join(why)
+        for part in ("text differs", "links differ", "mentions differ"):
+            self.assertIn(part, joined)
+        for leak in (self.SECRET, "secret", "plan", "plam", "example.com", "private", "Zqx", "Other"):
+            self.assertNotIn(leak, joined)
+
+    def test_text_mismatch_names_position_lengths_and_hashes(self):
+        why = [w for w in dsend.compare(self.want(), self.box(links=[self.URL], mentions=[self.NAME]), [])]
+        self.assertEqual(len(why), 1, why)
+        want_sq, box_sq = dsend.squash(self.want()["text"]), dsend.squash(self.box()["text"])
+        self.assertIn(f"at character {len(want_sq) - 1}", why[0])
+        self.assertIn(f"staged {len(want_sq)} chars", why[0])
+        self.assertIn(f"box {len(box_sq)} chars", why[0])
+        self.assertIn(hashlib.sha256(want_sq.encode()).hexdigest()[:12], why[0])
+        self.assertIn(hashlib.sha256(box_sq.encode()).hexdigest()[:12], why[0])
+
+    def test_identical_box_still_passes(self):
+        b = self.box(text=self.want()["text"], links=[self.URL], mentions=[self.NAME])
+        self.assertEqual(dsend.compare(self.want(), b, []), [])
+
+
 if __name__ == "__main__":
     unittest.main()

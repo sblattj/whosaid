@@ -6,6 +6,9 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Fixed
+- `drafts send` no longer copies the message into a compose-box mismatch refusal (#275). A text mismatch gives the first differing position, both lengths and short hashes. A link mismatch gives counts: staged, in the box, missing, extra. A mention mismatch gives both counts and the first differing mention's position. Before, the error quoted about 30 characters of the draft and listed the link URLs and the mentioned names, and that error lands on stderr and in the result JSON.
+
 ## [1.66.0] - 2026-12-10
 
 ### Added

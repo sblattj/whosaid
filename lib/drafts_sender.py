@@ -824,6 +824,10 @@ def expected(m: dict, appr: dict) -> dict:
             "pages": pages, "markdown": md, "markup": ComposeMarkup(h).elements}
 
 
+def _short_hash(t: str) -> str:
+    return hashlib.sha256(t.encode("utf-8")).hexdigest()[:12]
+
+
 def compare(want: dict, box: dict | None, chips: list[str] | None) -> list[str]:
     """Differences between the staged draft and the compose box; [] means identical."""
     if not box:
@@ -833,16 +837,25 @@ def compare(want: dict, box: dict | None, chips: list[str] | None) -> list[str]:
         why.append("the compose box contains unexpected elements or formatting: " + ", ".join(box["unexpected"]))
     if [[tag, squash(text)] for tag, text in box["markup"]] != want["markup"]:
         why.append("the compose box formatting differs from the staged draft")
+    # A refusal reaches logs, an outbox and relays, so it names the mismatch (counts, the first differing
+    # position, short hashes of the whitespace-free text) and never the draft's text, links or mentioned people.
     if squash(box.get("text")) != squash(want["text"]):
         a, b = squash(want["text"]), squash(box.get("text"))
         i = next((k for k in range(min(len(a), len(b))) if a[k] != b[k]), min(len(a), len(b)))
         why.append(f"the compose box text differs from the staged draft at character {i} "
-                   f"(staged {a[max(0, i - 15):i + 15]!r}, box {b[max(0, i - 15):i + 15]!r})")
-    if sorted(box.get("links") or []) != sorted(want["links"]):
-        why.append(f"links differ: staged {sorted(want['links'])}, box {sorted(box.get('links') or [])}")
+                   f"(staged {len(a)} chars sha256 {_short_hash(a)}, box {len(b)} chars sha256 {_short_hash(b)})")
+    got_l, want_l = sorted(box.get("links") or []), sorted(want["links"])
+    if got_l != want_l:
+        missing = sum((Counter(want_l) - Counter(got_l)).values())
+        extra = sum((Counter(got_l) - Counter(want_l)).values())
+        why.append(f"links differ: staged {len(want_l)}, box {len(got_l)} "
+                   f"({missing} staged link(s) not in the box, {extra} box link(s) not staged)")
     got_m = [mention_name(x) for x in box.get("mentions") or []]
-    if got_m != [mention_name(x) for x in want["mentions"]]:
-        why.append(f"mentions differ: staged {want['mentions']}, box {got_m}")
+    want_m = [mention_name(x) for x in want["mentions"]]
+    if got_m != want_m:
+        k = next((j for j in range(min(len(got_m), len(want_m))) if got_m[j] != want_m[j]),
+                 min(len(got_m), len(want_m)))
+        why.append(f"mentions differ: staged {len(want_m)}, box {len(got_m)}, first difference at mention {k + 1}")
     if chips is None:
         if want["pages"]:
             why.append("can't find the compose box's attachments")
