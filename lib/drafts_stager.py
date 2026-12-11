@@ -49,7 +49,9 @@ duplicated; so is @FIRST when exactly one --mention has that first name. An @Nam
 text and nobody would be mentioned. Each mention: type "@NAM" with Input.insertText and the last letter as a real key event (the
 picker only filters on key events, #183), wait for the suggestion list, click the
 option whose first line is NAME exactly (whitespace normalised; several: exit 1 ambiguous; never Enter),
-then check the compose box gained one mention element. A NAME with a one-letter word ("Ana B") gets a
+looking only inside the @ list (#autocomplete-picker-list), never at an option elsewhere on the page, and
+clicking only once the point it clicks hits that option (else exit 1 "... is covered", the query taken
+back, nothing clicked; #277), then check the compose box gained one mention element. A NAME with a one-letter word ("Ana B") gets a
 second query without it ("@Ana") when the full one lists nobody, still picking "Ana B" exactly. A query
 that finds nobody is taken back (Escape, one Backspace per typed character) before the next; none
 left: exit 1 "no mention suggestion for NAME", after clearing the compose box (and saying so if it
@@ -132,7 +134,9 @@ Wave 2 ops:
   group_name_box {}               {x,y} of the Group name input, or null
   group_name_value {}             the Group name input's value, or null
   mention_count {}                int, mention elements in the compose box
-  mention_find {name}             {"total": n, "matches": [{x,y}]} like people_find, for the @ list
+  mention_find {name}             {"total": n, "matches": [{x,y}]} like people_find, options inside
+                                  #autocomplete-picker-list only (#277)
+  mention_hit  {x, y, name}       bool, the element at x,y is (inside) that list's option named name
   preview_find {}                 {"total": n, "xy": [{x,y}]} "Remove URL Preview" controls in the compose footer,
                                   never inside a chat-pane-item (null: none; a fake may omit the op)
   preview_hit  {x, y}             bool, the element at x,y is (inside) such a control
@@ -238,6 +242,10 @@ PREVIEW_PREFIX = "19:preview-"
 # Suggestion rows of any open suggestion list (people picker and @mention). Verified live 2026-11-10: the
 # @ list is ul#autocomplete-picker-list[role=listbox] > li[role=option], first line the name.
 SUGGEST_SEL = "[role=listbox] [role=option]"
+# The @mention list itself, and its options. A pick is looked up ONLY in here (#277): a listbox option
+# anywhere else on the page (one left by an earlier pick, the rail, another picker) is never a candidate.
+MENTION_LIST_SEL = "#autocomplete-picker-list"
+MENTION_OPT_SEL = MENTION_LIST_SEL + " [role=option]"
 # A real mention element inside the compose box (UNVERIFIED).
 MENTION_SEL = '[itemtype*="Mention" i],[data-itemtype="mention"],span.mention,[data-mention]'
 
@@ -674,7 +682,13 @@ JS_PREVIEW_FIND = (_XY + _PREVIEWS + "if(!foot)return {total:0,xy:[]};const l=[.
 JS_PREVIEW_HIT = (_PREVIEWS + "const e=document.elementFromPoint(A.x,A.y);const b=e&&e.closest("
                   + json.dumps(PREVIEW_REMOVE_SEL) + ");return !!(foot&&b&&prev(b)&&foot.contains(b))")
 JS_MENTION_COUNT = f"return (ED()?.querySelectorAll({json.dumps(MENTION_SEL)}).length)||0"
-JS_MENTION_FIND = _XY + _OPTS
+JS_MENTION_FIND = _XY + _OPTS.replace(json.dumps(SUGGEST_SEL), json.dumps(MENTION_OPT_SEL), 1)
+assert json.dumps(MENTION_OPT_SEL) in JS_MENTION_FIND  # the lookup really was scoped to the @ list
+# mention_hit: the element at x,y is the @ list option named A.name, or inside it (#277). Anything else there
+# (a cover, a stale marker, another list) means a click at x,y would not pick that option.
+JS_MENTION_HIT = ("const nm=t=>(t||'').replace(/\\s+/g,' ').trim();const e=document.elementFromPoint(A.x,A.y);"
+                  f"const o=e&&e.closest({json.dumps(MENTION_OPT_SEL)});"
+                  "return !!(o&&nm(o.innerText.trim().split('\\n')[0])===nm(A.name))")
 _OWN = (f"const own=()=>[...document.querySelectorAll({json.dumps(OWN_MSG_SEL)})];"
         f"const body=m=>m.querySelector({json.dumps(OWN_BODY_SEL)})||m;"
         "const norm=t=>(t||'').replace(/\\s+/g,' ').trim();")
@@ -1487,6 +1501,22 @@ async def type_mention_query(c: CDP, query: str, name: str) -> list[dict]:
         return []
 
 
+async def mention_hit_point(c: CDP, m: dict, name: str, tries: int = 4) -> dict | None:
+    """M if the element at its centre is the @ list option named NAME (or inside it), re-reading the option's
+    centre between tries in case the list moved; None if something else stays on top of it (#277)."""
+    for i in range(tries):
+        if await c.ev(op("mention_hit", JS_MENTION_HIT, x=m["x"], y=m["y"], name=name)):
+            return m
+        if i == tries - 1:
+            break
+        await nap(0.3)
+        now = (await c.ev(op("mention_find", JS_MENTION_FIND, name=name)))["matches"]
+        if len(now) != 1:
+            return None
+        m = now[0]
+    return None
+
+
 async def erase_typed(c: CDP, n: int):
     """Take back n typed characters (an @query that found no suggestion) and close the list."""
     for typ in ("keyDown", "keyUp"):
@@ -1541,6 +1571,11 @@ async def insert_mentions(c: CDP, names: list[str]):
             await erase_typed(c, len(q) + 1)  # never leave "@Name" behind as plain text
         if m is None:
             raise StagerError(f"no mention suggestion for {name}")
+        m = await mention_hit_point(c, m, name)
+        if m is None:  # never click a point that would land on something else (#277)
+            await watch_box(c, inserted, min_len=want)
+            await erase_typed(c, len(q) + 1)
+            raise StagerError(f"the suggestion for {name} is covered at its centre; nothing clicked")
         await c.click(m["x"], m["y"])
         for _ in range(20):
             if await c.ev(op("mention_count", JS_MENTION_COUNT)) == before + 1:

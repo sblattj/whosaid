@@ -275,6 +275,45 @@ class MentionAgainstFixtureDom(unittest.TestCase):
         self.assertFalse(st["sent"])
 
 
+    def stage(self, mode, name):
+        f = DomTeams(mode=mode)
+        try:
+            r = self.run_stager(f, "--mention", name)
+            st = f.state()
+        finally:
+            f.close()
+        return r, st
+
+    def test_a_stale_option_outside_the_list_is_never_clicked(self):
+        """#277: a listbox option left outside the @ list by an earlier pick (data-agent-pick), and the only
+        option named "Cy D" on the page. The live list never lists Cy D, so nothing may be clicked."""
+        r, st = self.stage("stale=1", "Cy D")
+        self.assertEqual(st["stale_clicks"], 0, "clicked the stale option outside the @ list")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("no mention suggestion for Cy D", r.stderr)
+        self.assertEqual(st["compose"], "", "the typed @Cy D / @Cy was taken back")
+        self.assertFalse(st["sent"])
+
+    def test_the_pick_stays_in_the_live_list_next_to_a_stale_option_of_that_name(self):
+        """#277 control: a stale "Ana B" outside the list; the stager still picks Ana B from the live list."""
+        r, st = self.stage("stale=1", "Ana B")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(st["stale_clicks"], 0, "clicked the stale option outside the @ list")
+        self.assertEqual(st.get("mentions"), ["Ana B"])
+        self.assertIn('itemtype="http://schema.skype.com/Mention">Ana B</span>', st["compose"])
+        self.assertFalse(st["sent"])
+
+    def test_an_option_whose_centre_is_covered_is_not_clicked(self):
+        """#277: something else sits over the option's centre, so a click there would never reach it."""
+        r, st = self.stage("cover=1", "Ana B")
+        self.assertEqual(st["cover_clicks"], 0, "clicked what covers the option")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("covered", r.stderr)
+        self.assertIsNone(st.get("mentions"))
+        self.assertEqual(st["compose"], "", "the typed @Ana was taken back")
+        self.assertFalse(st["sent"])
+
+
 @unittest.skipIf(WHY_NOT and not os.environ.get("WHOSAID_REQUIRE_DOM_TEST"), f"no DOM engine: {WHY_NOT}")
 class OpenChatAgainstFixtureDom(unittest.TestCase):
     """Staging by thread id: the result names the chat it typed into, and a window title naming another

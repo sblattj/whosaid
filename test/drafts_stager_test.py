@@ -708,6 +708,10 @@ class FakeTeams:
             return {"total": len(opts), "matches": [{"x": self.mention_xy(i)[0], "y": self.mention_xy(i)[1]}
                                                     for i, n in enumerate(opts)
                                                     if n.lower() in {a.lower() for a in args.get("alts") or [args["name"]]}]}
+        if name == "mention_hit":  # mirrors JS_MENTION_HIT: x,y is the centre of the @ option named name
+            covered = getattr(self, "mention_covered", False)
+            return not covered and any(n.lower() == args["name"].lower() and self.mention_xy(i) == (args["x"], args["y"])
+                                       for i, n in enumerate(self.mention_options()))
         if name == "paste":
             self.compose += args["plain"]  # at the caret, which is at the end
             self.root_gone = self.root_flicker
@@ -1950,6 +1954,20 @@ class EndToEnd(unittest.TestCase):
         self.assertIn("no mention suggestion for Bob Ray", r.stderr)
         self.assertNotIn("paste", f.ops)
         self.assertEqual((f.compose, f.mention_typed), ("", ""))  # the half-typed @ was cleaned up
+        f.never_sent(self)
+
+    def test_covered_mention_option_is_never_clicked(self):
+        """#277: the point at the option's centre is not that option (mention_hit false): no click, the
+        typed @query is taken back, nothing pasted."""
+        f = self.fake(rail=["Ann Lee"], mention_dir=["Bob Ray"])
+        f.mention_covered = True
+        r = self.run_stager(f, "--mention", "Bob Ray")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("the suggestion for Bob Ray is covered", r.stderr)
+        self.assertNotIn(f.mention_xy(0), [tuple(c) for c in f.clicks])
+        self.assertEqual(f.mentions, [])
+        self.assertNotIn("paste", f.ops)
+        self.assertEqual((f.compose, f.mention_typed), ("", ""))
         f.never_sent(self)
 
     def test_ambiguous_mention_refused(self):

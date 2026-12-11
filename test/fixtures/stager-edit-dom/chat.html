@@ -247,10 +247,12 @@
     if (!q || q.split(" ").some(w => w.length === 1)) return;
     const hits = people.filter(p => p.toLowerCase().startsWith(q.toLowerCase()));
     if (!hits.length) return;
-    list = document.createElement("div");
+    // the live @ list's shape (#277): ul#autocomplete-picker-list[role=listbox] > li[role=option]
+    list = document.createElement("ul");
+    list.id = "autocomplete-picker-list";
     list.setAttribute("role", "listbox");
     hits.forEach((p, i) => {
-      const o = document.createElement("div");
+      const o = document.createElement("li");
       o.setAttribute("role", "option");
       o.setAttribute("data-rect", `220,${600 + 30 * i},300,28`);
       o.innerHTML = `<div>${p}</div><div>Available</div>`;
@@ -269,7 +271,32 @@
     });
     document.body.appendChild(list);
   };
-  box.addEventListener("input", refresh);
+  box.addEventListener("input", refresh);  // before the cover's listener, which reads the list refresh built
+  // ?stale=1 (#277): a listbox option left in the rail by an earlier pick, outside the @ list, carrying an
+  // old data-agent-pick marker; one for "Ana B" and one for "Cy D". Clicking either must never happen.
+  // ?cover=1: once the @ list shows, a marker element sits over the first option's centre; clicking the
+  // option's centre would hit it, never the option.
+  fx.stale_clicks = 0; fx.cover_clicks = 0;
+  if (q.get("stale") === "1") {
+    const lb = document.createElement("div");
+    lb.setAttribute("role", "listbox");
+    ["Ana B", "Cy D"].forEach((p, i) => {
+      const o = document.createElement("div");
+      o.setAttribute("role", "option"); o.setAttribute("data-agent-pick", "1");
+      o.setAttribute("data-rect", `0,${140 + 40 * i},200,36`);
+      o.innerHTML = `<div>${p}</div><div>Available</div>`;
+      o.addEventListener("click", () => { fx.stale_clicks++; });
+      lb.appendChild(o);
+    });
+    document.querySelector('[role="tree"]').appendChild(lb);
+  }
+  if (q.get("cover") === "1") {
+    const cv = document.createElement("div");
+    cv.setAttribute("data-agent-pick", "1"); cv.setAttribute("data-rect", "0,0,0,0");
+    cv.addEventListener("click", () => { fx.cover_clicks++; });
+    document.body.appendChild(cv);
+    box.addEventListener("input", () => cv.setAttribute("data-rect", list ? "350,604,40,20" : "0,0,0,0"));
+  }
   box.addEventListener("keydown", e => { if (e.key === "Escape") close(); if (e.key === "Enter") fx.sent = true; });
   // Link preview card (fake Teams): ?preview=ok adds a card with a "Remove URL Preview" button inside #compose once a
   // pasted draft holds a link, which the button removes; ?preview=stuck is a button that does nothing;
