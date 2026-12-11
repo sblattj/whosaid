@@ -254,6 +254,46 @@ JS_COMPOSE_STATE = (
         [...box.childNodes].every(c => blank(c) || (c.nodeType===Node.ELEMENT_NODE && kids.includes(c))) &&
         kids.every(k => buttons.includes(k) || childless(k));
     };
+    // The Teams desktop app's notice box (probed 2026-12, #278): the compose footer's child right after the gutter and
+    // right before the box holding the editor. It always opens with a notice: a box (no role, or role=alert) > a box
+    // > a text box, plain text plus at most one text-only role=button span. With a draft a group follows it: a
+    // role=group box > one plain button > one text-only span. Only those two, in that order, are let through here;
+    // the rest of the box (its dismiss icon button, anything else) goes through the usual checks.
+    const untagged = n => n.nodeType===Node.ELEMENT_NODE && plainBox(n) && !pictured(n) && !n.shadowRoot &&
+      !n.hasAttribute('data-tid') && !n.matches(controls);
+    const textOnly = n => untagged(n) && n.children.length===0 && !textFree(n);
+    const onlyChild = n => {
+      const kids=[...n.childNodes].filter(c => !blank(c));
+      return kids.length===1 && kids[0].nodeType===Node.ELEMENT_NODE ? kids[0] : null;
+    };
+    const noticeBox = n => n.matches('div') && untagged(n) && n.parentElement && n.parentElement.matches(HINT_PARENT) &&
+      !n.contains(e) && !!n.previousElementSibling && n.previousElementSibling.matches(GUTTER) &&
+      !!n.nextElementSibling && n.nextElementSibling.contains(e);
+    const noticeText = n => n.matches('div') && untagged(n) && !textFree(n) &&
+      [...n.childNodes].filter(c => c.nodeType===Node.ELEMENT_NODE).every((c,i) => i===0 &&
+        c.matches('span[role="button"]') && textOnly(c));
+    const notice = n => {
+      const role=n.getAttribute('role');
+      const inner=n.matches('div') && untagged(n) && (role===null || role==='alert') && onlyChild(n);
+      const text=inner && inner.matches('div') && untagged(inner) && !inner.hasAttribute('role') && onlyChild(inner);
+      return !!text && noticeText(text) && !text.hasAttribute('role');
+    };
+    const noticeGroup = n => {
+      const b=n.matches('div[role="group"]') && untagged(n) && onlyChild(n);
+      const s=b && b.localName==='button' && !b.hasAttribute('role') && !extra(b) && !b.matches(controls) &&
+        !b.hasAttribute('data-tid') && onlyChild(b);
+      return !!s && s.localName==='span' && !s.hasAttribute('role') && textOnly(s);
+    };
+    const noticeItem = n => {
+      if (n.nodeType===Node.ELEMENT_NODE && n.parentElement) {
+        const box=n.parentElement;
+        if (n===box.firstElementChild && notice(n)) return null;
+        if (n.previousElementSibling===box.firstElementChild && notice(box.firstElementChild) && noticeGroup(n)) {
+          return null;
+        }
+      }
+      return outside(n);
+    };
     // Inspect layout containers even beside the compose root. A toolbar can also hold draft content.
     const outside = n => {
       if (n === e || blank(n)) return null;
@@ -268,6 +308,7 @@ JS_COMPOSE_STATE = (
       if (n.namespaceURI!==htmlNamespace) return n;
       if (editorHelper(n) || viewportStyle(n)) return null;
       if (gutterPicture(n) || hintBlock(n)) return null;
+      if (noticeBox(n)) return unexpectedChild(n,noticeItem);
       // Chip IDs may include the filename. A standalone attachment control is not a chip.
       if (n.matches(chips) && !n.matches(button+',input,a')) return null;
       if (n.matches(button)) {

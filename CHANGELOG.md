@@ -6,6 +6,9 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Fixed
+- `drafts send` accepts the Teams desktop app's notice box in the compose footer (#278). 1.67.0 refused a send there with "content outside the editor (tag div, role none, in chat-pane-compose-message-footer)". The box is allowed only as the footer's child right after the gutter and right before the editor column, and inside it only the notice (a box, optionally `role="alert"`, around a box around text with at most one text `role="button"` span), then optionally a `role="group"` box holding one plain text button. The rest of the box, its icon button included, goes through the usual checks; the same shapes anywhere else, or with links, images, inputs, editable regions, card or reply ids, formatting, extra boxes, Remove labels or generated text, still refuse.
+
 ## [1.67.0] - 2026-12-11
 
 ### Fixed

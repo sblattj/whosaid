@@ -985,5 +985,166 @@ class CollapsedIconFooterAgainstFixtureDom(IconWrappedFooterAgainstFixtureDom):
     layout = COLLAPSED_FOOTER
 
 
+# The Teams desktop app's compose footer, rebuilt mechanically from a structure-only probe of the app (#N): tag,
+# data-tid, role and flags per node (fixtures/teams-desktop-compose/footers.json; no text, no labels, no ids).
+# "unexpected" is what the released check reported on the app for that footer. Text nodes get a fixture word.
+DESKTOP = json.loads((HERE / "fixtures" / "teams-desktop-compose" / "footers.json").read_text())
+DESKTOP_SQUIGGLER = "editor-squiggler-0a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5d"  # the probe drops custom element names
+
+
+def desktop_html(n: dict, svg: bool = False) -> str:
+    """One probe node as HTML. The editor becomes a slot the fixture's own editor moves into."""
+    if n.get("editor"):
+        return '<div data-fixture-editor=""></div>'
+    tag = DESKTOP_SQUIGGLER if n["t"] == "?" else n["t"]
+    svg = svg or tag == "svg"
+    attrs = ""
+    if n.get("tid"):
+        attrs += f' data-tid="{n["tid"]}"'
+    if n.get("role"):
+        attrs += f' role="{n["role"]}"'
+    if n.get("ce"):
+        attrs += f' contenteditable="{n["ce"]}"'
+    if not svg and tag != "style" and (n.get("style") or n.get("hidden")):
+        attrs += ' style="visibility: hidden;"' if n.get("hidden") else ' style="min-width: 0px;"'
+    if tag == "img":
+        return f"<img{attrs}>"
+    text = ""
+    if n.get("text"):
+        text = ".fixture-squiggle{color:inherit}" if tag == "style" else "Fixture text"
+    # the attachment well's chip is a proven chip (CHIP_PROVEN), never inspected; this draft stages no file
+    kids = "" if n.get("tid") == "file-well" else "".join(desktop_html(c, svg) for c in n.get("c", []))
+    return f"<{tag}{attrs}>{text}{kids}</{tag}>"
+
+
+def desktop_footer_js(name: str) -> str:
+    """Swap the fixture's compose for the probe's footer: its editor, Send and Attach move into their slots."""
+    return ("const compose=document.getElementById('compose');"
+            "const send=compose.querySelector('[data-tid=sendMessageCommands-send]');"
+            "const pick=compose.querySelector('[data-tid=sendMessageCommands-FilePicker]');"
+            f"compose.insertAdjacentHTML('beforeend',{json.dumps(desktop_html(DESKTOP[name]['tree']))});"
+            "const footer=compose.lastElementChild;"
+            "footer.querySelector('[data-fixture-editor]').replaceWith(ed);"
+            "ed.setAttribute('style','overflow:hidden;');"
+            "for(const [b,end] of [[send,'MessageCommands-send'],[pick,'MessageCommands-FilePicker']]){"
+            "const slot=footer.querySelector('[data-tid$=\"'+end+'\"]');"
+            "b.setAttribute('data-tid',slot.getAttribute('data-tid'));slot.replaceWith(b);}")
+
+
+# The notice box: the compose footer's child right after the gutter (it holds no editor).
+NOTICE = "document.querySelector('[data-tid=chat-pane-gutter-box]').nextElementSibling"
+
+
+class DesktopComposeFooterAgainstFixtureDom(FixtureSendCase):
+    """The Teams desktop app's compose footer: its notice box beside the editor is chrome, in that exact spot."""
+    footer = "draft-with-notice"
+
+    def setUp(self):
+        super().setUp()
+        self.edit_fixture(desktop_footer_js(self.footer))
+        self.assertTrue(self.f.ask({"eval": "!!document.querySelector('[data-tid=message-pane-footer] "
+                                            "[data-tid=compose-editor-viewport] > [data-tid=ckeditor]')"})["value"])
+
+    def fresh(self, footer):
+        case = DesktopComposeFooterAgainstFixtureDom("run")
+        case.footer = footer
+        case.setUp()
+        return case
+
+    def refuses(self, edit, why="content outside the editor"):
+        self.edit_fixture(edit)
+        r = self.send(dry_run=True)
+        self.assertEqual((r["exit"], r["sent"]), (1, False), r)
+        self.assertIn(why, r["error"])
+        self.assertNotIn("Fixture", r["error"])
+        self.assertEqual(self.inputs(), [])
+        return r
+
+    def test_every_probed_desktop_footer_passes_dry_run(self):
+        # The three with a notice box are what the released check refused on the app; the one without passed.
+        for name in DESKTOP:
+            with self.subTest(name):
+                case = self.fresh(name)
+                try:
+                    r = case.send(dry_run=True)
+                    self.assertEqual(r.get("result"), "dry-run", (DESKTOP[name]["unexpected"], r))
+                    self.assertEqual(case.inputs(), [])
+                finally:
+                    case.tearDown()
+
+    def test_send_confirms_when_the_notice_turns_to_its_empty_form(self):
+        # On press the box empties, and the notice box goes from the draft form to the empty-box form.
+        empty = desktop_html(DESKTOP["empty-with-notice"]["tree"]["c"][0]["c"][2])
+        self.edit_fixture("document.querySelector('[data-tid=newMessageCommands-send]').addEventListener('click',"
+                          f"()=>{{{NOTICE}.outerHTML={json.dumps(empty)}}})")
+        self.assert_confirmed_send()
+
+    def test_notice_shapes_anywhere_else_still_refuse(self):
+        notice = f"const box={NOTICE};"
+        cases = {
+            "notice box before the gutter": notice + "box.parentElement.prepend(box)",
+            "notice box after the editor column": notice + "box.parentElement.append(box)",
+            "notice box in the gutter": notice + "document.querySelector('[data-tid=chat-pane-gutter-box]').append(box)",
+            "notice box beside the editor": notice + "ed.after(box)",
+            "notice box in the bottom toolbar": notice + "document.querySelector("
+                                                         "'[data-tid=simplified-compose-bottom-toolbar]').append(box)",
+            "notice text right under the notice box": notice + "box.prepend(box.querySelector('[role=alert] > div > div'))",
+            "notice text one box deeper": notice + "const t=box.querySelector('[role=alert] > div > div');"
+                                          "const w=document.createElement('div');t.replaceWith(w);w.append(t)",
+            "second notice text": notice + "box.querySelector('[role=alert] > div').append("
+                                  "box.querySelector('[role=alert] > div > div').cloneNode(true))",
+            "group button before the notice": notice + "box.prepend(box.querySelector('[role=group]'))",
+            "second group button": notice + "box.querySelector('[role=group]').after("
+                                   "box.querySelector('[role=group]').cloneNode(true))",
+            "text in the group box": notice + "box.querySelector('[role=group]').append('Fixture text')",
+            "other role on the notice": notice + "box.querySelector('[role=alert]').setAttribute('role','status')",
+            "text box after the icon button": notice + "box.insertAdjacentHTML('beforeend','<div>Fixture text</div>')",
+        }
+        for name, edit in cases.items():
+            with self.subTest(name):
+                case = self.fresh(self.footer)
+                try:
+                    case.refuses(edit)
+                finally:
+                    case.tearDown()
+
+    def test_editor_like_content_in_the_notice_box_still_refuses(self):
+        text = f"const box={NOTICE};const t=box.querySelector('[role=alert] > div > div');"
+        group = f"const box={NOTICE};const s=box.querySelector('[role=group] button span');"
+        cases = {
+            "link in the notice": text + "t.insertAdjacentHTML('beforeend','<a href=\"https://example.com\">Fixture</a>')",
+            "image in the notice": text + "t.append(document.createElement('img'))",
+            "picture on the notice": text + "t.style.backgroundImage='url(https://example.com/x.png)'",
+            "editable notice": text + "t.setAttribute('contenteditable','true')",
+            "textbox notice": text + "t.setAttribute('role','textbox')",
+            "reply card tid on the notice": text + "t.dataset.tid='quoted-reply-card'",
+            "reply card tid on the box": f"{NOTICE}.dataset.tid='quoted-reply-card'",
+            "bold in the notice": text + "t.insertAdjacentHTML('beforeend','<b>Fixture</b>')",
+            "box inside the action": text + "t.querySelector('[role=button]').insertAdjacentHTML('beforeend',"
+                                     "'<span>Fixture</span>')",
+            "remove action": text + "t.querySelector('[role=button]').setAttribute('aria-label','Remove reply')",
+            "image in the group button": group + "s.append(document.createElement('img'))",
+            "input in the group button": group + "s.after(document.createElement('input'))",
+            "editable group button": group + "s.setAttribute('contenteditable','true')",
+            "second text in the group button": group + "s.after(s.cloneNode(true))",
+            "generated text on the notice box": f"{NOTICE}.setAttribute('data-fixture-before','\"Fixture\"')",
+        }
+        for name, edit in cases.items():
+            with self.subTest(name):
+                case = self.fresh(self.footer)
+                try:
+                    case.refuses(edit, "unexpected elements or formatting")
+                finally:
+                    case.tearDown()
+
+    def test_empty_form_notice_text_elsewhere_still_refuses(self):
+        case = self.fresh("empty-with-notice")
+        try:
+            r = case.refuses(f"const box={NOTICE};box.parentElement.append(box)")
+            self.assertIn("in chat-pane-compose-message-footer", r["error"])
+        finally:
+            case.tearDown()
+
+
 if __name__ == "__main__":
     unittest.main()
