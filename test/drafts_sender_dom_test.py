@@ -36,6 +36,9 @@ CKEDITOR = json.loads((HERE / "fixtures" / "stager-edit-dom" / "ckeditor-output.
 CLAIMS = [{"key": "a", "text": "the hosts are in the runbook", "kind": "code", "verdict": "confirmed",
            "evidence": "docs/runbook.md:3"}]
 STAKE = [{"name": "Ann Lee", "speaker": "Ann_Lee", "why": "owns staging", "searched": ["staging hosts"]}]
+POSTED_MID = "1765400000123"  # a made-up epoch-ms message id
+RECEIPT_FIELDS = {"id", "chat", "thread_id", "hash", "target", "title", "ok", "result", "sent", "box_emptied",
+                  "message_shown", "mid", "attempt_at", "approval", "exit"}
 POSTS = ("(()=>{"
          # jsdom lacks computed pseudo-element styles. Feed fixture values through the CSSOM read.
          "const computed=window.getComputedStyle.bind(window);"
@@ -43,10 +46,14 @@ POSTS = ("(()=>{"
          "{content:n.getAttribute('data-fixture-'+pseudo.slice(2))||'none'} : computed(n);"
          "const s=document.querySelector('[data-tid=\"sendMessageCommands-send\"]');"
          "s.addEventListener('click',()=>{const ed=document.querySelector('#compose [data-tid=\"ckeditor\"]');"
+         # window.fxPost.ids: the element id of each posted copy (null for none); default one copy whose
+         # body carries content-<epoch ms>, as live Teams web renders it
+         f"const ids=(window.fxPost||{{}}).ids||['content-{POSTED_MID}'];"
+         "for(const id of ids){"
          "const it=document.createElement('div');it.setAttribute('data-tid','chat-pane-item');"
          "it.innerHTML='<div class=\"fui-ChatMyMessage\"><div data-tid=\"chat-pane-message\"></div></div>';"
-         "it.querySelector('[data-tid=\"chat-pane-message\"]').textContent=ed.innerText;"
-         "document.querySelector('[data-tid=\"message-pane-body\"]').appendChild(it);ed.innerHTML='';});"
+         "const b=it.querySelector('[data-tid=\"chat-pane-message\"]');b.textContent=ed.innerText;if(id)b.id=id;"
+         "document.querySelector('[data-tid=\"message-pane-body\"]').appendChild(it);}ed.innerHTML='';});"
          "return true})()")
 
 
@@ -560,6 +567,583 @@ class FencedCodeAgainstFixtureDom(FixtureSendCase):
                     self.edit_fixture("ed.querySelectorAll('pre,code').forEach(n=>n.removeAttribute('class'))")
         self.edit_fixture("ed.querySelector('pre code').className='language-plaintext'")
         self.assert_confirmed_send()
+
+
+class PostedMessageIdAgainstFixtureDom(FixtureSendCase):
+    """The confirm step proves the send by Teams' own message id: exactly one new message of yours, read as the
+    draft, whose body is content-<n> and which is your last message. Then mid is n."""
+
+    def post(self, *ids):
+        self.assertTrue(self.f.ask({"eval": f"(()=>{{window.fxPost={{ids:{json.dumps(list(ids))}}};"
+                                            "return true})()"})["value"])
+
+    def add_own_copy(self, element_id):
+        # an earlier message of yours with the same text as the draft, there before the press
+        self.edit_fixture("const it=document.createElement('div');it.setAttribute('data-tid','chat-pane-item');"
+                          "it.innerHTML='<div class=\"fui-ChatMyMessage\"><div data-tid=\"chat-pane-message\">"
+                          "</div></div>';const b=it.querySelector('[data-tid=chat-pane-message]');"
+                          f"b.textContent=ed.innerText;const id={json.dumps(element_id)};if(id)b.id=id;"
+                          "document.querySelector('[data-tid=message-pane-body]').appendChild(it)")
+
+    def raw_send(self):
+        """The sender's own last stdout line, without the drafts.send wrapper's exit/result check."""
+        argv = [sys.executable, SENDER, self.did, "--approved-by", "Test Approver", "--approval-words", "send it",
+                "--decision-id", "D-1", "--expect-hash", drafts.content_hash(drafts.load(self.did)),
+                "--expect-thread-id", ANN, "--cdp-port", str(self.f.port)]
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=120,
+                           env={**os.environ, "TEAMS_OUTBOX_LOCK": str(Path(self.tmp.name) / "lock")})
+        out = json.loads(p.stdout.strip().splitlines()[-1])
+        self.assertEqual(p.returncode, out.get("exit", 0), (p.stderr, out))
+        return p.returncode, out
+
+    def presses(self):
+        return sum(p.get("type") == "mousePressed" for _, p in self.inputs())
+
+    def test_one_copy_gives_its_message_id(self):
+        r = self.send()
+        self.assertEqual((r["exit"], r["ok"], r["result"], r["sent"], r["mid"]),
+                         (0, True, "sent", True, POSTED_MID), r)
+        self.assertTrue(r["box_emptied"] and r["message_shown"], r)
+        self.assertEqual(set(r), RECEIPT_FIELDS)
+        self.assertEqual(self.presses(), 1)
+        self.assertEqual([(x["event"], x.get("mid")) for x in drafts.send_log()],
+                         [("attempt", None), ("sent", POSTED_MID)])
+
+    def test_two_copies_exit_3_with_the_count_and_no_id(self):
+        self.post("content-1765400000201", "content-1765400000202")
+        code, out = self.raw_send()
+        self.assertEqual((code, out["ok"], out["sent"], out["mid"]), (3, False, True, None), out)
+        self.assertIn("posted 2 copies", out["error"])
+        self.assertEqual(self.presses(), 1)
+        self.assertEqual([x["event"] for x in drafts.send_log()], ["attempt", "unconfirmed"])
+
+    def test_two_copies_through_drafts_send_exit_3(self):
+        self.post("content-1765400000201", "content-1765400000202")
+        r = self.send()
+        self.assertEqual((r["exit"], r["ok"], r["sent"], r.get("mid")), (3, False, True, None), r)
+        self.assertIn("posted 2 copies", r["error"])
+        self.assertEqual(self.presses(), 1)
+
+    def test_two_copies_without_ids_exit_3(self):
+        self.post(None, None)
+        code, out = self.raw_send()
+        self.assertEqual((code, out["sent"], out["mid"]), (3, True, None), out)
+        self.assertIn("posted 2 copies", out["error"])
+        self.assertEqual(self.presses(), 1)
+
+    def test_an_identical_message_already_there_does_not_count(self):
+        for stale in ("content-1765300000999", None):
+            with self.subTest(stale=stale):
+                fresh = PostedMessageIdAgainstFixtureDom("run")
+                fresh.setUp()
+                try:
+                    fresh.add_own_copy(stale)
+                    r = fresh.send()
+                    self.assertEqual((r["exit"], r["result"], r["sent"], r["mid"]), (0, "sent", True, POSTED_MID), r)
+                    self.assertEqual(fresh.presses(), 1)
+                finally:
+                    fresh.tearDown()
+
+    def test_only_the_stale_identical_message_is_unconfirmed(self):
+        self.add_own_copy("content-1765300000999")
+        self.post()  # the press posts nothing
+        with patch.dict(os.environ, {"WHOSAID_SENDER_CONFIRM": "0"}):
+            r = self.send()
+        self.assertEqual((r["exit"], r["sent"], r.get("message_shown"), r.get("mid")), (3, None, False, None), r)
+        self.assertEqual(self.presses(), 1)
+
+    def test_a_message_without_a_parseable_id_is_sent_with_mid_null(self):
+        # the control case (digits) proves the id path; the others keep the old result: sent, mid null
+        for element_id, mid in ((f"content-{POSTED_MID}", POSTED_MID), (None, None), ("content-abc", None),
+                                ("content-", None), ("content-12x", None)):
+            with self.subTest(element_id=element_id):
+                fresh = PostedMessageIdAgainstFixtureDom("run")
+                fresh.setUp()
+                try:
+                    fresh.post(element_id)
+                    r = fresh.send()
+                    self.assertEqual((r["exit"], r["result"], r["sent"], r["mid"]), (0, "sent", True, mid), r)
+                    self.assertEqual(set(r), RECEIPT_FIELDS)
+                    self.assertEqual(fresh.presses(), 1)
+                finally:
+                    fresh.tearDown()
+
+
+# The live Teams compose footer's layout, rebuilt by hand from a structure-only probe (tags, data-tid values,
+# inline styles; no text): the editor sits inside message-pane-footer with a gutter, a formatting toolbar,
+# helper elements beside it in its viewport, and a bottom toolbar holding the hint text and the Send button.
+TEAMS_FOOTER = r"""
+const ap=(parent,html)=>{parent.insertAdjacentHTML('beforeend',html);return parent.lastElementChild;};
+const compose=document.getElementById('compose');
+const send=compose.querySelector('[data-tid=sendMessageCommands-send]');
+const pick=compose.querySelector('[data-tid=sendMessageCommands-FilePicker]');
+const footer=ap(compose,'<div data-tid="message-pane-footer"></div>');
+const inner=ap(footer,'<div data-tid="chat-pane-compose-message-footer"></div>');
+ap(inner,'<div style="width: 0px;"></div>');
+const gutter=ap(inner,'<div data-tid="chat-pane-gutter-box"><div></div><div><div data-fixture="avatar"></div></div></div>');
+const main=ap(inner,'<div></div>');
+const top=ap(ap(main,'<div></div>'),'<div></div>');
+ap(top,'<div></div>');
+const column=ap(ap(top,'<div></div>'),'<div></div>');
+ap(column,'<div data-tid="simplified-formatting-toolbar"><div><div>'+
+  '<button data-tid="newMessageCommands-InsertHyperlink" aria-label="Insert link"><svg viewBox="0 0 8 8"><path d="M0 0"/></svg></button>'+
+  '<div></div><div style="visibility: hidden;"><button data-tid="newMessageCommands-more-options" aria-label="More options">'+
+  '<svg viewBox="0 0 8 8"><path d="M0 0"/></svg></button></div></div><div></div></div></div>');
+const viewport=ap(ap(column,'<div></div>'),'<div data-tid="compose-editor-viewport"></div>');
+viewport.append(ed);
+ed.setAttribute('style','overflow:hidden;');
+ap(viewport,'<editor-critique-card></editor-critique-card>');
+ap(viewport,'<editor-undo-card></editor-undo-card>');
+ap(viewport,'<div><style>.fixture-squiggle{color:inherit}</style></div>');
+ap(viewport,'<editor-squiggler-0a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5d></editor-squiggler-0a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5d>');
+const hidden='width: 0px; height: 0px; color: transparent; background: none; overflow: hidden; pointer-events: none;';
+ap(viewport,'<editor-aria-handler><div style="'+hidden+'">Fixture announcement</div><div style="'+hidden+'"></div></editor-aria-handler>');
+const bottom=ap(main,'<div data-tid="simplified-compose-bottom-toolbar"></div>');
+ap(bottom,'<div><div><div data-fixture="hint">Shift+Enter starts a new line.</div><div style="visibility: hidden;">'+
+  '<button data-tid="newMessageCommands-more-options" aria-label="More options"><svg viewBox="0 0 8 8"><path d="M0 0"/></svg></button>'+
+  '</div></div><div></div></div>');
+const tools=ap(bottom,'<div></div>');
+tools.append(pick);
+const sendBox=ap(ap(bottom,'<div><div></div></div>'),'<div></div>');
+sendBox.append(send);
+ap(sendBox,'<div></div>');
+gutter.querySelector('[data-fixture=avatar]').style.backgroundImage='url("https://example.com/avatar.png")';
+"""
+
+
+class LiveTeamsFooterAgainstFixtureDom(FixtureSendCase):
+    """The compose footer as the live Teams web app lays it out: its chrome is not draft content."""
+
+    def setUp(self):
+        super().setUp()
+        self.edit_fixture(TEAMS_FOOTER)
+        self.assertTrue(self.f.ask({"eval": "!!document.querySelector('[data-tid=message-pane-footer] "
+                                            "[data-tid=compose-editor-viewport] > [data-tid=ckeditor]')"})["value"])
+
+    def refuses(self, edit, why):
+        self.edit_fixture(edit)
+        r = self.send(dry_run=True)
+        self.assertEqual((r["exit"], r["sent"]), (1, False), r)
+        self.assertIn(why, r["error"])
+        self.assertNotIn("Fixture", r["error"])
+        self.assertEqual(self.inputs(), [])
+
+    def test_dry_run_passes_with_the_live_footer(self):
+        r = self.send(dry_run=True)
+        self.assertEqual(r.get("result"), "dry-run", r)
+        self.assertEqual(self.inputs(), [])
+
+    def test_send_confirms_with_the_live_footer(self):
+        self.assert_confirmed_send()
+
+    def test_each_piece_of_chrome_alone_passes(self):
+        # one at a time on the plain fixture: the toolbar hint, the gutter avatar, the editor's own style
+        pieces = {
+            "toolbar hint": "ed.insertAdjacentHTML('afterend','<div data-tid=\"simplified-compose-bottom-toolbar\">"
+                            "<div><div>Shift+Enter starts a new line.</div></div></div>')",
+            "gutter avatar": "ed.insertAdjacentHTML('afterend','<div data-tid=\"chat-pane-gutter-box\"><div>"
+                             "<div style=\"background-image:url(https://example.com/a.png)\"></div></div></div>')",
+            "editor overflow": "ed.setAttribute('style','overflow: hidden')",
+        }
+        for name, edit in pieces.items():
+            with self.subTest(name):
+                fresh = FixtureSendCase("run")
+                fresh.setUp()
+                try:
+                    fresh.edit_fixture(edit)
+                    r = fresh.send(dry_run=True)
+                    self.assertEqual(r.get("result"), "dry-run", r)
+                finally:
+                    fresh.tearDown()
+
+    def test_real_text_outside_the_editor_still_refuses(self):
+        cases = {
+            "text beside the editor": ("viewport_text", "document.querySelector('[data-tid=compose-editor-viewport]')"
+                                       ".insertAdjacentHTML('beforeend','<div>Fixture leftover text</div>')",
+                                       "in compose-editor-viewport"),
+            "text in the gutter": ("gutter_text", "document.querySelector('[data-fixture=avatar]').textContent="
+                                   "'Fixture leftover text'", "in chat-pane-gutter-box"),
+            "text in the formatting toolbar": ("fmt_text", "document.querySelector("
+                                               "'[data-tid=simplified-formatting-toolbar] > div > div > div')"
+                                               ".textContent='Fixture leftover text'",
+                                               "in simplified-formatting-toolbar"),
+            "picture in the bottom toolbar": ("bottom_pic", "document.querySelector('[data-fixture=hint]').style"
+                                              ".backgroundImage='url(https://example.com/x.png)'",
+                                              "in simplified-compose-bottom-toolbar"),
+            "image in the bottom toolbar": ("bottom_img", "document.querySelector('[data-fixture=hint]')"
+                                            ".append(document.createElement('img'))",
+                                            "in simplified-compose-bottom-toolbar"),
+            "text in a card": ("card_text", "document.querySelector('editor-critique-card').textContent="
+                               "'Fixture leftover text'", "in compose-editor-viewport"),
+            "image in the screen-reader region": ("aria_img", "document.querySelector('editor-aria-handler div')"
+                                                  ".append(document.createElement('img'))",
+                                                  "in compose-editor-viewport"),
+            "unknown element beside the editor": ("other_el", "document.querySelector("
+                                                  "'[data-tid=compose-editor-viewport]').append("
+                                                  "document.createElement('editor-quote-card'))",
+                                                  "in compose-editor-viewport"),
+            "text before the footer": ("pre_text", "document.querySelector('[data-tid=chat-pane-compose-message-footer]')"
+                                       ".insertAdjacentHTML('afterbegin','<div>Fixture leftover text</div>')",
+                                       "in chat-pane-compose-message-footer"),
+        }
+        for name, (_, edit, where) in cases.items():
+            with self.subTest(name):
+                fresh = LiveTeamsFooterAgainstFixtureDom("run")
+                fresh.setUp()
+                try:
+                    fresh.refuses(edit, "content outside the editor")
+                    r = fresh.send(dry_run=True)
+                    self.assertIn(where, r["error"])
+                finally:
+                    fresh.tearDown()
+
+    def test_any_other_style_on_the_editor_still_refuses(self):
+        for style in ("overflow:hidden;font-weight:bold", "color:red", "overflow:visible"):
+            with self.subTest(style):
+                fresh = LiveTeamsFooterAgainstFixtureDom("run")
+                fresh.setUp()
+                try:
+                    fresh.refuses(f"ed.setAttribute('style',{json.dumps(style)})", "styled div")
+                finally:
+                    fresh.tearDown()
+
+    def test_a_style_on_a_box_inside_the_editor_still_refuses(self):
+        self.refuses("ed.querySelector('p').setAttribute('style','overflow:hidden')", "styled p")
+
+
+
+# Teams web as of 2026-12 (structure from a read-only probe, no text): each toolbar button's icon is a plain div
+# holding a span role=img that holds only the svg, and a hint block (a button plus a text span) sits after the
+# compose column, outside the bottom toolbar. Two layouts: the formatting toolbar expanded (newMessageCommands-*)
+# and collapsed (sendMessageCommands-*, no bottom toolbar; a text box sits beside the send button).
+ICON_JS = r"""
+const ICON='<div class="fx-i"><span role="img" class="fx-i"><svg role="presentation" viewBox="0 0 8 8">'+
+  '<path d="M0 0"/><path d="M0 0" style="display: none;"/></svg></span></div>';
+const iconize=b=>{b.innerHTML=ICON;};
+const HINT_SPANS='<div><div><span>Shift + Enter</span><span>starts a new line.</span></div></div>';
+const HINT='<div><div><button aria-label="Select Shift+Enter to open settings">Shift+Enter</button>'+
+  '<span>starts a new line</span></div></div>';
+"""
+
+ICON_FOOTER = TEAMS_FOOTER + ICON_JS + r"""
+document.querySelectorAll('[data-tid=message-pane-footer] button').forEach(iconize);
+ap(document.querySelector('[data-tid=simplified-formatting-toolbar]'),'<div role="toolbar">'+
+  '<button data-tid="newMessageCommands-discard-draft" aria-label="Discard draft">'+ICON+'</button></div>');
+send.nextElementSibling.textContent='Send';
+// hidden placeholders in the formatting toolbar, as live: unlabeled, visibility hidden, icon only
+ap(document.querySelector('[data-tid=simplified-formatting-toolbar] > div > div'),
+  '<button data-tid="newMessageCommands-RemoveFormat" style="visibility: hidden;">'+ICON+'</button>'+
+  '<button data-tid="newMessageCommands-RemoveColumnRow" style="visibility: hidden;"><div>'+
+  '<svg viewBox="0 0 8 8" style="display: none;"><path d="M0 0"/></svg><svg viewBox="0 0 8 8"><path d="M0 0"/></svg>'+
+  '</div></button>');
+for (const [tid,label] of [['expand-compose','Hide formatting options'],['UnifiedFunPicker','Emoji'],
+    ['popup-semo','Loop components'],['message-extension-flyout-command','Actions and apps']]) {
+  pick.insertAdjacentHTML('beforebegin','<button data-tid="newMessageCommands-'+tid+'" aria-label="'+label+'">'+ICON+'</button>');
+}
+ap(inner,HINT_SPANS);
+"""
+
+COLLAPSED_FOOTER = ICON_JS + r"""
+const ap=(parent,html)=>{parent.insertAdjacentHTML('beforeend',html);return parent.lastElementChild;};
+const compose=document.getElementById('compose');
+const send=compose.querySelector('[data-tid=sendMessageCommands-send]');
+compose.querySelector('[data-tid=sendMessageCommands-FilePicker]').remove();
+const footer=ap(compose,'<div data-tid="message-pane-footer"></div>');
+const inner=ap(footer,'<div data-tid="chat-pane-compose-message-footer"></div>');
+ap(inner,'<div style="width: 0px;"></div>');
+ap(inner,'<div data-tid="chat-pane-gutter-box"></div>');
+const column=ap(ap(ap(inner,'<div></div>'),'<div></div>'),'<div></div>');
+ap(column,'<div></div>');
+const row=ap(ap(column,'<div></div>'),'<div></div>');
+ap(ap(row,'<div></div>'),'<div data-tid="compose-editor-viewport"></div>').append(ed);
+ed.setAttribute('style','overflow:hidden;');
+const bar=ap(row,'<div></div>');
+ap(bar,'<div role="toolbar"><button data-tid="sendMessageCommands-expand-compose" aria-label="Show formatting options">'+
+  ICON+'</button><div><button data-tid="sendMessageCommands-UnifiedFunPicker" role="button" aria-label="Emoji">'+
+  ICON+'</button></div></div>');
+const sendBox=ap(ap(bar,'<div role="toolbar"><div></div></div>'),'<div></div>');
+iconize(send);
+sendBox.append(send);
+ap(sendBox,'<div>Send</div>');
+ap(inner,HINT);
+"""
+
+
+class IconWrappedFooterAgainstFixtureDom(FixtureSendCase):
+    """Teams' current compose footer, both layouts: wrapped icons and the hint block are chrome, not draft."""
+    layout = ICON_FOOTER
+
+    def setUp(self):
+        super().setUp()
+        self.edit_fixture(self.layout)
+        self.assertTrue(self.f.ask({"eval": "!!document.querySelector('[data-tid=message-pane-footer] "
+                                            "[data-tid=compose-editor-viewport] > [data-tid=ckeditor]')"})["value"])
+
+    def refuses(self, edit, why="content outside the editor"):
+        self.edit_fixture(edit)
+        r = self.send(dry_run=True)
+        self.assertEqual((r["exit"], r["sent"]), (1, False), r)
+        self.assertIn(why, r["error"])
+        self.assertNotIn("Fixture", r["error"])
+        self.assertEqual(self.inputs(), [])
+
+    def test_dry_run_passes(self):
+        r = self.send(dry_run=True)
+        self.assertEqual(r.get("result"), "dry-run", r)
+        self.assertEqual(self.inputs(), [])
+
+    def test_send_confirms(self):
+        self.assert_confirmed_send()
+
+    def test_text_in_an_unlabeled_buttons_icon_wrapper_refuses(self):
+        self.refuses("document.querySelector('[data-tid$=expand-compose] .fx-i').append('Fixture words')")
+
+    def test_a_picture_on_an_icon_wrapper_refuses(self):
+        self.refuses("document.querySelector('[data-tid$=expand-compose] div').style.backgroundImage="
+                     "'url(https://example.com/x.png)'")
+
+    def test_an_icon_image_holding_more_than_an_svg_refuses(self):
+        for name, extra in {"img": "document.createElement('img')", "link": (
+                "Object.assign(document.createElement('a'),{href:'https://example.com/x'})"),
+                "text": "'Fixture words'", "span": "document.createElement('span')"}.items():
+            with self.subTest(name):
+                fresh = type(self)("run")
+                fresh.setUp()
+                try:
+                    fresh.refuses(f"document.querySelector('[data-tid$=expand-compose] span[role=img]').append({extra})")
+                finally:
+                    fresh.tearDown()
+
+    def test_a_card_named_like_the_discard_button_refuses_unless_it_is_that_button(self):
+        self.refuses("document.querySelector('[data-tid=chat-pane-compose-message-footer]').insertAdjacentHTML("
+                     "'afterbegin','<div data-tid=\"newMessageCommands-discard-draft\"></div>')")
+
+    def test_a_remove_button_outside_the_formatting_toolbar_refuses(self):
+        for tid in ("newMessageCommands-RemoveFormat", "newMessageCommands-RemoveColumnRow"):
+            with self.subTest(tid):
+                fresh = type(self)("run")
+                fresh.setUp()
+                try:
+                    fresh.refuses("document.querySelector('[data-tid=chat-pane-compose-message-footer]')"
+                                  f".insertAdjacentHTML('afterbegin','<div><button data-tid=\"{tid}\"></button></div>')")
+                finally:
+                    fresh.tearDown()
+
+    def test_text_in_a_toolbar_remove_button_refuses(self):
+        self.refuses("document.querySelector('[data-tid$=FilePicker],[data-tid$=expand-compose]').insertAdjacentHTML("
+                     "'beforebegin','<div data-tid=\"simplified-formatting-toolbar\"><button "
+                     "data-tid=\"newMessageCommands-RemoveFormat\">Fixture words</button></div>')")
+
+    def test_an_icon_image_outside_a_button_refuses(self):
+        self.refuses("document.querySelector('[data-tid=chat-pane-compose-message-footer]').insertAdjacentHTML("
+                     "'afterbegin','<div><span role=\"img\"><svg viewBox=\"0 0 8 8\"></svg></span></div>')")
+
+    def test_hint_look_alikes_refuse(self):
+        hint = "document.querySelector('[data-tid=chat-pane-compose-message-footer]').lastElementChild"
+        cases = {
+            "loose text in the inner box": f"{hint}.firstElementChild.append('Fixture words')",
+            "two buttons": f"{hint}.firstElementChild.append(Object.assign(document.createElement('button'),"
+                           "{textContent:'Fixture words'}),Object.assign(document.createElement('button'),"
+                           "{textContent:'Fixture words'}))",
+            "nested box in the text": f"{hint}.querySelector('span').append(document.createElement('div'))",
+            "text loose in the block": f"{hint}.append('Fixture words')",
+            "picture on the text": f"{hint}.querySelector('span').style.backgroundImage='url(https://example.com/x.png)'",
+            "image in the first piece": f"{hint}.firstElementChild.firstElementChild.append(document.createElement('img'))",
+            "a reply quote": f"{hint}.firstElementChild.setAttribute('data-tid','quoted-reply')",
+            "the shape inside the column": ("document.querySelector('[data-tid=compose-editor-viewport]')"
+                                            ".parentElement.insertAdjacentHTML('beforeend',HINT)"),
+        }
+        for name, edit in cases.items():
+            with self.subTest(name):
+                fresh = type(self)("run")
+                fresh.setUp()
+                try:
+                    fresh.refuses(ICON_JS + edit)
+                finally:
+                    fresh.tearDown()
+
+    def test_text_beside_the_send_button_needs_the_send_button_and_no_markup(self):
+        box = "document.querySelector('[data-tid$=send]').nextElementSibling"
+        cases = {
+            "markup in it": f"{box}.append(document.createElement('b'))",
+            "a picture on it": f"{box}.style.backgroundImage='url(https://example.com/x.png)'",
+            # beside another toolbar button outside the bottom toolbar (expanded: insert link; collapsed: expand)
+            "beside another button": "document.querySelector('[data-tid$=InsertHyperlink],[data-tid$=expand-compose]')"
+                                     ".after(Object.assign(document.createElement('div'),{textContent:'Fixture words'}))",
+        }
+        for name, edit in cases.items():
+            with self.subTest(name):
+                fresh = type(self)("run")
+                fresh.setUp()
+                try:
+                    fresh.refuses(edit)
+                finally:
+                    fresh.tearDown()
+
+
+class CollapsedIconFooterAgainstFixtureDom(IconWrappedFooterAgainstFixtureDom):
+    layout = COLLAPSED_FOOTER
+
+
+# The Teams desktop app's compose footer, rebuilt mechanically from a structure-only probe of the app (#N): tag,
+# data-tid, role and flags per node (fixtures/teams-desktop-compose/footers.json; no text, no labels, no ids).
+# "unexpected" is what the released check reported on the app for that footer. Text nodes get a fixture word.
+DESKTOP = json.loads((HERE / "fixtures" / "teams-desktop-compose" / "footers.json").read_text())
+DESKTOP_SQUIGGLER = "editor-squiggler-0a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5d"  # the probe drops custom element names
+
+
+def desktop_html(n: dict, svg: bool = False) -> str:
+    """One probe node as HTML. The editor becomes a slot the fixture's own editor moves into."""
+    if n.get("editor"):
+        return '<div data-fixture-editor=""></div>'
+    tag = DESKTOP_SQUIGGLER if n["t"] == "?" else n["t"]
+    svg = svg or tag == "svg"
+    attrs = ""
+    if n.get("tid"):
+        attrs += f' data-tid="{n["tid"]}"'
+    if n.get("role"):
+        attrs += f' role="{n["role"]}"'
+    if n.get("ce"):
+        attrs += f' contenteditable="{n["ce"]}"'
+    if not svg and tag != "style" and (n.get("style") or n.get("hidden")):
+        attrs += ' style="visibility: hidden;"' if n.get("hidden") else ' style="min-width: 0px;"'
+    if tag == "img":
+        return f"<img{attrs}>"
+    text = ""
+    if n.get("text"):
+        text = ".fixture-squiggle{color:inherit}" if tag == "style" else "Fixture text"
+    # the attachment well's chip is a proven chip (CHIP_PROVEN), never inspected; this draft stages no file
+    kids = "" if n.get("tid") == "file-well" else "".join(desktop_html(c, svg) for c in n.get("c", []))
+    return f"<{tag}{attrs}>{text}{kids}</{tag}>"
+
+
+def desktop_footer_js(name: str) -> str:
+    """Swap the fixture's compose for the probe's footer: its editor, Send and Attach move into their slots."""
+    return ("const compose=document.getElementById('compose');"
+            "const send=compose.querySelector('[data-tid=sendMessageCommands-send]');"
+            "const pick=compose.querySelector('[data-tid=sendMessageCommands-FilePicker]');"
+            f"compose.insertAdjacentHTML('beforeend',{json.dumps(desktop_html(DESKTOP[name]['tree']))});"
+            "const footer=compose.lastElementChild;"
+            "footer.querySelector('[data-fixture-editor]').replaceWith(ed);"
+            "ed.setAttribute('style','overflow:hidden;');"
+            "for(const [b,end] of [[send,'MessageCommands-send'],[pick,'MessageCommands-FilePicker']]){"
+            "const slot=footer.querySelector('[data-tid$=\"'+end+'\"]');"
+            "b.setAttribute('data-tid',slot.getAttribute('data-tid'));slot.replaceWith(b);}")
+
+
+# The notice box: the compose footer's child right after the gutter (it holds no editor).
+NOTICE = "document.querySelector('[data-tid=chat-pane-gutter-box]').nextElementSibling"
+
+
+class DesktopComposeFooterAgainstFixtureDom(FixtureSendCase):
+    """The Teams desktop app's compose footer: its notice box beside the editor is chrome, in that exact spot."""
+    footer = "draft-with-notice"
+
+    def setUp(self):
+        super().setUp()
+        self.edit_fixture(desktop_footer_js(self.footer))
+        self.assertTrue(self.f.ask({"eval": "!!document.querySelector('[data-tid=message-pane-footer] "
+                                            "[data-tid=compose-editor-viewport] > [data-tid=ckeditor]')"})["value"])
+
+    def fresh(self, footer):
+        case = DesktopComposeFooterAgainstFixtureDom("run")
+        case.footer = footer
+        case.setUp()
+        return case
+
+    def refuses(self, edit, why="content outside the editor"):
+        self.edit_fixture(edit)
+        r = self.send(dry_run=True)
+        self.assertEqual((r["exit"], r["sent"]), (1, False), r)
+        self.assertIn(why, r["error"])
+        self.assertNotIn("Fixture", r["error"])
+        self.assertEqual(self.inputs(), [])
+        return r
+
+    def test_every_probed_desktop_footer_passes_dry_run(self):
+        # The three with a notice box are what the released check refused on the app; the one without passed.
+        for name in DESKTOP:
+            with self.subTest(name):
+                case = self.fresh(name)
+                try:
+                    r = case.send(dry_run=True)
+                    self.assertEqual(r.get("result"), "dry-run", (DESKTOP[name]["unexpected"], r))
+                    self.assertEqual(case.inputs(), [])
+                finally:
+                    case.tearDown()
+
+    def test_send_confirms_when_the_notice_turns_to_its_empty_form(self):
+        # On press the box empties, and the notice box goes from the draft form to the empty-box form.
+        empty = desktop_html(DESKTOP["empty-with-notice"]["tree"]["c"][0]["c"][2])
+        self.edit_fixture("document.querySelector('[data-tid=newMessageCommands-send]').addEventListener('click',"
+                          f"()=>{{{NOTICE}.outerHTML={json.dumps(empty)}}})")
+        self.assert_confirmed_send()
+
+    def test_notice_shapes_anywhere_else_still_refuse(self):
+        notice = f"const box={NOTICE};"
+        cases = {
+            "notice box before the gutter": notice + "box.parentElement.prepend(box)",
+            "notice box after the editor column": notice + "box.parentElement.append(box)",
+            "notice box in the gutter": notice + "document.querySelector('[data-tid=chat-pane-gutter-box]').append(box)",
+            "notice box beside the editor": notice + "ed.after(box)",
+            "notice box in the bottom toolbar": notice + "document.querySelector("
+                                                         "'[data-tid=simplified-compose-bottom-toolbar]').append(box)",
+            "notice text right under the notice box": notice + "box.prepend(box.querySelector('[role=alert] > div > div'))",
+            "notice text one box deeper": notice + "const t=box.querySelector('[role=alert] > div > div');"
+                                          "const w=document.createElement('div');t.replaceWith(w);w.append(t)",
+            "second notice text": notice + "box.querySelector('[role=alert] > div').append("
+                                  "box.querySelector('[role=alert] > div > div').cloneNode(true))",
+            "group button before the notice": notice + "box.prepend(box.querySelector('[role=group]'))",
+            "second group button": notice + "box.querySelector('[role=group]').after("
+                                   "box.querySelector('[role=group]').cloneNode(true))",
+            "text in the group box": notice + "box.querySelector('[role=group]').append('Fixture text')",
+            "other role on the notice": notice + "box.querySelector('[role=alert]').setAttribute('role','status')",
+            "text box after the icon button": notice + "box.insertAdjacentHTML('beforeend','<div>Fixture text</div>')",
+        }
+        for name, edit in cases.items():
+            with self.subTest(name):
+                case = self.fresh(self.footer)
+                try:
+                    case.refuses(edit)
+                finally:
+                    case.tearDown()
+
+    def test_editor_like_content_in_the_notice_box_still_refuses(self):
+        text = f"const box={NOTICE};const t=box.querySelector('[role=alert] > div > div');"
+        group = f"const box={NOTICE};const s=box.querySelector('[role=group] button span');"
+        cases = {
+            "link in the notice": text + "t.insertAdjacentHTML('beforeend','<a href=\"https://example.com\">Fixture</a>')",
+            "image in the notice": text + "t.append(document.createElement('img'))",
+            "picture on the notice": text + "t.style.backgroundImage='url(https://example.com/x.png)'",
+            "editable notice": text + "t.setAttribute('contenteditable','true')",
+            "textbox notice": text + "t.setAttribute('role','textbox')",
+            "reply card tid on the notice": text + "t.dataset.tid='quoted-reply-card'",
+            "reply card tid on the box": f"{NOTICE}.dataset.tid='quoted-reply-card'",
+            "bold in the notice": text + "t.insertAdjacentHTML('beforeend','<b>Fixture</b>')",
+            "box inside the action": text + "t.querySelector('[role=button]').insertAdjacentHTML('beforeend',"
+                                     "'<span>Fixture</span>')",
+            "remove action": text + "t.querySelector('[role=button]').setAttribute('aria-label','Remove reply')",
+            "image in the group button": group + "s.append(document.createElement('img'))",
+            "input in the group button": group + "s.after(document.createElement('input'))",
+            "editable group button": group + "s.setAttribute('contenteditable','true')",
+            "second text in the group button": group + "s.after(s.cloneNode(true))",
+            "generated text on the notice box": f"{NOTICE}.setAttribute('data-fixture-before','\"Fixture\"')",
+        }
+        for name, edit in cases.items():
+            with self.subTest(name):
+                case = self.fresh(self.footer)
+                try:
+                    case.refuses(edit, "unexpected elements or formatting")
+                finally:
+                    case.tearDown()
+
+    def test_empty_form_notice_text_elsewhere_still_refuses(self):
+        case = self.fresh("empty-with-notice")
+        try:
+            r = case.refuses(f"const box={NOTICE};box.parentElement.append(box)")
+            self.assertIn("in chat-pane-compose-message-footer", r["error"])
+        finally:
+            case.tearDown()
 
 
 if __name__ == "__main__":

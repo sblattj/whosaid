@@ -110,7 +110,7 @@ REPO_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
 
 # Single source of truth for the released version. Bump this alongside the
 # CHANGELOG.md entry and git tag at release time.
-WHOSAID_VERSION="1.61.1"
+WHOSAID_VERSION="1.67.1"
 
 HELPER="$REPO_DIR/lib/transcribe_mlx.py"
 DIARIZER="$REPO_DIR/lib/diarize_sherpa.py"
@@ -301,13 +301,17 @@ USAGE
                                         from the meeting start, plus a sidecar
                                         tagged source.kind = "teams-transcript".
                                         Idempotent on the transcript id.
-  whosaid teams live [--chat NAME] [--since 2h|3d|ISO] [--limit N] [--ws DIR] [--json]
+  whosaid teams live [--chat NAME] [--since 2h|3d|ISO] [--limit N] [--ws DIR] [--fetch-images [--port P]] [--json]
                                         Newest chat messages read from the Teams
                                         desktop app's own local cache (no network,
                                         no Graph, nothing to rate-limit; only what
                                         the app has synced). --chat matches a name
                                         substring or chat id. WHOSAID_TEAMS_CACHE
-                                        points at another IndexedDB dir.
+                                        points at another IndexedDB dir; it may
+                                        hold the teams.microsoft.com or the
+                                        teams.cloud.microsoft store, and the one
+                                        written last is read (--origin or
+                                        WHOSAID_TEAMS_ORIGIN picks one).
   whosaid teams chats [--since 7d] [--ws DIR] [--json]
                                         Conversations in the cache, newest first.
   whosaid teams sync [DIR] [--since 14d] [--dry-run] [--json]
@@ -1045,8 +1049,11 @@ DRAFTS
   whosaid drafts stale-check [WS] [ID] [--json]
   whosaid drafts stage ID|--all [--queue] [--dry-run] [--replace] [--force] [--tab TARGET] [--ws WS] | stage ID --edit [--allow-newer] [--allow-longer] [--dry-run] | edit-sent ID [--dry-run] [--match-file F] [--allow-longer] [--allow-newer] | mark-sent ID [--ws WS] [--message MID] | mark-sent --check [WS] [--backfill] | drop ID [--reason R]
   whosaid drafts audit [ID|--staged-before 48h] [--ws WS] [--json]
-  whosaid drafts send ID (--approved-by NAME --approval-words "..." --decision-id DID --expect-hash H --expect-thread-id TID [--expect-mentions JSON] | --approval-file F) [--dry-run] [--tab TARGET]
-                                     off unless WHOSAID_DRAFTS_SEND=1: one Send press on a staged draft, once ever
+  whosaid drafts stage-file FILE [--dry-run] [--replace] [--tab TARGET]   stage a draft kept outside this store (docs/fleet-snapshot-send.md); never sends
+  whosaid drafts posted --thread TID [--since ISO] [--body-file F] [--json]   read-only: your own posts in a thread from the Teams cache; with a body, exit 0 one match, 1 none, 3 several
+  whosaid drafts send ID (--approved-by NAME --approval-words "..." --decision-id DID --expect-hash H --expect-thread-id TID [--expect-mentions JSON] | --approval-file F [--snapshot]) [--dry-run] [--tab TARGET]
+                                     off unless WHOSAID_DRAFTS_SEND=1: one Send press on a staged draft, once ever;
+                                     --snapshot sends a fleet outbox snapshot receipt instead (docs/fleet-snapshot-send.md)
   whosaid drafts merge INTO FROM [FROM ...] [--text-file F] [--dry-run] [--force]
   An offline outbox for chat drafts an agent writes for you, one folder per draft in
   ~/.drafts/<id>/ (WHOSAID_DRAFTS_DIR overrides): draft.md, claims.json, draft.json.
@@ -2652,7 +2659,12 @@ cmd_teams_pair_api() {
 
 cmd_teams() {
   case "${1:-}" in
-    live|chats|sync) exec "$WHOSAID_PY" "$REPO_DIR/lib/teams_cache.py" "$@" ;;
+    live|chats|sync)
+      # --fetch-images talks to the app's DevTools port over a websocket: uv adds the package
+      case " $* " in
+        *" --fetch-images "*) exec uv run --quiet --with websockets python "$REPO_DIR/lib/teams_cache.py" "$@" ;;
+      esac
+      exec "$WHOSAID_PY" "$REPO_DIR/lib/teams_cache.py" "$@" ;;
     cache-status) exec "$WHOSAID_PY" "$REPO_DIR/lib/teams_cache.py" status "${@:2}" ;;
     calendar) exec "$WHOSAID_PY" "$REPO_DIR/lib/teams_calendar.py" "${@:2}" ;;
     launch) WHOSAID_BIN="$REPO_DIR/whosaid" exec "$WHOSAID_PY" "$REPO_DIR/lib/teams_launch.py" "${@:2}" ;;
@@ -3436,7 +3448,8 @@ case "${1:-}" in
     # WHOSAID_WORKSPACE (inherited from the client's env) is the default
     # workspace for the read-only search tools and whosaid://workspace/...
     # resources; the server never rebuilds the index itself.
-    exec uv run --quiet --with "mcp[cli]>=2,<3" python "$REPO_DIR/lib/mcp_server.py"
+    # websockets: whosaid_teams_live fetch_images reads the Teams DevTools port.
+    exec uv run --quiet --with "mcp[cli]>=2,<3" --with "websockets>=12" python "$REPO_DIR/lib/mcp_server.py"
     ;;
   help|-h|--help|"")
     cmd_help

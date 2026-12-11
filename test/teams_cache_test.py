@@ -480,6 +480,125 @@ class NamesMatchParticipants(unittest.TestCase):
         self.assertEqual(titles, {"Bob Builder"})
 
 
+CLASSIC = "https_teams.microsoft.com_0.indexeddb"
+CLOUD = "https_teams.cloud.microsoft_0.indexeddb"
+
+
+class Origins(unittest.TestCase):
+    """Teams web now runs at teams.cloud.microsoft, so a browser profile's IndexedDB dir may hold that origin's
+    store, the old teams.microsoft.com one, or both. The reader finds either, takes the one written last, and
+    WHOSAID_TEAMS_ORIGIN (or --origin) forces one."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self.tmp.name) / "IndexedDB"
+        self.d.mkdir()
+        self.env = patch.dict(os.environ, {"WHOSAID_CACHE_DIR": str(Path(self.tmp.name) / "c")})
+        self.env.start()
+        os.environ.pop("WHOSAID_TEAMS_ORIGIN", None)
+        os.environ.pop("WHOSAID_TEAMS_CACHE", None)
+
+    def tearDown(self):
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def store(self, origin, age):
+        """One origin's store, last written `age` seconds ago."""
+        ldb = self.d / f"{origin}.leveldb"
+        ldb.mkdir(exist_ok=True)
+        f = ldb / "000003.log"
+        f.write_text(origin)
+        t = time.time() - age
+        os.utime(f, (t, t))
+        return ldb
+
+    def read_path(self, path=None):
+        """The leveldb dir read_store hands the decoder (a fake that records it)."""
+        sys.path.insert(0, str(Path(tc.__file__).parent / "vendor"))
+        from ccl_chromium_reader import ccl_chromium_indexeddb as idb
+        seen = []
+
+        class Store:
+            def __init__(self, ldb, blob):
+                seen.append((Path(ldb).name, Path(blob).name))
+                self.database_ids = [type("D", (), {"name": n, "dbid_no": i})() for i, n in
+                                     enumerate(("Teams:replychain-manager:x", "Teams:conversation-manager:x"))]
+
+            def __getitem__(self, _n):
+                return type("Db", (), {"object_store_names": []})()
+        with patch.object(idb, "WrappedIndexDB", Store):
+            tc.read_store(path if path is not None else self.d)
+        return seen[-1]
+
+    def test_cloud_origin_only(self):
+        self.store(CLOUD, 10)
+        st = tc.status(self.d)
+        self.assertTrue(st["ok"], st)
+        self.assertEqual(st["origin"], "teams.cloud.microsoft")
+        self.assertEqual(self.read_path(), (f"{CLOUD}.leveldb", f"{CLOUD}.blob"))
+
+    def test_classic_origin_only(self):
+        self.store(CLASSIC, 10)
+        self.assertEqual(tc.status(self.d)["origin"], "teams.microsoft.com")
+        self.assertEqual(self.read_path(), (f"{CLASSIC}.leveldb", f"{CLASSIC}.blob"))
+
+    def test_both_the_one_written_last_wins(self):
+        self.store(CLASSIC, 3600)
+        self.store(CLOUD, 10)
+        self.assertEqual(self.read_path()[0], f"{CLOUD}.leveldb")
+        self.store(CLASSIC, 1)
+        self.assertEqual(self.read_path()[0], f"{CLASSIC}.leveldb")
+        self.assertEqual(tc.status(self.d)["origin"], "teams.microsoft.com")
+
+    def test_override_forces_an_origin(self):
+        self.store(CLASSIC, 3600)
+        self.store(CLOUD, 10)
+        for value in ("teams.microsoft.com", CLASSIC, "https://teams.microsoft.com"):
+            with patch.dict(os.environ, {"WHOSAID_TEAMS_ORIGIN": value}):
+                self.assertEqual(self.read_path()[0], f"{CLASSIC}.leveldb", value)
+        with patch.dict(os.environ, {"WHOSAID_TEAMS_ORIGIN": "teams.cloud.microsoft"}):
+            self.store(CLASSIC, 1)
+            self.assertEqual(self.read_path()[0], f"{CLOUD}.leveldb")
+
+    def test_forced_origin_that_is_missing_is_not_swapped_for_the_other(self):
+        self.store(CLASSIC, 10)
+        with patch.dict(os.environ, {"WHOSAID_TEAMS_ORIGIN": "teams.cloud.microsoft"}):
+            self.assertFalse(tc.status(self.d)["ok"])
+            with self.assertRaises(tc.CacheError):
+                tc.read_store(self.d)
+
+    def test_cli_origin_flag_sets_the_override(self):
+        self.store(CLASSIC, 3600)
+        self.store(CLOUD, 10)
+        with patch.dict(os.environ, {"WHOSAID_TEAMS_CACHE": str(self.d)}):
+            import contextlib
+            import io
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(tc.main(["status", "--json", "--origin", "teams.microsoft.com"]), 0)
+            self.assertEqual(json.loads(out.getvalue())["origin"], "teams.microsoft.com")
+
+    def test_a_leveldb_path_pins_its_origin(self):
+        self.store(CLASSIC, 3600)
+        self.store(CLOUD, 10)
+        self.assertEqual(self.read_path(str(self.d / f"{CLASSIC}.leveldb"))[0], f"{CLASSIC}.leveldb")
+        with patch.dict(os.environ, {"WHOSAID_TEAMS_CACHE": str(self.d / f"{CLASSIC}.leveldb")}):
+            self.assertEqual(tc.status()["origin"], "teams.microsoft.com")
+
+    def test_no_origin(self):
+        st = tc.status(self.d)
+        self.assertFalse(st["ok"])
+        self.assertIn("teams.cloud.microsoft", st["error"])
+        with self.assertRaises(tc.CacheError):
+            tc.read_store(self.d)
+
+    def test_fingerprint_follows_the_chosen_origin(self):
+        self.store(CLOUD, 10)
+        before = tc.fingerprint(self.d)
+        (self.d / f"{CLOUD}.leveldb" / "000003.log").write_text("more")
+        self.assertNotEqual(tc.fingerprint(self.d), before)
+
+
 @unittest.skipUnless(os.environ.get("WHOSAID_TEAMS_CACHE_IT") == "1", "set WHOSAID_TEAMS_CACHE_IT=1 to read the real cache")
 class RealCache(unittest.TestCase):
     def test_reads(self):

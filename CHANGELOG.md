@@ -9,6 +9,64 @@ All notable changes to whosaid are documented here. This project adheres to
 ### Corregido — 2026-12-10
 - La biblioteca actualiza la lista de reuniones cuando el vigilante termina de indexar, sin cerrar la aplicación.
 
+## [1.67.1] - 2026-12-11
+
+### Fixed
+- `drafts send` accepts the Teams desktop app's notice box in the compose footer (#278). 1.67.0 refused a send there with "content outside the editor (tag div, role none, in chat-pane-compose-message-footer)". The box is allowed only as the footer's child right after the gutter and right before the editor column, and inside it only the notice (a box, optionally `role="alert"`, around a box around text with at most one text `role="button"` span), then optionally a `role="group"` box holding one plain text button. The rest of the box, its icon button included, goes through the usual checks; the same shapes anywhere else, or with links, images, inputs, editable regions, card or reply ids, formatting, extra boxes, Remove labels or generated text, still refuse.
+
+## [1.67.0] - 2026-12-11
+
+### Fixed
+- `drafts send` accepts Teams' current compose footer again (#276). 1.66.0 refused every send on it with "content outside the editor". The check now allows each of these, only in its own place and shape:
+  - a button icon wrapped in a plain div around a `span role="img"` that holds only the svg;
+  - the keyboard hint block after the compose column (text spans and at most one text button);
+  - with the formatting toolbar collapsed, a text label beside the send button;
+  - the formatting toolbar's Discard button, whose data-tid contains "card".
+  - the formatting toolbar's hidden RemoveFormat and RemoveColumnRow buttons, which are not a chip's remove control.
+
+  Text, pictures, images, links, cards or extra structure anywhere else in the footer still refuse.
+- `drafts send` no longer copies the message into a compose-box mismatch refusal (#275). A text mismatch gives the first differing position, both lengths and short hashes. A link mismatch gives counts: staged, in the box, missing, extra. A mention mismatch gives both counts and the first differing mention's position. Before, the error quoted about 30 characters of the draft and listed the link URLs and the mentioned names, and that error lands on stderr and in the result JSON.
+- `drafts stage --mention` looks for the suggestion only inside the @ list (`#autocomplete-picker-list`), and clicks only once the point it clicks hits that option (#277). Before, an option anywhere on the page with the same name (one left by an earlier pick, say) could be clicked; now a covered option stops with "is covered", the typed query is taken back, and nothing is clicked.
+
+## [1.66.0] - 2026-12-10
+
+### Added
+- `whosaid drafts posted --thread T [--since ISO] [--body-file F] --json` answers "was this posted?" read-only from the Teams desktop cache: your own posts in that thread (`mid`, time, normalized text, `mine: true`) and, with a body file, an exact match per post (`matches`) that tolerates the invisible characters Teams puts around a mention pill. Exit 0 for exactly one match, 1 for none, 3 for more. Another person's post with the same text never counts.
+- `drafts send` now proves exactly one copy posted. A matching message already in the chat before the press no longer counts, the receipt's `mid` is the posted message's id (from its `content-<id>` element, the same id the cache uses) when the one new copy is your last message, and two or more new copies return exit 3 with `sent: true` and `posted N copies`. The receipt's field set is unchanged.
+- The stager removes Teams' automatic link preview card from the compose box after the paste (`WHOSAID_STAGER_PREVIEW_WAIT`, default 3 s), only inside the compose footer, and exits 1 if one is still there. The stage output adds `previews_removed`.
+
+### Fixed
+- `--mention` refuses a name like "Add someone to the chat" before the browser is touched, so the picker can never click the add-people row.
+
+## [1.65.0] - 2026-12-10
+
+### Fixed
+- `drafts send` no longer refuses every draft on the current Teams web layout with "content outside the editor (tag div, role none), styled div". Teams' own compose chrome now counts as chrome: the editor's `overflow:hidden` style, the bottom toolbar's hint text, the avatar picture in the gutter, and the editor's helpers beside it (empty cards, the spelling layer, a `<style>`, the hidden screen-reader region). Each is allowed only in that place and shape. Text, pictures or other elements anywhere else outside the editor still refuse. The refusal now names the compose region it found them in (for example `in chat-pane-gutter-box`).
+- `test/drafts_test.py` ran only the test classes above its `__main__` block. All of them run now.
+
+### Added
+- `whosaid drafts send ID --snapshot --approval-file RECEIPT` sends a draft kept outside whosaid's store, from an outbox's snapshot receipt (`body_file`, `attachments` with paths and hashes, `threadId`, `number`, `version`). It refuses a changed body or attachment hash, before any page read and again right before the press. A confirmed press prints the same receipt fields as a native send, with `mid: null`. The store is never written. See [docs/fleet-snapshot-send.md](docs/fleet-snapshot-send.md).
+- `whosaid drafts stage-file FILE` stages such a draft from a JSON stage file (`id, destination, threadId, body_file, attachments, mentions`). An optional `bodyHash` is checked against the body and an optional `app` must be `teams`; other keys are ignored. It uses the built-in stager under the outbox lock with all of its checks, and never sends. Exit 0 means staged (or a dry run); a stage the stager did not prove exits 1.
+- Docs: staging and sending need a visible Teams page. A hidden surface (CDP type `other`) is never used.
+
+## [1.64.0] - 2026-12-10
+
+### Fixed
+- The Teams cache reader (`whosaid teams live|chats|sync|cache-status|calendar`, `whosaid_teams_live`, and the drafts checks) now finds the `teams.cloud.microsoft` store as well as `teams.microsoft.com`. Teams on the web now runs at `teams.cloud.microsoft`, so a browser profile's IndexedDB directory set in `WHOSAID_TEAMS_CACHE` held only `https_teams.cloud.microsoft_0.indexeddb.leveldb` and the reader said there was no cache. When both stores are there, the one Teams wrote last is read.
+
+### Added
+- `--origin teams.microsoft.com|teams.cloud.microsoft` on `whosaid teams live|chats|sync|cache-status`, and `WHOSAID_TEAMS_ORIGIN`, force which store is read. A `WHOSAID_TEAMS_CACHE` that names one `<origin>.leveldb` directory reads that one. `cache-status --json` reports `origin`, and the "no Teams cache" message names both stores it looked for.
+
+## [1.63.0] - 2026-12-10
+
+### Added
+- `whosaid teams live --fetch-images` (and `fetch_images` on `whosaid_teams_live`), off by default: an inline image the Teams app's cache lacks is fetched through the running app's DevTools port (`whosaid teams launch`, `--port`), read-only. One page socket sends only `Runtime.evaluate`, which checks the service worker cache and then makes a GET with the app's own session. Only https URLs on Teams image hosts are fetched (`WHOSAID_TEAMS_IMAGE_HOSTS` overrides), with a 15 s limit per image and 90 s per run. The image is copied under the same rules as a cached one (`~/.cache/whosaid/teams-images`, mode 600, png/jpeg/gif/webp checked by its first bytes), and `images_fetch: {port, attempted, fetched, failed, error}` reports what happened. The MCP server now starts with `websockets`.
+
+## [1.62.0] - 2026-12-10
+
+### Added
+- `whosaid teams live --json` and `whosaid_teams_live` messages with inline images carry `attachments`: one `{kind: "image", path, mime, size, source_id, url, alt}` per image, in message order, instead of only the literal `[image]` (which the text keeps). `source_id` is the AMS object id or Graph hostedContents id and `url` the https source. When the Teams app's service worker cache holds the image, it is copied read-only to `~/.cache/whosaid/teams-images/<sha256>.<ext>` (mode 600) and `path`, `mime` and `size` describe the copy; otherwise they are null. No bytes or `data:` URLs go in the JSON and nothing is fetched. `WHOSAID_TEAMS_IMAGE_CACHE` points at another CacheStorage directory.
+
 ## [1.61.1] - 2026-12-09
 
 ### Fixed

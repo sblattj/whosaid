@@ -3130,9 +3130,6 @@ class AtMentionsTest(DraftsBase):
         self.assertEqual(drafts.load(did)["mentions"], ["Ivo Tester"])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class RecipientsTest(DraftsBase):
     """#259: write changes a draft's recipients (to, new_chat) in place; the draft is unverified until verified again."""
@@ -3369,3 +3366,119 @@ class StageRecordTest(DraftsBase):
             return {"sent": False}
         with patch.object(ds, "stage_with_deadline", fake), patch.dict(os.environ, {"WHOSAID_STAGER_LOG": ""}):
             self.assertEqual(ds.main(["--chat", "Test Person", "--md", str(md), "--bypass-outbox"]), 0)
+
+
+class StageFileTest(DraftsBase):
+    """`drafts stage-file FILE`: stage a draft kept outside this store (an outbox's own ledger)."""
+
+    TID = "19:7c0de5a1b2c3d4e5@thread.v2"
+
+    def setUp(self):
+        super().setUp()
+        self.fake_stager('{"sent": false, "chat": "Chat | Ann Lee", "chars": 35}')
+
+    def fake_stager(self, line, code=0):
+        f = self.root / "fake-file-stager.py"
+        f.write_text("import json, os, sys\n"
+                     f"open({str(self.stager_log)!r}, 'a').write(json.dumps({{'argv': sys.argv[1:], "
+                     "'lock': os.environ.get('TEAMS_OUTBOX_LOCK')}) + '\\n')\n"
+                     f"print({line!r})\nsys.exit({code})\n")
+        os.environ["WHOSAID_DRAFTS_STAGER"] = f"{sys.executable} {f}"
+
+    def stage_file(self, **over) -> Path:
+        body = self.root / "body.md"
+        body.write_text("see the doc for the **two** records\n", encoding="utf-8")
+        rec = {"id": "ob-3e1d", "destination": "Ann Lee", "threadId": self.TID, "body_file": str(body),
+               "attachments": [str(self.page)], "mentions": ["Ann Lee"]}
+        rec.update(over)
+        f = self.root / "stage.json"
+        f.write_text(json.dumps(rec))
+        return f
+
+    def cli(self, *argv):
+        p = subprocess.run([sys.executable, str(Path(drafts.__file__)), "stage-file", *argv],
+                           capture_output=True, text=True, timeout=60, env=os.environ.copy())
+        out = json.loads(p.stdout.strip().splitlines()[-1])
+        self.assertEqual(p.returncode, out["exit"], (p.stderr, out))
+        return out
+
+    def calls(self):
+        return [json.loads(x) for x in self.stager_log.read_text().splitlines()] if self.stager_log.exists() else []
+
+    def test_dry_run_shows_the_stager_command_and_runs_nothing(self):
+        out = self.cli(str(self.stage_file()), "--dry-run")
+        self.assertEqual((out["exit"], out["result"], out["staged"]), (0, "dry-run", False), out)
+        argv = out["would_run"]
+        tail = argv[argv.index("--chat"):]
+        self.assertEqual(tail, ["--chat", "Ann Lee", "--thread-id", self.TID, "--md", str(self.root / "body.md"),
+                                "--attach", str(self.page), "--mention", "Ann Lee"])
+        self.assertEqual(out["bodyHash"], hashlib.sha256((self.root / "body.md").read_bytes()).hexdigest())
+        self.assertEqual(self.calls(), [])
+        self.assertFalse(drafts.ddir("ob-3e1d").exists())
+
+    def test_stages_under_the_outbox_lock_and_never_writes_the_store(self):
+        out = self.cli(str(self.stage_file()), "--replace")
+        self.assertEqual((out["exit"], out["staged"]), (0, True), out)
+        [call] = self.calls()
+        self.assertTrue(call["lock"], "the stager ran without TEAMS_OUTBOX_LOCK")
+        self.assertEqual(call["argv"][-2:], ["--replace", "--only-these-attachments"])
+        self.assertNotIn("--bypass-outbox", call["argv"])
+        self.assertFalse(drafts.ddir("ob-3e1d").exists())
+        self.assertFalse(drafts._lock_path().exists(), "the lock was left behind")
+
+    def test_bad_stage_files_refuse_before_the_stager(self):
+        missing = self.root / "gone.md"
+        latin = self.root / "latin.md"
+        latin.write_bytes(b"caf\xe9")
+        cases = {
+            "body changed after the stage file": ({"bodyHash": "c" * 64}, "does not match bodyHash"),
+            "other app": ({"app": "mail"}, "app is not teams"),
+            "missing body_file": ({"body_file": str(missing)}, "body_file unreadable"),
+            "body_file is a directory": ({"body_file": str(self.root)}, "body_file unreadable"),
+            "body_file not utf-8": ({"body_file": str(latin)}, "not valid UTF-8"),
+            "relative body_file": ({"body_file": "body.md"}, "absolute"),
+            "no thread": ({"threadId": ""}, "threadId"),
+            "preview thread": ({"threadId": "19:preview-0a1b"}, "real Teams chat id"),
+            "relative attachment": ({"attachments": ["page.html"]}, "attachments"),
+            "missing attachment": ({"attachments": [str(missing)]}, "attachments"),
+            "bad mention": ({"mentions": ["Ann\nLee"]}, "mentions"),
+        }
+        for name, (over, why) in cases.items():
+            with self.subTest(name):
+                out = self.cli(str(self.stage_file(**over)))
+                self.assertEqual((out["exit"], out["staged"]), (2, False), out)
+                self.assertIn(why, out["error"])
+        out = self.cli(str(self.root / "no-such-stage.json"))
+        self.assertEqual((out["exit"], out["staged"]), (2, False), out)
+        self.assertEqual(self.calls(), [])
+
+    def test_kit_keys_pass_and_unknown_keys_are_ignored(self):
+        body_hash = hashlib.sha256("see the doc for the **two** records\n".encode()).hexdigest()
+        out = self.cli(str(self.stage_file(app="teams", bodyHash=body_hash, note="x", extra={"a": 1})))
+        self.assertEqual((out["exit"], out["staged"], out["bodyHash"]), (0, True, body_hash), out)
+
+    def test_exit_0_needs_proof_of_a_stage(self):
+        for name, line in (("no result line", ""), ("not json", "done"), ("nothing pasted", '{"sent": false, "chars": 0}'),
+                           ("no chars", '{"sent": false}'), ("says sent", '{"sent": true, "chars": 9}')):
+            with self.subTest(name):
+                self.fake_stager(line)
+                out = self.cli(str(self.stage_file()))
+                self.assertEqual((out["exit"], out["staged"]), (1, False), out)
+                self.assertIn("not staged", out["error"])
+
+    def test_an_id_that_is_a_store_draft_refuses(self):
+        did = drafts.new("Ann Lee", "staging-hosts")["id"]
+        out = self.cli(str(self.stage_file(id=did)))
+        self.assertEqual((out["exit"], out["staged"]), (1, False), out)
+        self.assertIn("also a whosaid draft", out["error"])
+        self.assertEqual(self.calls(), [])
+
+    def test_a_stager_failure_is_reported(self):
+        with patch.dict(os.environ, {"WHOSAID_DRAFTS_STAGER": f"{sys.executable} -c 'import sys; sys.exit(4)'"}):
+            out = self.cli(str(self.stage_file()))
+        self.assertEqual((out["exit"], out["staged"]), (1, False), out)
+        self.assertIn("stager exit 4", out["error"])
+
+
+if __name__ == "__main__":
+    unittest.main()

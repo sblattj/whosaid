@@ -275,6 +275,45 @@ class MentionAgainstFixtureDom(unittest.TestCase):
         self.assertFalse(st["sent"])
 
 
+    def stage(self, mode, name):
+        f = DomTeams(mode=mode)
+        try:
+            r = self.run_stager(f, "--mention", name)
+            st = f.state()
+        finally:
+            f.close()
+        return r, st
+
+    def test_a_stale_option_outside_the_list_is_never_clicked(self):
+        """#277: a listbox option left outside the @ list by an earlier pick (data-agent-pick), and the only
+        option named "Cy D" on the page. The live list never lists Cy D, so nothing may be clicked."""
+        r, st = self.stage("stale=1", "Cy D")
+        self.assertEqual(st["stale_clicks"], 0, "clicked the stale option outside the @ list")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("no mention suggestion for Cy D", r.stderr)
+        self.assertEqual(st["compose"], "", "the typed @Cy D / @Cy was taken back")
+        self.assertFalse(st["sent"])
+
+    def test_the_pick_stays_in_the_live_list_next_to_a_stale_option_of_that_name(self):
+        """#277 control: a stale "Ana B" outside the list; the stager still picks Ana B from the live list."""
+        r, st = self.stage("stale=1", "Ana B")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(st["stale_clicks"], 0, "clicked the stale option outside the @ list")
+        self.assertEqual(st.get("mentions"), ["Ana B"])
+        self.assertIn('itemtype="http://schema.skype.com/Mention">Ana B</span>', st["compose"])
+        self.assertFalse(st["sent"])
+
+    def test_an_option_whose_centre_is_covered_is_not_clicked(self):
+        """#277: something else sits over the option's centre, so a click there would never reach it."""
+        r, st = self.stage("cover=1", "Ana B")
+        self.assertEqual(st["cover_clicks"], 0, "clicked what covers the option")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("covered", r.stderr)
+        self.assertIsNone(st.get("mentions"))
+        self.assertEqual(st["compose"], "", "the typed @Ana was taken back")
+        self.assertFalse(st["sent"])
+
+
 @unittest.skipIf(WHY_NOT and not os.environ.get("WHOSAID_REQUIRE_DOM_TEST"), f"no DOM engine: {WHY_NOT}")
 class OpenChatAgainstFixtureDom(unittest.TestCase):
     """Staging by thread id: the result names the chat it typed into, and a window title naming another
@@ -513,6 +552,95 @@ class SeeMoreAgainstFixtureDom(unittest.TestCase):
         self.assertFalse(st["new_message"])
         self.assertEqual(st["compose"], "")
         self.assertFalse(st["sent"])
+
+@unittest.skipIf(WHY_NOT and not os.environ.get("WHOSAID_REQUIRE_DOM_TEST"), f"no DOM engine: {WHY_NOT}")
+class LinkPreviewAgainstFixtureDom(unittest.TestCase):
+    """Teams adds a link preview card to the compose box when the pasted draft holds a URL. The stager presses
+    "Remove URL Preview" on each card in the compose footer (never one inside a sent message), checks none is
+    left, and reports previews_removed."""
+
+    def setUp(self):
+        if WHY_NOT:
+            self.fail(f"WHOSAID_REQUIRE_DOM_TEST is set but {WHY_NOT}")
+        self.tmp = tempfile.TemporaryDirectory(prefix="stager-dom-")
+        d = Path(self.tmp.name)
+        self.md, self.lockd = d / "draft.md", d / "lock"
+        self.md.write_text("the staging hosts are in [the runbook](https://example.com/rb)\n")
+        self.lockd.mkdir()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def stage(self, mode, *extra):
+        f = DomTeams(mode=mode)
+        env = {**os.environ, "WHOSAID_STAGER_TIME_SCALE": "0.02", "TEAMS_OUTBOX_LOCK": str(self.lockd)}
+        try:
+            r = subprocess.run([sys.executable, SCRIPT, "--chat", "Ann Lee", "--md", str(self.md), "--cdp-port",
+                                str(f.port), *extra], capture_output=True, text=True, env=env, timeout=120)
+            st = f.state()
+        finally:
+            f.close()
+        return r, st
+
+    def test_a_preview_card_is_removed_and_counted(self):
+        r, st = self.stage("preview=ok")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual(out["previews_removed"], 1)
+        self.assertEqual((st["preview_clicks"], st["preview_removed"]), (1, 1))
+        self.assertNotIn('link-preview', st["compose"])
+        self.assertIn('href="https://example.com/rb"', st["compose"])
+        self.assertFalse(st["sent"])
+
+    def test_a_card_added_a_moment_after_the_paste_is_still_removed(self):
+        r, st = self.stage("preview=late")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout.strip().splitlines()[-1])["previews_removed"], 1)
+        self.assertEqual(st["preview_removed"], 1)
+
+    def test_a_second_card_added_after_the_first_goes_is_removed_too(self):
+        r, st = self.stage("preview=again")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout.strip().splitlines()[-1])["previews_removed"], 2)
+        self.assertEqual(st["preview_removed"], 2)
+
+    def test_a_remove_button_that_does_nothing_stops_with_a_message(self):
+        r, st = self.stage("preview=stuck")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("a link preview is still in the compose box", r.stderr)
+        self.assertGreaterEqual(st["preview_clicks"], 1)
+        self.assertEqual(st["preview_removed"], 0)
+        self.assertFalse(st["sent"])
+
+    def test_a_sent_messages_own_remove_control_is_never_pressed(self):
+        r, st = self.stage("preview=ok&sentpreview=1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout.strip().splitlines()[-1])["previews_removed"], 1)
+        self.assertEqual(st["sent_preview_clicks"], 0, "pressed Remove URL Preview inside a sent message")
+        self.assertFalse([c for c in st["clicks"] if c[0] >= 900 and 340 <= c[1] <= 400])
+
+    def test_a_sent_messages_control_alone_is_not_a_preview_in_the_compose_box(self):
+        self.md.write_text("no link here, just words\n")
+        r, st = self.stage("sentpreview=1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout.strip().splitlines()[-1])["previews_removed"], 0)
+        self.assertEqual(st["sent_preview_clicks"], 0)
+
+    def test_a_draft_without_a_url_removes_nothing(self):
+        self.md.write_text("no link here, just words\n")
+        r, st = self.stage("preview=ok")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout.strip().splitlines()[-1])["previews_removed"], 0)
+        self.assertEqual(st["preview_clicks"], 0)
+
+    def test_a_mention_never_picks_an_add_someone_row(self):
+        for name in ("Add someone to the chat", "add people"):
+            r, st = self.stage("addsome=1", "--mention", name)
+            self.assertEqual(r.returncode, 2, (name, r.stdout, r.stderr))
+            self.assertIn("add-people row", r.stderr)
+            self.assertIsNone(st.get("add_someone_clicks"))
+            self.assertEqual(st["clicks"], [])
+
 
 @unittest.skipIf(WHY_NOT and not os.environ.get("WHOSAID_REQUIRE_DOM_TEST"), WHY_NOT or "")
 class RailMoreMarkup(unittest.TestCase):

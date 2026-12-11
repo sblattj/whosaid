@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""Offline tests for `whosaid drafts posted`: was this draft posted, read from the Teams cache (made-up data only)."""
+
+import io
+import json
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+import drafts  # noqa: E402
+import teams_cache as tc  # noqa: E402
+
+ME = "8:orgid:aaaaaaaa-0000-0000-0000-00000000000a"
+BOB = "8:orgid:bbbbbbbb-0000-0000-0000-00000000000b"
+THREAD = "19:4b2e9f0a1c3d5e77@thread.v2"
+OTHER = "19:9a8b7c6d5e4f3a21@thread.v2"
+T0 = 1_760_000_000_000  # a fixed made-up instant
+MENTION = '<span itemtype="http://schema.skype.com/Mention">⁠Bob Builder</span>'
+BODY_MD = ("Hi @Bob Builder, please read **the plan** at [the PR](https://example.test/pr/7).\n\n"
+           "- second point stays\n")
+POSTED_HTML = ('<p>Hi ' + MENTION + ', please read the plan at <a href="https://example.test/pr/7">the PR</a>.</p>'
+               "<p>second point stays</p>")
+
+
+def msg(cid, mid, creator, content):
+    return {"conversationId": cid, "id": str(mid), "originalArrivalTime": mid, "creator": creator,
+            "content": content, "messageType": "RichText/Html"}
+
+
+def make_data(extra=()):
+    rows = [(THREAD, T0 + 1, ME, POSTED_HTML),
+            *extra]
+    chains = [{"conversationId": c, "messageMap": {str(i): msg(c, mid, who, html)}}
+              for i, (c, mid, who, html) in enumerate(rows)]
+    raw = {"conversations": [{"id": THREAD, "type": "Chat"}, {"id": OTHER, "type": "Chat"}],
+           "replychains": chains,
+           "profiles": [{"mri": ME, "displayName": "Ann Example"}, {"mri": BOB, "displayName": "Bob Builder"}]}
+    return tc.decode(raw)
+
+
+class PostedBase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.body = Path(self.tmp.name) / "body.md"
+        self.body.write_text(BODY_MD, encoding="utf-8")
+
+
+class PostedTest(PostedBase):
+    def test_helpers(self):
+        self.assertEqual(drafts.readback_norm(" a⁠b​‌‍﻿ c \n\t d "), "ab c d")
+        self.assertEqual(drafts.readback_norm("Keep, CASE."), "Keep, CASE.")
+        self.assertEqual(drafts.body_plain("# Head\n> quoted *it* `x` _y_\n1. one\n[a](http://x.test/1) b"),
+                         "Head quoted it x y one a b")
+
+    def test_own_post_matches_despite_word_joiner_and_nbsp(self):
+        r = drafts.posted(THREAD, body_file=self.body, data=make_data())
+        self.assertEqual((r["exit"], r["match"]["matched"], r["match"]["count"]), (0, ["%d" % (T0 + 1)], 1), r)
+        self.assertEqual(r["self"], {"name": "Ann Example"})
+        self.assertEqual(r["posts"][0]["text"],
+                         "Hi @Bob Builder, please read the plan at the PR (https://example.test/pr/7). second point stays")
+        self.assertEqual(r["posts"][0]["at"], "2025-10-09T08:53:20Z")
+        self.assertEqual(r["match"]["bodyHash"], __import__("hashlib").sha256(self.body.read_bytes()).hexdigest())
+        self.assertEqual(r["match"]["near"], [])
+        self.assertEqual([(x["mid"], x["mine"], x["matches"]) for x in r["posts"]], [("%d" % (T0 + 1), True, True)])
+
+    def test_no_body_lists_posts_and_exits_0_even_with_none(self):
+        r = drafts.posted(THREAD, data=make_data())
+        self.assertEqual((r["exit"], len(r["posts"]), "match" in r, r["since"]), (0, 1, False, None))
+        r = drafts.posted(THREAD, data=make_data(), since="2030-01-01T00:00:00Z")
+        self.assertEqual((r["exit"], r["posts"]), (0, []))
+
+    def test_near_miss_is_listed_and_not_matched(self):
+        near = POSTED_HTML.replace("second point stays", "second point remains")
+        r = drafts.posted(THREAD, body_file=self.body, data=make_data([(THREAD, T0 + 5, ME, near)]))
+        self.assertEqual(r["match"]["count"], 1, r)
+        self.assertEqual([n["message_id"] for n in r["match"]["near"]], [str(T0 + 5)])
+        self.assertGreaterEqual(r["match"]["near"][0]["ratio"], 0.85)
+        self.assertNotIn(str(T0 + 5), r["match"]["matched"])
+        only_near = make_data([(THREAD, T0 + 5, ME, near)])
+        only_near["messages"] = [m for m in only_near["messages"] if m["message_id"] != str(T0 + 1)]
+        r = drafts.posted(THREAD, body_file=self.body, data=only_near)
+        self.assertEqual((r["exit"], r["match"]["matched"]), (1, []), r)
+
+    def test_another_authors_identical_post_never_counts(self):
+        data = make_data([(THREAD, T0 + 9, BOB, POSTED_HTML)])
+        self.assertEqual(sum(1 for m in data["messages"] if m["chat_id"] == THREAD), 2)
+        r = drafts.posted(THREAD, body_file=self.body, data=data)
+        self.assertEqual((r["exit"], r["match"]["matched"]), (0, [str(T0 + 1)]), r)
+        self.assertEqual([p["message_id"] for p in r["posts"]], [str(T0 + 1)])
+
+    def test_since_excludes_older_posts(self):
+        data = make_data([(THREAD, T0 + 60_000, ME, "later own post")])
+        r = drafts.posted(THREAD, since="2025-10-09T08:54:00Z", data=data)
+        self.assertEqual([p["text"] for p in r["posts"]], ["later own post"])
+        self.assertEqual(r["since"], "2025-10-09T08:54:00Z")
+
+    def test_other_thread_excluded(self):
+        data = make_data([(OTHER, T0 + 7, ME, POSTED_HTML)])
+        r = drafts.posted(THREAD, data=data)
+        self.assertEqual([p["message_id"] for p in r["posts"]], [str(T0 + 1)])
+        r = drafts.posted(OTHER, body_file=self.body, data=data)
+        self.assertEqual((r["exit"], r["match"]["matched"]), (0, [str(T0 + 7)]))
+
+    def test_two_identical_own_posts_exit_3_sorted_oldest_first(self):
+        r = drafts.posted(THREAD, body_file=self.body, data=make_data([(THREAD, T0 - 5, ME, POSTED_HTML)]))
+        self.assertEqual((r["exit"], r["match"]["count"]), (3, 2), r)
+        self.assertEqual([p["epoch_ms"] for p in r["posts"]], [T0 - 5, T0 + 1])
+
+    def test_no_match_exit_1(self):
+        self.body.write_text("something nobody posted\n")
+        r = drafts.posted(THREAD, body_file=self.body, data=make_data())
+        self.assertEqual((r["exit"], r["match"]["matched"], r["match"]["count"]), (1, [], 0))
+
+    def test_usage_errors_exit_2(self):
+        data = make_data()
+        for kw in ({"body_file": Path(self.tmp.name) / "missing.md"}, {"since": "nonsense"}):
+            r = drafts.posted(THREAD, data=data, **kw)
+            self.assertEqual(r["exit"], 2, r)
+            self.assertTrue(r["error"])
+        r = drafts.posted("not a thread", data=data)
+        self.assertEqual(r["exit"], 2, r)
+        bad = Path(self.tmp.name) / "bad.bin"
+        bad.write_bytes(b"\xff\xfe\x00")
+        self.assertEqual(drafts.posted(THREAD, body_file=bad, data=data)["exit"], 2)
+
+    def test_missing_cache_exit_2(self):
+        with patch.object(tc, "load", side_effect=tc.CacheError("no Teams cache here")):
+            r = drafts.posted(THREAD)
+        self.assertEqual((r["exit"], r["error"]), (2, "no Teams cache here"))
+
+
+class PostedCliTest(PostedBase):
+    def run_main(self, *argv, data=None, err=None):
+        out, e = io.StringIO(), io.StringIO()
+        load = patch.object(tc, "load", return_value=data) if err is None else patch.object(tc, "load", side_effect=err)
+        with load, redirect_stdout(out), redirect_stderr(e):
+            code = drafts.main(["posted", *argv])
+        return code, json.loads(out.getvalue().strip().splitlines()[-1]), e.getvalue()
+
+    def test_cli_match_json_and_exit_code(self):
+        code, out, _ = self.run_main("--thread", THREAD, "--body-file", str(self.body), "--json", data=make_data())
+        self.assertEqual((code, out["exit"], out["match"]["matched"]), (0, 0, [str(T0 + 1)]))
+        self.assertEqual(sorted(out), ["exit", "match", "posts", "self", "since", "thread_id"])
+
+    def test_cli_no_match_exit_1_and_missing_cache_exit_2(self):
+        self.body.write_text("never posted\n")
+        code, out, _ = self.run_main("--thread", THREAD, "--body-file", str(self.body), data=make_data())
+        self.assertEqual((code, out["exit"]), (1, 1))
+        code, out, stderr = self.run_main("--thread", THREAD, err=tc.CacheError("no cache"))
+        self.assertEqual((code, out["exit"], out["error"]), (2, 2, "no cache"))
+        self.assertIn("posted: no cache", stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

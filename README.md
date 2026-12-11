@@ -541,13 +541,27 @@ whosaid drafts html                             # review page of every open draf
   draft fails before the press, the sender reports that nothing was pressed and records an abort
   to let you retry after fixing storage. `--dry-run` runs the checks without input or attempt records.
 
-  The CLI prints a final JSON line. Confirmed sends return exit 0 and `sent: true`. Refusals before
+  The CLI prints a final JSON line. Confirmed sends return exit 0 and `sent: true`, with `mid` set
+  to the posted message's id when exactly one new copy is your last message (else `null`). A press
+  that posted two or more copies returns exit 3, `sent: true`, `ok: false` and `posted N copies`. Refusals before
   any press return exit 1 or 2 and `sent: false`. An error after dispatch begins or a missing
   sender result returns exit 3 with `result: "unconfirmed"` and `sent: null`, including if the
   CLI catches SIGTERM or SIGHUP while delivery is uncertain. Check the chat before taking further
   action. A snapshot receipt additionally binds `app: "teams"`, `destination`,
   `bodyHash` (SHA-256 of the UTF-8 draft text), and ordered `attachments`
   (each with `name` and SHA-256 `hash`).
+
+  Staging and sending both need a visible Teams page (a CDP target of type `page`). A hidden or
+  background surface (CDP type `other`, for example) is never used, by design. The stager brings a
+  hidden Teams tab forward, and the sender refuses one.
+
+  **Drafts kept outside this store.** An outbox with its own ledger stages with
+  `whosaid drafts stage-file FILE` (JSON `{id, destination, threadId, body_file, attachments, mentions}`;
+  stages only) and sends with `whosaid drafts send ID --snapshot --approval-file RECEIPT`, which reads the
+  outbox's snapshot receipt, checks the body and attachment hashes again before the press, and never
+  touches `~/.drafts`. `whosaid drafts posted --thread T [--since ISO] [--body-file F]` checks, read-only
+  from the Teams cache, whether your own post with that body is in the chat. The contract and the
+  output are in [docs/fleet-snapshot-send.md](docs/fleet-snapshot-send.md).
 
   **Repairing the send log**
 
@@ -986,6 +1000,26 @@ whosaid teams cache-status                 # where the cache is, when Teams last
 
 `--json` on each gives machine output (`teams live` messages carry `account`, the signed-in account
 they were read for, as `teams:<tenant>/<user>`; left out when the store doesn't say); `--since` takes `90m`, `2h`, `3d`, `1w` or an ISO time.
+Inline images stay `[image]` (or `[image: alt]`) in the text. With `--json`, a message that has some
+also carries `attachments` (the plain text output copies the same files but does not list them), one entry per image in message order:
+`{"kind": "image", "path", "mime", "size", "source_id", "url", "alt"}`. `source_id` is the image's
+AMS object id (or Graph `hostedContents` id) and `url` its https source (`null` for an inline
+`data:` image: bytes never go in the JSON). When the app's service worker cache
+(`EBWebView/WV2Profile_tfw/Service Worker/CacheStorage`, or `WHOSAID_TEAMS_IMAGE_CACHE`) holds the
+image, it is copied read-only to `~/.cache/whosaid/teams-images/<sha256>.<ext>` (mode 600), and
+`path`, `mime` (png, jpeg, gif or webp) and `size` describe that copy. Otherwise all three are
+`null`, and nothing is fetched from the network unless you ask. The key is left out when a message has no images.
+
+`--fetch-images` (off by default; `fetch_images=true` on the MCP tool) also fetches each image the
+cache lacks through the running Teams app's DevTools port (`whosaid teams launch`; `--port`, else
+`WHOSAID_TEAMS_CDP_PORT`, else 9333). It is read-only: one page socket that sends only
+`Runtime.evaluate`, which looks in the app's service worker cache and then makes a GET with the
+app's own session. Nothing is typed, clicked or sent. Only https URLs on Teams image hosts are
+fetched (`WHOSAID_TEAMS_IMAGE_HOSTS`, a comma list, replaces that list), each image in at most
+15 s and a run in at most 90 s. A fetched image lands in the same `teams-images` dir under the
+same rules, and `--json` adds
+`images_fetch: {port, attempted, fetched, failed: [{url, error}], error}` (`error` when the port
+or page is out of reach; then every `path` the cache could not fill stays `null`).
 `sync` writes the same chat-day folders as `teams ingest` (scraper `teams-local-cache@1`) and
 passes only message ids the workspace does not have, so folders an earlier scrape wrote are
 merged into, not duplicated. Chat names come from `[teams.chat_names]`, else the folders already
@@ -1008,7 +1042,11 @@ live_cache_since = "14d"   # how far back each pass looks (default 14d)
 The first read takes a few seconds (the store is copied, then decoded with the vendored MIT
 `ccl_chromium_reader`, see `lib/vendor/README.md`); the decoded result is cached in
 `~/.cache/whosaid/teams-live.json` (mode 600) until Teams writes again. `WHOSAID_TEAMS_CACHE`
-points at a different IndexedDB directory (`off` disables the cache in `whosaid drafts`). Over MCP,
+points at a different IndexedDB directory (`off` disables the cache in `whosaid drafts`), such as a
+browser profile's when you use Teams on the web. Teams keeps its store under the site it runs at,
+`teams.microsoft.com` or `teams.cloud.microsoft` (where Teams web now runs); when the directory
+holds both, the one written last is read, and `--origin` or `WHOSAID_TEAMS_ORIGIN` picks one
+(`whosaid teams cache-status` says which it read). Over MCP,
 `whosaid_teams_live` reads the same data. `whosaid drafts stage` and `mark-sent --check` also look
 at the cache, so a message you sent minutes ago counts before it is ingested. It is your own
 data on your own disk, but check your organization's policy before syncing chats into files.
@@ -2018,7 +2056,10 @@ the absolute path to the `whosaid` script for `command` if it is not on the clie
 | `WHOSAID_OLLAMA` | Ollama base URL for embeddings and the built-in summarizer (default: `http://127.0.0.1:11434`). Localhost is the only supported destination. |
 | `WHOSAID_SUMMARIZER_MODEL` | Ollama model for `--engine ollama` (default: `qwen2.5:14b`); overrides `[summarizer] model`. |
 | `WHOSAID_CLAUDE_BIN` | The `claude` binary for `--engine claude` when `[summarizer] claude_bin` is unset (default: `claude` on `PATH`, else `~/.local/bin/claude`). |
+| `WHOSAID_TEAMS_IMAGE_HOSTS` | Comma list of hosts `whosaid teams live --fetch-images` may GET inline images from (subdomains included; default the Teams and Skype image hosts and `graph.microsoft.com`). |
+| `WHOSAID_TEAMS_IMAGE_CACHE` | The Teams service worker CacheStorage directory `whosaid teams live --json` and `whosaid_teams_live` look up inline images in (default: `Service Worker/CacheStorage` beside the Teams IndexedDB directory). |
 | `WHOSAID_TEAMS_CACHE` | The Teams IndexedDB directory `whosaid teams live/chats/sync/calendar`, `whosaid_teams_live` and `whosaid_teams_calendar` read (default: the new Teams desktop app's on macOS); `off` keeps `whosaid drafts` from reading it. |
+| `WHOSAID_TEAMS_ORIGIN` | Which Teams store in that directory to read: `teams.microsoft.com` or `teams.cloud.microsoft` (default: whichever Teams wrote last). Same as `--origin` on `whosaid teams live/chats/sync/cache-status`. |
 | `WHOSAID_BIN` | The `whosaid` command the watcher runs (default: the script that launched `whosaid watch`). |
 | `WHOSAID_COMMITMENTS_HOOK` | Default hook for dev-commitments extraction (`ingest --commitments`), overridden per-run by `--hook`. Receives the transcript on stdin plus `WHOSAID_SPEAKERS`/`WHOSAID_ROLES`. |
 | `HF_HOME` | Hugging Face cache location (where the Whisper model lands). |

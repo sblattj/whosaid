@@ -22,8 +22,11 @@ ids the workspace does not have yet, so folders an earlier scrape wrote are left
 unless something is new. status says where the cache is and how fresh it is.
 
 Cache location: WHOSAID_TEAMS_CACHE (the IndexedDB directory, or one
-https_teams.microsoft.com_0.indexeddb.leveldb inside it), else the macOS new-Teams path
+https_teams.<host>_0.indexeddb.leveldb inside it), else the macOS new-Teams path
 ~/Library/Containers/com.microsoft.teams2/.../EBWebView/WV2Profile_tfw/IndexedDB.
+Teams keeps its store under the origin it runs at: teams.microsoft.com, or teams.cloud.microsoft
+(where Teams web now runs). When the directory holds both, the one written last is read;
+WHOSAID_TEAMS_ORIGIN (or --origin) forces one, and a leveldb path names its own.
 The store is copied to a temp dir before reading (Teams holds a lock on it and keeps
 writing); the decoded result is kept in ~/.cache/whosaid/teams-live.json keyed on the
 store's file sizes and mtimes, so repeat reads while nothing changed are instant.
@@ -32,6 +35,10 @@ Chat names follow the Teams left rail: the topic when the chat has one, the othe
 person for a 1:1, otherwise the members' first names. With a workspace, a chat whose
 messages are already ingested keeps the name those folders use (matched by message id),
 and [teams.chat_names] "<chat id>" = "Name" in whosaid.toml overrides both.
+
+Inline images stay "[image]" in the text; `live --json` adds attachments per message
+(source_id, url, alt, and a local copy's path/mime/size when the app's service worker
+CacheStorage holds the image; see ImageResolver).
 
 Decoding uses the vendored MIT ccl_chromium_reader (lib/vendor/README.md). Stdlib only.
 """
@@ -45,6 +52,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import sys
 import tempfile
 import time
@@ -56,7 +64,8 @@ _LIB = Path(__file__).resolve().parent
 sys.path.insert(0, str(_LIB))
 import call_account  # noqa: E402
 
-ORIGIN = "https_teams.microsoft.com_0.indexeddb"
+ORIGIN = "https_teams.microsoft.com_0.indexeddb"  # the desktop app's origin, and the default
+ORIGINS = (ORIGIN, "https_teams.cloud.microsoft_0.indexeddb")  # Teams web now runs at teams.cloud.microsoft
 DEFAULT_CACHE = (Path.home() / "Library/Containers/com.microsoft.teams2/Data/Library/Application Support"
                  / "Microsoft/MSTeams/EBWebView/WV2Profile_tfw/IndexedDB")
 SCRAPER = "teams-local-cache@1"
@@ -75,22 +84,76 @@ class CacheError(Exception):
 
 # ---- where and how fresh -------------------------------------------------------------
 
+_PINNED: dict[Path, str] = {}  # IndexedDB dir -> origin, for a cache given as one <origin>.leveldb path
+
+
 def cache_dir(path: str | os.PathLike | None = None) -> Path:
-    """The IndexedDB directory holding <ORIGIN>.leveldb."""
+    """The IndexedDB directory holding <origin>.leveldb (see origin())."""
     p = Path(os.path.expanduser(str(path or os.environ.get("WHOSAID_TEAMS_CACHE") or DEFAULT_CACHE)))
     if p.name.endswith(".indexeddb.leveldb"):
+        _PINNED[p.parent] = p.name[: -len(".leveldb")]
         p = p.parent
+    else:
+        _PINNED.pop(p, None)
     return p
 
 
+def _origin_name(value: str) -> str:
+    """WHOSAID_TEAMS_ORIGIN as a store name: teams.cloud.microsoft, https://teams.cloud.microsoft
+    and https_teams.cloud.microsoft_0.indexeddb all mean https_teams.cloud.microsoft_0.indexeddb."""
+    v = value.strip().rstrip("/")
+    if v.endswith(".leveldb"):
+        v = v[: -len(".leveldb")]
+    if v.startswith("https_") and v.endswith(".indexeddb"):
+        return v
+    host = v.split("://", 1)[-1]
+    return f"https_{host}_0.indexeddb"
+
+
+def _written(ldb: Path) -> float:
+    """When Teams last wrote a store: its newest file's mtime (0 when it has none)."""
+    try:
+        return max((f.stat().st_mtime for f in ldb.iterdir() if f.is_file() and f.name != "LOCK"), default=0)
+    except OSError:
+        return 0
+
+
+def origin(d: Path) -> str:
+    """The store name (https_<host>_0.indexeddb) to read in IndexedDB dir d.
+
+    WHOSAID_TEAMS_ORIGIN forces one, then a cache given as a <origin>.leveldb path keeps its own;
+    otherwise, of the known origins present, the one written last (the desktop app's when none is)."""
+    forced = os.environ.get("WHOSAID_TEAMS_ORIGIN")
+    if forced:
+        return _origin_name(forced)
+    if d in _PINNED:
+        return _PINNED[d]
+    present = [o for o in ORIGINS if (d / f"{o}.leveldb").is_dir()]
+    if not present:
+        return ORIGIN
+    return max(present, key=lambda o: _written(d / f"{o}.leveldb"))
+
+
+def _host(o: str) -> str:
+    return o.removeprefix("https_").removesuffix("_0.indexeddb")
+
+
 def _leveldb(d: Path) -> Path:
-    return d / f"{ORIGIN}.leveldb"
+    return d / f"{origin(d)}.leveldb"
+
+
+def _missing(d: Path) -> str:
+    """The 'no Teams cache' message, naming every origin looked for."""
+    if os.environ.get("WHOSAID_TEAMS_ORIGIN") or d in _PINNED:
+        return f"no Teams cache at {_leveldb(d)}"
+    return f"no Teams cache in {d} (looked for {' and '.join(f'{o}.leveldb' for o in ORIGINS)})"
 
 
 def fingerprint(d: Path) -> str:
     """Changes whenever Teams writes: names, sizes and mtimes of the store's files."""
     h = hashlib.sha256(str(CACHE_VERSION).encode())
-    for sub in (_leveldb(d), d / f"{ORIGIN}.blob"):
+    o = origin(d)
+    for sub in (d / f"{o}.leveldb", d / f"{o}.blob"):
         if not sub.is_dir():
             continue
         for f in sorted(sub.rglob("*")):
@@ -104,11 +167,12 @@ def status(path=None) -> dict:
     d = cache_dir(path)
     ldb = _leveldb(d)
     if not ldb.is_dir():
-        return {"ok": False, "cache": str(d), "error": f"no Teams cache at {ldb}",
-                "hint": "install and sign in to the new Teams desktop app, or set WHOSAID_TEAMS_CACHE"}
+        return {"ok": False, "cache": str(d), "error": _missing(d),
+                "hint": "install and sign in to the new Teams desktop app, or set WHOSAID_TEAMS_CACHE "
+                        "(and WHOSAID_TEAMS_ORIGIN to pick teams.microsoft.com or teams.cloud.microsoft)"}
     files = [f for f in ldb.iterdir() if f.is_file()]
     newest = max((f.stat().st_mtime for f in files), default=0)
-    return {"ok": True, "cache": str(d), "files": len(files),
+    return {"ok": True, "cache": str(d), "origin": _host(ldb.name.removesuffix(".leveldb")), "files": len(files),
             "bytes": sum(f.stat().st_size for f in files),
             "written_at": datetime.fromtimestamp(newest, timezone.utc).isoformat()[:19] + "Z",
             "written_seconds_ago": int(time.time() - newest)}
@@ -136,9 +200,9 @@ def _plain(v):
     return str(v)
 
 
-def _snapshot(d: Path) -> Path:
+def _snapshot(d: Path, o: str) -> Path:
     tmp = Path(tempfile.mkdtemp(prefix="whosaid-teams-"))
-    for sub in (f"{ORIGIN}.leveldb", f"{ORIGIN}.blob"):
+    for sub in (f"{o}.leveldb", f"{o}.blob"):
         src = d / sub
         if src.is_dir():
             shutil.copytree(src, tmp / sub, ignore=shutil.ignore_patterns("LOCK"))
@@ -155,14 +219,15 @@ def read_dbs(reader, path=None):
     """
     d = cache_dir(path)
     if not _leveldb(d).is_dir():
-        raise CacheError(f"no Teams cache at {_leveldb(d)} (set WHOSAID_TEAMS_CACHE)")
+        raise CacheError(f"{_missing(d)} (set WHOSAID_TEAMS_CACHE)")
+    o = origin(d)
     sys.path.insert(0, str(_LIB / "vendor"))
     from ccl_chromium_reader import ccl_chromium_indexeddb as idb  # vendored, MIT
     last: Exception | None = None
     for attempt in range(2):  # Teams may be mid-write when we copy; a second copy settles it
-        snap = _snapshot(d)
+        snap = _snapshot(d, o)
         try:
-            w = idb.WrappedIndexDB(str(snap / f"{ORIGIN}.leveldb"), str(snap / f"{ORIGIN}.blob"))
+            w = idb.WrappedIndexDB(str(snap / f"{o}.leveldb"), str(snap / f"{o}.blob"))
             dbs: dict[str, int] = {}
             accounts: dict[str, str] = {}  # whose database each one is, from its name
             for x in w.database_ids:
@@ -222,6 +287,7 @@ class _Text(HTMLParser):
         self.stack: list[tuple[str, str]] = []  # (tag, role) for mention / reply spans
         self.href: list[str | None] = []
         self.link_text: list[list[str]] = []
+        self.images: list[dict] = []  # one ref per <img>, in order: {source_id, url, alt}
 
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
@@ -233,6 +299,7 @@ class _Text(HTMLParser):
         elif tag == "img":
             alt = (a.get("alt") or "").strip()
             self.out.append(f"[image: {alt}]" if alt and alt.lower() != "image" else "[image]")
+            self.images.append(image_ref(a))
         if tag == "blockquote" and role == REPLY:
             self.out.append("\n> ")
         if role == MENTION:
@@ -260,11 +327,30 @@ class _Text(HTMLParser):
             t.append(data)
 
 
-def html_to_text(content: str, message_type: str = "RichText/Html") -> str:
+_OBJECT_ID_RE = re.compile(r"/objects/([^/?#]+)")
+_HOSTED_ID_RE = re.compile(r"/hostedContents/([^/?#]+)")
+
+
+def image_ref(attrs: dict) -> dict:
+    """{source_id, url, alt} for one inline <img>: the AMS object id (itemid, else from an
+    .../objects/<id>/views/... src) or a Graph hostedContents id, and the https src.
+    A data: or relative src gives url None: never bytes in the JSON."""
+    src = (attrs.get("src") or "").strip()
+    url = src if src.lower().startswith(("https://", "http://")) else None
+    sid = (attrs.get("itemid") or "").strip() or None
+    if not sid and url:
+        m = _OBJECT_ID_RE.search(url) or _HOSTED_ID_RE.search(url)
+        sid = m.group(1) if m else None
+    alt = (attrs.get("alt") or "").strip() or None
+    return {"source_id": sid, "url": url, "alt": alt}
+
+
+def _parse_html(content: str, message_type: str = "RichText/Html") -> tuple[str, list[dict]]:
+    """(plain text, inline image refs) for one message body."""
     if not content:
-        return ""
+        return "", []
     if message_type == "Text" and "<" not in content:
-        return html.unescape(content).strip()
+        return html.unescape(content).strip(), []
     p = _Text()
     try:
         p.feed(content)
@@ -278,7 +364,16 @@ def html_to_text(content: str, message_type: str = "RichText/Html") -> str:
     text = re.sub(r"\n[ \t]+", "\n", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
     text = re.sub(r"[ \t]{2,}", " ", text)
-    return text.strip()
+    return text.strip(), p.images
+
+
+def html_to_text(content: str, message_type: str = "RichText/Html") -> str:
+    return _parse_html(content, message_type)[0]
+
+
+def html_images(content: str, message_type: str = "RichText/Html") -> list[dict]:
+    """The inline image refs of one message body, in order ([] when it has none)."""
+    return _parse_html(content, message_type)[1]
 
 
 # ---- decoding records into chats and messages -----------------------------------------
@@ -313,7 +408,8 @@ def _edit_ms(props: dict) -> int | None:
 def decode(raw: dict, channels: bool = False) -> dict:
     """{self, chats, messages} from read_store() output. Pure: tests feed it plain dicts.
 
-    messages: {chat_id, author, author_mri, self, epoch_ms, message_id, text, edited, edited_ms}
+    messages: {chat_id, author, author_mri, self, epoch_ms, message_id, text, edited, edited_ms,
+              images (inline image refs {source_id, url, alt}, only when the message has some)}
     chats:    {id: {id, kind, topic, members: [names], name (left-rail guess), last_ms}}
     """
     kinds = CHAT_KINDS | (CHANNEL_KINDS if channels else frozenset())
@@ -369,7 +465,7 @@ def decode(raw: dict, channels: bool = False) -> dict:
         props = m.get("properties") or {}
         if m.get("deletionInfo") or props.get("deletetime") or props.get("deletedTime"):
             continue
-        text = html_to_text(m.get("content") or "", m.get("messageType") or "")
+        text, images = _parse_html(m.get("content") or "", m.get("messageType") or "")
         if not text:
             continue
         try:
@@ -381,7 +477,7 @@ def decode(raw: dict, channels: bool = False) -> dict:
         out.append({"chat_id": cid, "author": author, "author_mri": creator, "self": bool(creator) and creator == self_mri,
                     "epoch_ms": ms, "message_id": mid, "text": text,
                     "edited": bool(props.get("edittime") or props.get("editedTime")),
-                    "edited_ms": _edit_ms(props)})
+                    "edited_ms": _edit_ms(props), **({"images": images} if images else {})})
         c = chats.setdefault(cid, {"id": cid, "kind": kind or "Chat",
                                    "topic": ((conv.get("threadProperties") or {}).get("topic") or "").strip(),
                                    "members": set(), "last_ms": 0})
@@ -491,8 +587,8 @@ def load(path=None, channels: bool = False, use_cache: bool = True) -> dict:
     """decode(read_store()) with a cache keyed on the store's fingerprint."""
     d = cache_dir(path)
     if not _leveldb(d).is_dir():
-        raise CacheError(f"no Teams cache at {_leveldb(d)} (set WHOSAID_TEAMS_CACHE)")
-    fp = fingerprint(d) + (":channels" if channels else "") + ":rosters1:account1"  # bump when decode()'s output grows
+        raise CacheError(f"{_missing(d)} (set WHOSAID_TEAMS_CACHE)")
+    fp = fingerprint(d) + (":channels" if channels else "") + ":rosters1:account1:images1"  # bump when decode()'s output grows
     cf = _cache_file()
     if use_cache:
         try:
@@ -521,6 +617,266 @@ def load(path=None, channels: bool = False, use_cache: bool = True) -> dict:
         except OSError:
             pass
     return data
+
+
+# ---- inline images: refs to local files -------------------------------------------------
+#
+# The app's service worker keeps fetched responses in Chromium CacheStorage, one Simple
+# Cache entry file (<hash>_0) per request: a 24-byte header (magic, version, key length,
+# key hash), the request URL as the key, then the response body (stream 1) up to an EOF
+# record. An inline image the app has shown may sit there under its AMS URL
+# (.../objects/<id>/views/imgo). We read those files and copy the body out; Teams' own
+# files are never written, and nothing is fetched from the network.
+
+_SC_MAGIC = 0xFCFB6D1BA7725C30
+_SC_EOF = struct.pack("<Q", 0xF4FA6F45970D41D8)
+_SC_HEADER = 24
+IMAGE_MAX_BYTES = 25 * 1024 * 1024
+_SNIFF = ((b"\x89PNG\r\n\x1a\n", "image/png", "png"), (b"\xff\xd8\xff", "image/jpeg", "jpg"),
+          (b"GIF87a", "image/gif", "gif"), (b"GIF89a", "image/gif", "gif"))
+
+
+def sniff_image(blob: bytes) -> tuple[str, str] | None:
+    """(mime, ext) from the first bytes, for png/jpeg/gif/webp only; None otherwise (no SVG)."""
+    for magic, mime, ext in _SNIFF:
+        if blob.startswith(magic):
+            return mime, ext
+    if blob[:4] == b"RIFF" and blob[8:12] == b"WEBP":
+        return "image/webp", "webp"
+    return None
+
+
+def image_cache_storage(path=None) -> Path:
+    """The app's CacheStorage dir: WHOSAID_TEAMS_IMAGE_CACHE, else beside the IndexedDB dir."""
+    env = os.environ.get("WHOSAID_TEAMS_IMAGE_CACHE")
+    if env:
+        return Path(os.path.expanduser(env))
+    return cache_dir(path).parent / "Service Worker" / "CacheStorage"
+
+
+def images_out_dir() -> Path:
+    """Where copied images go: ~/.cache/whosaid/teams-images (INBOX's allowed dir)."""
+    return _cache_file().parent / "teams-images"
+
+
+def _cache_key(f: Path) -> str | None:
+    try:
+        with open(f, "rb") as fh:
+            head = fh.read(_SC_HEADER)
+            if len(head) < _SC_HEADER:
+                return None
+            magic, _ver, klen, _kh = struct.unpack_from("<QIII", head)
+            if magic != _SC_MAGIC or not 0 < klen < 16384:
+                return None
+            return fh.read(klen).decode("utf-8", "replace")
+    except OSError:
+        return None
+
+
+def _cache_body(f: Path) -> bytes | None:
+    """The response body of one Simple Cache entry, or None when torn or too big."""
+    try:
+        if f.stat().st_size > IMAGE_MAX_BYTES + 65536:
+            return None
+        b = f.read_bytes()
+    except OSError:
+        return None
+    if len(b) < _SC_HEADER or struct.unpack_from("<Q", b)[0] != _SC_MAGIC:
+        return None
+    start = _SC_HEADER + struct.unpack_from("<I", b, 12)[0]
+    end = b.find(_SC_EOF, start)
+    return b[start:end] if end > start else None
+
+
+IMAGE_FETCH_HOSTS = ("teams.microsoft.com", "teams.cloud.microsoft", "teams.live.com", "asm.skype.com",
+                     "graph.microsoft.com")
+IMAGE_FETCH_SECONDS = 15  # one image's fetch in the page
+IMAGE_FETCH_BUDGET = 90   # every fetch of one run
+
+
+def fetch_hosts() -> tuple[str, ...]:
+    """Hosts --fetch-images may GET from: WHOSAID_TEAMS_IMAGE_HOSTS (comma list), else Teams' own."""
+    env = os.environ.get("WHOSAID_TEAMS_IMAGE_HOSTS", "").strip()
+    return tuple(h.strip().lower().lstrip(".") for h in env.split(",") if h.strip()) if env else IMAGE_FETCH_HOSTS
+
+
+def fetchable(url: str | None) -> bool:
+    """An https URL on a Teams image host: a message body can name any src, so nothing else is fetched."""
+    from urllib.parse import urlsplit
+    try:
+        u = urlsplit(url or "")
+    except ValueError:
+        return False
+    host = (u.hostname or "").lower()
+    return u.scheme == "https" and bool(host) and any(host == h or host.endswith("." + h) for h in fetch_hosts())
+
+
+# Runs in the Teams page: the service worker's cache first, then a GET with the page's own session.
+# It returns base64 for the bytes and never navigates, clicks, types or posts.
+_JS_FETCH = r"""(async () => {
+  const url = %(url)s, max = %(max)d;
+  const read = async (r, via) => {
+    if (!r) return null;
+    if (!r.ok) return {via, status: r.status};
+    const b = await r.blob();
+    if (b.size > max) return {via, status: r.status, error: 'too big: ' + b.size + ' bytes'};
+    const d = await new Promise((ok, no) => {
+      const f = new FileReader(); f.onload = () => ok(f.result); f.onerror = () => no(f.error); f.readAsDataURL(b);
+    });
+    return {via, status: r.status, data: String(d).split(',')[1] || ''};
+  };
+  try {
+    const hit = await read(await caches.match(url, {ignoreSearch: true}), 'cache');
+    if (hit && hit.data !== undefined) return hit;
+  } catch (e) {}
+  const ac = new AbortController(), t = setTimeout(() => ac.abort(), %(ms)d);
+  try { return await read(await fetch(url, {method: 'GET', credentials: 'include', signal: ac.signal}), 'fetch'); }
+  catch (e) { return {via: 'fetch', error: String((e && e.message) || e)}; }
+  finally { clearTimeout(t); }
+})()"""
+
+
+class TeamsFetcher:
+    """Fetches an image through the running Teams app's DevTools port, read-only: one page socket that
+    sends only Runtime.evaluate (teams_live_transcript.ReadOnlyCDP), a GET per image, nothing typed."""
+
+    def __init__(self, port: int, cdp_class=None, budget: float = IMAGE_FETCH_BUDGET):
+        self.port, self.cdp_class = port, cdp_class
+        self.deadline = time.monotonic() + budget
+        self.cdp = None
+        self.error: str | None = None  # set once the port or page is out of reach: no more tries
+        self.attempted = self.fetched = 0
+        self.failed: list[dict] = []
+
+    def _connect(self):
+        import teams_live_transcript as tlt
+        try:
+            cls = self.cdp_class or tlt.ReadOnlyCDP
+            pages = [p for p in tlt.http_json(self.port, "/json/list")
+                     if p.get("type") == "page" and p.get("webSocketDebuggerUrl")]
+            pages.sort(key=lambda p: 0 if fetchable(p.get("url")) or "teams" in (p.get("url") or "") else 1)
+            if not pages:
+                raise tlt.LiveError(f"no page on the Teams DevTools port {self.port}", 6)
+            self.cdp = cls(pages[0]["webSocketDebuggerUrl"], timeout=IMAGE_FETCH_SECONDS + 5)
+        except tlt.LiveError as e:
+            self.error = str(e)
+        except ImportError as e:  # websockets: `whosaid teams live` adds it with uv
+            self.error = f"--fetch-images needs the websockets package ({e}); run it as `whosaid teams live`"
+
+    def fetch(self, url: str) -> bytes | None:
+        if self.error:
+            return None
+        if time.monotonic() > self.deadline:
+            self.failed.append({"url": url, "error": "skipped: this run's fetch time is used up"})
+            return None
+        if self.cdp is None:
+            self._connect()
+            if self.error:
+                return None
+        self.attempted += 1
+        import base64
+        import teams_live_transcript as tlt
+        try:
+            r = self.cdp.ev(_JS_FETCH % {"url": json.dumps(url), "max": IMAGE_MAX_BYTES,
+                                         "ms": IMAGE_FETCH_SECONDS * 1000})
+        except tlt.LiveError as e:
+            self.failed.append({"url": url, "error": str(e)})
+            return None
+        if not isinstance(r, dict) or r.get("data") is None:
+            r = r if isinstance(r, dict) else {}
+            why = r.get("error") or (f"HTTP {r['status']}" if r.get("status") else "no reply")
+            self.failed.append({"url": url, "error": f"{r.get('via', 'fetch')}: {why}"})
+            return None
+        try:
+            blob = base64.b64decode(r["data"], validate=True)
+        except (ValueError, TypeError):
+            self.failed.append({"url": url, "error": "bad base64 from the page"})
+            return None
+        if not sniff_image(blob):
+            self.failed.append({"url": url, "error": "not a png, jpeg, gif or webp"})
+            return None
+        self.fetched += 1
+        return blob
+
+    def report(self) -> dict:
+        return {"port": self.port, "attempted": self.attempted, "fetched": self.fetched,
+                "failed": self.failed, "error": self.error}
+
+    def close(self) -> None:
+        if self.cdp is not None:
+            self.cdp.close()
+            self.cdp = None
+
+
+class ImageResolver:
+    """Finds an inline image in the app's cache and copies it out, read-only toward Teams. With a
+    fetcher, an image the cache lacks is fetched through the running app instead."""
+
+    def __init__(self, storage: Path | None, out: Path, fetcher: TeamsFetcher | None = None):
+        self.storage, self.out, self.fetcher = storage, out, fetcher
+        self._keys: list[tuple[str, Path]] | None = None
+
+    def keys(self) -> list[tuple[str, Path]]:
+        if self._keys is None:
+            self._keys = []
+            if self.storage is not None and self.storage.is_dir():
+                for f in sorted(self.storage.glob("*/*/*_0")):
+                    k = _cache_key(f)
+                    if k:
+                        self._keys.append((k.split("?", 1)[0], f))
+        return self._keys
+
+    def find(self, ref: dict) -> Path | None:
+        sid, url = ref.get("source_id"), ref.get("url")
+        hits = []
+        for k, f in self.keys():
+            if (sid and (f"/objects/{sid}/" in k or f"/hostedContents/{sid}/" in k)) or (url and k == url.split("?", 1)[0]):
+                hits.append((k, f))
+        # the full-size view first, then the original, then whatever was cached
+        hits.sort(key=lambda h: (0 if "imgpsh_fullsize" in h[0] else 1 if h[0].endswith("/imgo") else 2, h[0]))
+        return hits[0][1] if hits else None
+
+    def store(self, blob: bytes) -> tuple[Path, str] | None:
+        """Write blob to out/<sha256>.<ext> (0600, atomically); (path, mime), or None when not an image."""
+        kind = sniff_image(blob) if blob else None
+        if not kind or len(blob) > IMAGE_MAX_BYTES:
+            return None
+        mime, ext = kind
+        dest = self.out / f"{hashlib.sha256(blob).hexdigest()}.{ext}"
+        try:
+            if not dest.is_file() or dest.stat().st_size != len(blob):
+                self.out.mkdir(parents=True, exist_ok=True)
+                os.chmod(self.out, 0o700)
+                fd, tmp = tempfile.mkstemp(dir=self.out, prefix=".img-")
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(blob)
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, dest)
+        except OSError:
+            return None
+        return dest, mime
+
+    def resolve(self, ref: dict) -> dict:
+        entry = {"kind": "image", "path": None, "mime": None, "size": None,
+                 "source_id": ref.get("source_id"), "url": ref.get("url"), "alt": ref.get("alt")}
+        if not (ref.get("source_id") or ref.get("url")):
+            return entry
+        f = self.find(ref)
+        blob = _cache_body(f) if f else None
+        got = self.store(blob) if blob else None
+        if got is None and self.fetcher is not None and fetchable(ref.get("url")):
+            blob = self.fetcher.fetch(ref["url"])
+            got = self.store(blob) if blob else None
+        if got is None:
+            return entry
+        dest, mime = got
+        entry.update(path=str(dest.resolve()), mime=mime, size=len(blob))
+        return entry
+
+
+def attachments(refs: list[dict], resolver: ImageResolver) -> list[dict]:
+    """INBOX's attachments field for one message's image refs, in message order."""
+    return [resolver.resolve(r) for r in refs]
 
 
 # ---- naming chats against a workspace --------------------------------------------------
@@ -707,12 +1063,26 @@ def _meta(data: dict) -> dict:
 
 
 def messages(chat: str | None = None, since_ms: int | None = None, limit: int | None = 50,
-             ws: Path | None = None, exact: bool = False, path=None, channels: bool = False) -> dict:
-    """Newest messages, oldest first, optionally of chats whose name matches `chat`."""
+             ws: Path | None = None, exact: bool = False, path=None, channels: bool = False,
+             images: bool = False, fetch_images: bool = False, port: int | None = None,
+             fetcher: TeamsFetcher | None = None) -> dict:
+    """Newest messages, oldest first, optionally of chats whose name matches `chat`.
+
+    A message with inline images carries attachments: [{kind, path, mime, size, source_id,
+    url, alt}], one per image in order. With images=True an image the app has cached is
+    copied to images_out_dir() and path/mime/size describe that file; else they are None.
+    fetch_images=True (implies images) also fetches an image the cache lacks through the running
+    Teams app's DevTools port (read-only GET, Teams hosts only) and adds images_fetch:
+    {port, attempted, fetched, failed: [{url, error}], error}."""
     data = load(path, channels=channels)
     cname = name_chats(data, ws)
     want = (chat or "").strip().lower()
     rows = []
+    if fetch_images and fetcher is None:
+        import teams_live_transcript as tlt
+        fetcher = TeamsFetcher(port if port is not None else tlt.resolve_port(None))
+    resolver = ImageResolver(image_cache_storage(path) if images or fetch_images else None, images_out_dir(),
+                             fetcher if fetch_images else None)
     for m in data["messages"]:
         if since_ms is not None and m["epoch_ms"] < since_ms:
             continue
@@ -724,10 +1094,21 @@ def messages(chat: str | None = None, since_ms: int | None = None, limit: int | 
     total = len(rows)
     if limit:
         rows = rows[-int(limit):]
+    try:
+        for r in rows:  # only the rows returned: copy images out of the app's cache for these alone
+            refs = r.pop("images", None)
+            if refs:
+                r["attachments"] = attachments(refs, resolver)
+    finally:
+        if resolver.fetcher is not None:
+            resolver.fetcher.close()
     newest = max((m["epoch_ms"] for m in data["messages"]), default=0)
-    return {"ok": True, **_meta(data), "self": data["self"].get("name"),
-            "newest_message_at": _iso(newest) if newest else None,
-            "chats": sorted({r["chat"] for r in rows}), "total": total, "count": len(rows), "messages": rows}
+    res = {"ok": True, **_meta(data), "self": data["self"].get("name"),
+           "newest_message_at": _iso(newest) if newest else None,
+           "chats": sorted({r["chat"] for r in rows}), "total": total, "count": len(rows), "messages": rows}
+    if resolver.fetcher is not None:
+        res["images_fetch"] = resolver.fetcher.report()
+    return res
 
 
 def chats(since_ms: int | None = None, ws: Path | None = None, path=None, channels: bool = False) -> dict:
@@ -841,6 +1222,11 @@ def main(argv: list[str] | None = None) -> int:
     pl.add_argument("--chat", help="chat name (case-insensitive substring) or chat id")
     pl.add_argument("--since", default=None, help="90m, 2h, 3d, 1w or ISO (default 2h; 14d with --chat)")
     pl.add_argument("--limit", type=int, default=50)
+    pl.add_argument("--fetch-images", action="store_true",
+                    help="fetch inline images the app's cache lacks through the running Teams app's "
+                         "DevTools port (read-only GET; start it with `whosaid teams launch`)")
+    pl.add_argument("--port", default=None, help="DevTools port for --fetch-images (default "
+                    "$WHOSAID_TEAMS_CDP_PORT, else 9333)")
     pc = sub.add_parser("chats", help="conversations in the cache with their last message")
     pc.add_argument("--since", default="7d")
     ps = sub.add_parser("sync", help="ingest new cache messages into a workspace")
@@ -855,10 +1241,15 @@ def main(argv: list[str] | None = None) -> int:
         if p in (pl, pc, ps):
             p.add_argument("--cache", default=None, help="IndexedDB dir (default: WHOSAID_TEAMS_CACHE or the Teams app's)")
             p.add_argument("--channels", action="store_true", help="include team channel posts")
+        p.add_argument("--origin", default=None,
+                       help="store to read: teams.microsoft.com or teams.cloud.microsoft (default: WHOSAID_TEAMS_ORIGIN, "
+                            "else whichever was written last)")
         if p in (pl, pc) and not any(a.dest == "ws" for a in p._actions):
             p.add_argument("--ws", default=os.environ.get("WHOSAID_WORKSPACE"),
                            help="workspace whose ingested chat names to reuse")
     a = ap.parse_args(argv)
+    if a.origin:
+        os.environ["WHOSAID_TEAMS_ORIGIN"] = a.origin
     try:
         if a.cmd == "status":
             res = status()
@@ -873,7 +1264,20 @@ def main(argv: list[str] | None = None) -> int:
         ws = Path(a.ws).expanduser() if getattr(a, "ws", None) else None
         if a.cmd == "live":
             since = parse_since(a.since, "14d" if a.chat else "2h")
-            res = messages(a.chat, since, a.limit, ws, path=a.cache, channels=a.channels)
+            port = None
+            if a.fetch_images:
+                import teams_live_transcript as tlt
+                try:
+                    port = tlt.resolve_port(a.port)
+                except tlt.LiveError as e:
+                    print(f"whosaid teams live: {e}", file=sys.stderr)
+                    return 2
+            res = messages(a.chat, since, a.limit, ws, path=a.cache, channels=a.channels, images=True,
+                           fetch_images=a.fetch_images, port=port)
+            fx = res.get("images_fetch")
+            if fx and not a.json and (fx["error"] or fx["failed"]):
+                print(f"whosaid teams live: --fetch-images: {fx['error'] or str(len(fx['failed'])) + ' image(s) not fetched'}",
+                      file=sys.stderr)
             if a.json:
                 print(json.dumps(res, indent=2, ensure_ascii=False))
             elif a.chat and not res["messages"]:
