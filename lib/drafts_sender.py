@@ -106,7 +106,7 @@ MARKUP_TAGS = {"b": "strong", "strong": "strong", "i": "em", "em": "em", "code":
 JS_COMPOSE_STATE = (
     _FOOT + f"const e=ED();if(!e)return null;const ms={json.dumps(ds.MENTION_SEL)}, tags={json.dumps(MARKUP_TAGS)};"
     + f"const chips={json.dumps(ds.CHIP_SEL)}, controls={json.dumps(ds.ATTACH_SEL + ',' + ds.SEND_GUARD)};"
-    + f"const remove={json.dumps(ds.CHIP_REMOVE_SEL)};"
+    + f"const remove={json.dumps(ds.CHIP_REMOVE_SEL)}, sendSel={json.dumps(ds.SEND_GUARD)};"
     + r"""
     const nodes=[...e.querySelectorAll('*')], ments=nodes.filter(n=>n.matches(ms));
     const neutral=new Set(['p','div','span','br','a']), markup=[], unexpected=[];
@@ -116,7 +116,9 @@ JS_COMPOSE_STATE = (
     const fields=['textbox','searchbox','combobox','listbox','checkbox','radio','slider','spinbutton','switch'];
     const payload='[contenteditable],' +
       fields.map(role=>`[role~="${role}" i]`).join(',') + ',' +
-      '[data-tid*="subject" i],[data-tid*="card" i],[data-tid*="reply" i]';
+      // "discard-draft" (the formatting toolbar's Discard button, live 2026-12) holds "card" but is no card
+      '[data-tid*="subject" i],[data-tid*="card" i]:not(button[data-tid$="MessageCommands-discard-draft"]),' +
+      '[data-tid*="reply" i]';
     const button='button,[role~="button" i]';
     const normalizeLabel=text=>text.trim().replace(/\s+/g,' ').toLowerCase();
     const labels=n=>[n.getAttribute('aria-label'),n.title,n.textContent].map(
@@ -128,7 +130,11 @@ JS_COMPOSE_STATE = (
       labels(n).find(label=>label)===formatLabel &&
       !labels(n).slice(0,2).some(label=>/^remove\b/.test(label) && label!==formatLabel) &&
       !/remove(?![\s_-]*formatting)/i.test(n.getAttribute('data-tid')||'');
-    const removes=n=>!formatting(n) &&
+    // The formatting toolbar's own RemoveFormat and RemoveColumnRow buttons (live 2026-12: unlabeled, hidden) clear
+    // formatting or a table row; they are not a chip's remove control. Their content is still checked as an icon.
+    const toolbarRemove=n=>n.matches('button[data-tid$="MessageCommands-RemoveFormat"],' +
+      'button[data-tid$="MessageCommands-RemoveColumnRow"]') && !!n.closest('[data-tid="simplified-formatting-toolbar"]');
+    const removes=n=>!formatting(n) && !toolbarRemove(n) &&
       (n.matches(remove) || (n.matches(button) && labels(n).some(label=>/^remove\b/.test(label))));
     const generatedText = (n,pseudo,icons) => {
       const content=(getComputedStyle(n,pseudo).content||'').trim();
@@ -177,6 +183,9 @@ JS_COMPOSE_STATE = (
       }
       return null;
     };
+    // A button's icon as Teams draws it (live, 2026-12): a text-free span role=img that holds only svg elements.
+    const iconImage = n => n.matches('span[role~="img" i]') && textFree(n) && n.children.length>0 &&
+      [...n.childNodes].every(c => blank(c) || (c.namespaceURI===svgNamespace && c.localName==='svg'));
     const buttonContent = (n,labeled,icons,formatText) => {
       if (n.nodeType===Node.COMMENT_NODE) return null;
       if (n.nodeType===Node.TEXT_NODE) {
@@ -190,11 +199,12 @@ JS_COMPOSE_STATE = (
       }
       if (n.nodeType!==Node.ELEMENT_NODE) return n.parentElement;
       if (n.namespaceURI!==htmlNamespace && n.namespaceURI!==svgNamespace) return n;
-      if (extra(n,icons,n.matches('svg'))) return n;
+      if (extra(n,icons,n.matches('svg') || iconImage(n))) return n;
       if (n.matches('input,select,textarea')) return labeled && !formatText && allowedFileInput(n) ? null : n;
       if (n.matches('img,image,iframe,frame,canvas,video,audio,embed,object,svg text,foreignObject,' +
           'script,style,template,a[href]') || n.localName.toLowerCase()==='feimage') return n;
-      if (!labeled && !n.matches('span,svg,svg *')) return n;
+      // Teams wraps a button's icon in a plain div; text in it still refuses below, as in a span.
+      if (!labeled && !n.matches('span,div,svg,svg *')) return n;
       return unexpectedChild(n,child=>buttonContent(child,labeled,icons,formatText));
     };
     // Teams chrome around the editor that is never sent (seen on a live compose footer): the bottom toolbar's
@@ -202,7 +212,7 @@ JS_COMPOSE_STATE = (
     // beside it in the viewport (an empty card, a spelling layer, a <style>, a hidden screen-reader region).
     // Each is allowed only in that exact place and shape; anything else there still refuses.
     const BOTTOM='[data-tid="simplified-compose-bottom-toolbar"]', GUTTER='[data-tid="chat-pane-gutter-box"]';
-    const VIEWPORT='[data-tid="compose-editor-viewport"]';
+    const VIEWPORT='[data-tid="compose-editor-viewport"]', HINT_PARENT='[data-tid="chat-pane-compose-message-footer"]';
     const helperTag=/^editor-(?:critique-card|undo-card|aria-handler|squiggler-[0-9a-f-]+)$/;
     const textFree = n => !n.textContent.trim();
     const plainBox = n => n.nodeType===Node.ELEMENT_NODE && n.namespaceURI===htmlNamespace &&
@@ -227,18 +237,37 @@ JS_COMPOSE_STATE = (
       [...n.childNodes].every(c => blank(c) || (c.nodeType===Node.ELEMENT_NODE && c.localName==='style'));
     const gutterPicture = n => n.closest(GUTTER) && plainBox(n) && pictured(n) && textFree(n) &&
       [...n.querySelectorAll('*')].every(plainBox);
+    const childless = n => plainBox(n) && !pictured(n) && n.children.length===0;
+    const sendLabel = n => childless(n) && !!n.parentElement &&
+      [...n.parentElement.children].some(s => s!==n && s.matches(sendSel));
+    // The keyboard hint after the compose column (live, 2026-12): a direct child box of the compose footer whose only
+    // child box holds text-only plain boxes and at most one text-only button (not a control), nothing else.
+    const hintBlock = n => {
+      const box=n.children[0];
+      if (!n.parentElement || !n.parentElement.matches(HINT_PARENT) || n.contains(e) || n.matches(payload) ||
+          !n.matches('div') || !plainBox(n) || pictured(n) || n.children.length!==1 ||
+          ![...n.childNodes].every(c => c===box || blank(c)) ||
+          !box.matches('div') || !plainBox(box) || pictured(box) || box.matches(payload)) return false;
+      const kids=[...box.children], buttons=kids.filter(k => k.matches(button));
+      return kids.length>0 && buttons.length<=1 &&
+        buttons.every(b => b.localName==='button' && b.children.length===0 && !b.matches(controls) && !extra(b)) &&
+        [...box.childNodes].every(c => blank(c) || (c.nodeType===Node.ELEMENT_NODE && kids.includes(c))) &&
+        kids.every(k => buttons.includes(k) || childless(k));
+    };
     // Inspect layout containers even beside the compose root. A toolbar can also hold draft content.
     const outside = n => {
       if (n === e || blank(n)) return null;
       if (n.nodeType === Node.TEXT_NODE) {
         const parent=n.parentElement;
         // hint text in the bottom toolbar: plain text in a plain box, never in a control
-        return parent && parent.closest(BOTTOM) && plainBox(parent) && !pictured(parent) ? null : parent;
+        if (parent && parent.closest(BOTTOM) && plainBox(parent) && !pictured(parent)) return null;
+        // a text label beside the send button (the collapsed compose has no bottom toolbar)
+        return parent && sendLabel(parent) ? null : parent;
       }
       if (n.nodeType !== Node.ELEMENT_NODE) return n.parentElement;
       if (n.namespaceURI!==htmlNamespace) return n;
       if (editorHelper(n) || viewportStyle(n)) return null;
-      if (gutterPicture(n)) return null;
+      if (gutterPicture(n) || hintBlock(n)) return null;
       // Chip IDs may include the filename. A standalone attachment control is not a chip.
       if (n.matches(chips) && !n.matches(button+',input,a')) return null;
       if (n.matches(button)) {

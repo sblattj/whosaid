@@ -811,5 +811,179 @@ class LiveTeamsFooterAgainstFixtureDom(FixtureSendCase):
         self.refuses("ed.querySelector('p').setAttribute('style','overflow:hidden')", "styled p")
 
 
+
+# Teams web as of 2026-12 (structure from a read-only probe, no text): each toolbar button's icon is a plain div
+# holding a span role=img that holds only the svg, and a hint block (a button plus a text span) sits after the
+# compose column, outside the bottom toolbar. Two layouts: the formatting toolbar expanded (newMessageCommands-*)
+# and collapsed (sendMessageCommands-*, no bottom toolbar; a text box sits beside the send button).
+ICON_JS = r"""
+const ICON='<div class="fx-i"><span role="img" class="fx-i"><svg role="presentation" viewBox="0 0 8 8">'+
+  '<path d="M0 0"/><path d="M0 0" style="display: none;"/></svg></span></div>';
+const iconize=b=>{b.innerHTML=ICON;};
+const HINT_SPANS='<div><div><span>Shift + Enter</span><span>starts a new line.</span></div></div>';
+const HINT='<div><div><button aria-label="Select Shift+Enter to open settings">Shift+Enter</button>'+
+  '<span>starts a new line</span></div></div>';
+"""
+
+ICON_FOOTER = TEAMS_FOOTER + ICON_JS + r"""
+document.querySelectorAll('[data-tid=message-pane-footer] button').forEach(iconize);
+ap(document.querySelector('[data-tid=simplified-formatting-toolbar]'),'<div role="toolbar">'+
+  '<button data-tid="newMessageCommands-discard-draft" aria-label="Discard draft">'+ICON+'</button></div>');
+send.nextElementSibling.textContent='Send';
+// hidden placeholders in the formatting toolbar, as live: unlabeled, visibility hidden, icon only
+ap(document.querySelector('[data-tid=simplified-formatting-toolbar] > div > div'),
+  '<button data-tid="newMessageCommands-RemoveFormat" style="visibility: hidden;">'+ICON+'</button>'+
+  '<button data-tid="newMessageCommands-RemoveColumnRow" style="visibility: hidden;"><div>'+
+  '<svg viewBox="0 0 8 8" style="display: none;"><path d="M0 0"/></svg><svg viewBox="0 0 8 8"><path d="M0 0"/></svg>'+
+  '</div></button>');
+for (const [tid,label] of [['expand-compose','Hide formatting options'],['UnifiedFunPicker','Emoji'],
+    ['popup-semo','Loop components'],['message-extension-flyout-command','Actions and apps']]) {
+  pick.insertAdjacentHTML('beforebegin','<button data-tid="newMessageCommands-'+tid+'" aria-label="'+label+'">'+ICON+'</button>');
+}
+ap(inner,HINT_SPANS);
+"""
+
+COLLAPSED_FOOTER = ICON_JS + r"""
+const ap=(parent,html)=>{parent.insertAdjacentHTML('beforeend',html);return parent.lastElementChild;};
+const compose=document.getElementById('compose');
+const send=compose.querySelector('[data-tid=sendMessageCommands-send]');
+compose.querySelector('[data-tid=sendMessageCommands-FilePicker]').remove();
+const footer=ap(compose,'<div data-tid="message-pane-footer"></div>');
+const inner=ap(footer,'<div data-tid="chat-pane-compose-message-footer"></div>');
+ap(inner,'<div style="width: 0px;"></div>');
+ap(inner,'<div data-tid="chat-pane-gutter-box"></div>');
+const column=ap(ap(ap(inner,'<div></div>'),'<div></div>'),'<div></div>');
+ap(column,'<div></div>');
+const row=ap(ap(column,'<div></div>'),'<div></div>');
+ap(ap(row,'<div></div>'),'<div data-tid="compose-editor-viewport"></div>').append(ed);
+ed.setAttribute('style','overflow:hidden;');
+const bar=ap(row,'<div></div>');
+ap(bar,'<div role="toolbar"><button data-tid="sendMessageCommands-expand-compose" aria-label="Show formatting options">'+
+  ICON+'</button><div><button data-tid="sendMessageCommands-UnifiedFunPicker" role="button" aria-label="Emoji">'+
+  ICON+'</button></div></div>');
+const sendBox=ap(ap(bar,'<div role="toolbar"><div></div></div>'),'<div></div>');
+iconize(send);
+sendBox.append(send);
+ap(sendBox,'<div>Send</div>');
+ap(inner,HINT);
+"""
+
+
+class IconWrappedFooterAgainstFixtureDom(FixtureSendCase):
+    """Teams' current compose footer, both layouts: wrapped icons and the hint block are chrome, not draft."""
+    layout = ICON_FOOTER
+
+    def setUp(self):
+        super().setUp()
+        self.edit_fixture(self.layout)
+        self.assertTrue(self.f.ask({"eval": "!!document.querySelector('[data-tid=message-pane-footer] "
+                                            "[data-tid=compose-editor-viewport] > [data-tid=ckeditor]')"})["value"])
+
+    def refuses(self, edit, why="content outside the editor"):
+        self.edit_fixture(edit)
+        r = self.send(dry_run=True)
+        self.assertEqual((r["exit"], r["sent"]), (1, False), r)
+        self.assertIn(why, r["error"])
+        self.assertNotIn("Fixture", r["error"])
+        self.assertEqual(self.inputs(), [])
+
+    def test_dry_run_passes(self):
+        r = self.send(dry_run=True)
+        self.assertEqual(r.get("result"), "dry-run", r)
+        self.assertEqual(self.inputs(), [])
+
+    def test_send_confirms(self):
+        self.assert_confirmed_send()
+
+    def test_text_in_an_unlabeled_buttons_icon_wrapper_refuses(self):
+        self.refuses("document.querySelector('[data-tid$=expand-compose] .fx-i').append('Fixture words')")
+
+    def test_a_picture_on_an_icon_wrapper_refuses(self):
+        self.refuses("document.querySelector('[data-tid$=expand-compose] div').style.backgroundImage="
+                     "'url(https://example.com/x.png)'")
+
+    def test_an_icon_image_holding_more_than_an_svg_refuses(self):
+        for name, extra in {"img": "document.createElement('img')", "link": (
+                "Object.assign(document.createElement('a'),{href:'https://example.com/x'})"),
+                "text": "'Fixture words'", "span": "document.createElement('span')"}.items():
+            with self.subTest(name):
+                fresh = type(self)("run")
+                fresh.setUp()
+                try:
+                    fresh.refuses(f"document.querySelector('[data-tid$=expand-compose] span[role=img]').append({extra})")
+                finally:
+                    fresh.tearDown()
+
+    def test_a_card_named_like_the_discard_button_refuses_unless_it_is_that_button(self):
+        self.refuses("document.querySelector('[data-tid=chat-pane-compose-message-footer]').insertAdjacentHTML("
+                     "'afterbegin','<div data-tid=\"newMessageCommands-discard-draft\"></div>')")
+
+    def test_a_remove_button_outside_the_formatting_toolbar_refuses(self):
+        for tid in ("newMessageCommands-RemoveFormat", "newMessageCommands-RemoveColumnRow"):
+            with self.subTest(tid):
+                fresh = type(self)("run")
+                fresh.setUp()
+                try:
+                    fresh.refuses("document.querySelector('[data-tid=chat-pane-compose-message-footer]')"
+                                  f".insertAdjacentHTML('afterbegin','<div><button data-tid=\"{tid}\"></button></div>')")
+                finally:
+                    fresh.tearDown()
+
+    def test_text_in_a_toolbar_remove_button_refuses(self):
+        self.refuses("document.querySelector('[data-tid$=FilePicker],[data-tid$=expand-compose]').insertAdjacentHTML("
+                     "'beforebegin','<div data-tid=\"simplified-formatting-toolbar\"><button "
+                     "data-tid=\"newMessageCommands-RemoveFormat\">Fixture words</button></div>')")
+
+    def test_an_icon_image_outside_a_button_refuses(self):
+        self.refuses("document.querySelector('[data-tid=chat-pane-compose-message-footer]').insertAdjacentHTML("
+                     "'afterbegin','<div><span role=\"img\"><svg viewBox=\"0 0 8 8\"></svg></span></div>')")
+
+    def test_hint_look_alikes_refuse(self):
+        hint = "document.querySelector('[data-tid=chat-pane-compose-message-footer]').lastElementChild"
+        cases = {
+            "loose text in the inner box": f"{hint}.firstElementChild.append('Fixture words')",
+            "two buttons": f"{hint}.firstElementChild.append(Object.assign(document.createElement('button'),"
+                           "{textContent:'Fixture words'}),Object.assign(document.createElement('button'),"
+                           "{textContent:'Fixture words'}))",
+            "nested box in the text": f"{hint}.querySelector('span').append(document.createElement('div'))",
+            "text loose in the block": f"{hint}.append('Fixture words')",
+            "picture on the text": f"{hint}.querySelector('span').style.backgroundImage='url(https://example.com/x.png)'",
+            "image in the first piece": f"{hint}.firstElementChild.firstElementChild.append(document.createElement('img'))",
+            "a reply quote": f"{hint}.firstElementChild.setAttribute('data-tid','quoted-reply')",
+            "the shape inside the column": ("document.querySelector('[data-tid=compose-editor-viewport]')"
+                                            ".parentElement.insertAdjacentHTML('beforeend',HINT)"),
+        }
+        for name, edit in cases.items():
+            with self.subTest(name):
+                fresh = type(self)("run")
+                fresh.setUp()
+                try:
+                    fresh.refuses(ICON_JS + edit)
+                finally:
+                    fresh.tearDown()
+
+    def test_text_beside_the_send_button_needs_the_send_button_and_no_markup(self):
+        box = "document.querySelector('[data-tid$=send]').nextElementSibling"
+        cases = {
+            "markup in it": f"{box}.append(document.createElement('b'))",
+            "a picture on it": f"{box}.style.backgroundImage='url(https://example.com/x.png)'",
+            # beside another toolbar button outside the bottom toolbar (expanded: insert link; collapsed: expand)
+            "beside another button": "document.querySelector('[data-tid$=InsertHyperlink],[data-tid$=expand-compose]')"
+                                     ".after(Object.assign(document.createElement('div'),{textContent:'Fixture words'}))",
+        }
+        for name, edit in cases.items():
+            with self.subTest(name):
+                fresh = type(self)("run")
+                fresh.setUp()
+                try:
+                    fresh.refuses(edit)
+                finally:
+                    fresh.tearDown()
+
+
+class CollapsedIconFooterAgainstFixtureDom(IconWrappedFooterAgainstFixtureDom):
+    layout = COLLAPSED_FOOTER
+
+
 if __name__ == "__main__":
     unittest.main()

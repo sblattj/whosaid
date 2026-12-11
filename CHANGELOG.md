@@ -7,6 +7,14 @@ All notable changes to whosaid are documented here. This project adheres to
 ## [Unreleased]
 
 ### Fixed
+- `drafts send` accepts Teams' current compose footer again (#276). 1.66.0 refused every send on it with "content outside the editor". The check now allows each of these, only in its own place and shape:
+  - a button icon wrapped in a plain div around a `span role="img"` that holds only the svg;
+  - the keyboard hint block after the compose column (text spans and at most one text button);
+  - with the formatting toolbar collapsed, a text label beside the send button;
+  - the formatting toolbar's Discard button, whose data-tid contains "card".
+  - the formatting toolbar's hidden RemoveFormat and RemoveColumnRow buttons, which are not a chip's remove control.
+
+  Text, pictures, images, links, cards or extra structure anywhere else in the footer still refuse.
 - `drafts send` no longer copies the message into a compose-box mismatch refusal (#275). A text mismatch gives the first differing position, both lengths and short hashes. A link mismatch gives counts: staged, in the box, missing, extra. A mention mismatch gives both counts and the first differing mention's position. Before, the error quoted about 30 characters of the draft and listed the link URLs and the mentioned names, and that error lands on stderr and in the result JSON.
 
 ## [1.66.0] - 2026-12-10
