@@ -6,6 +6,8 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.67.0] - 2026-12-11
+
 ### Fixed
 - `drafts send` accepts Teams' current compose footer again (#276). 1.66.0 refused every send on it with "content outside the editor". The check now allows each of these, only in its own place and shape:
   - a button icon wrapped in a plain div around a `span role="img"` that holds only the svg;
@@ -16,6 +18,7 @@ All notable changes to whosaid are documented here. This project adheres to
 
   Text, pictures, images, links, cards or extra structure anywhere else in the footer still refuse.
 - `drafts send` no longer copies the message into a compose-box mismatch refusal (#275). A text mismatch gives the first differing position, both lengths and short hashes. A link mismatch gives counts: staged, in the box, missing, extra. A mention mismatch gives both counts and the first differing mention's position. Before, the error quoted about 30 characters of the draft and listed the link URLs and the mentioned names, and that error lands on stderr and in the result JSON.
+- `drafts stage --mention` looks for the suggestion only inside the @ list (`#autocomplete-picker-list`), and clicks only once the point it clicks hits that option (#277). Before, an option anywhere on the page with the same name (one left by an earlier pick, say) could be clicked; now a covered option stops with "is covered", the typed query is taken back, and nothing is clicked.
 
 ## [1.66.0] - 2026-12-10
 
