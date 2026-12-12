@@ -1,0 +1,98 @@
+{
+ "note": "expected web vs desktop compose diff per pair; rewrite only after a reviewed change",
+ "pairs": {
+  "expanded": {
+   "web": "compose-dom-diff/web-expanded.json",
+   "desktop": "teams-desktop-compose/footers.json#draft-with-notice",
+   "expect": {
+    "selectors": {
+     "chip": {
+      "web": [],
+      "desktop": [
+       "div[role=group]"
+      ]
+     },
+     "chip_remove": {
+      "web": [
+       "newMessageCommands-RemoveColumnRow",
+       "newMessageCommands-RemoveFormat"
+      ],
+      "desktop": []
+     }
+    },
+    "tids": {
+     "web_only": [
+      "newMessageCommands-BlockQuote",
+      "newMessageCommands-Bold",
+      "newMessageCommands-BulletedList",
+      "newMessageCommands-CodeBlock",
+      "newMessageCommands-FontColor",
+      "newMessageCommands-FontSize",
+      "newMessageCommands-HorizontalRuleCommand",
+      "newMessageCommands-Indent",
+      "newMessageCommands-InlineCode",
+      "newMessageCommands-InsertColumnRow",
+      "newMessageCommands-InsertTable",
+      "newMessageCommands-Italic",
+      "newMessageCommands-NumberedList",
+      "newMessageCommands-Outdent",
+      "newMessageCommands-Redo",
+      "newMessageCommands-RemoveColumnRow",
+      "newMessageCommands-RemoveFormat",
+      "newMessageCommands-RichStyle",
+      "newMessageCommands-Strike",
+      "newMessageCommands-TextHighlightColor",
+      "newMessageCommands-Underline",
+      "newMessageCommands-Undo"
+     ],
+     "desktop_only": [
+      "file-well"
+     ]
+    }
+   }
+  },
+  "collapsed": {
+   "web": "compose-dom-diff/web-collapsed.json",
+   "desktop": "teams-desktop-compose/footers.json#empty-with-notice",
+   "expect": {
+    "selectors": {
+     "attach": {
+      "web": [
+       "newMessageCommands-FilePicker"
+      ],
+      "desktop": [
+       "sendMessageCommands-FilePicker"
+      ]
+     },
+     "send": {
+      "web": [
+       "newMessageCommands-send"
+      ],
+      "desktop": [
+       "sendMessageCommands-send"
+      ]
+     }
+    },
+    "tids": {
+     "web_only": [
+      "newMessageCommands-FilePicker",
+      "newMessageCommands-UnifiedFunPicker",
+      "newMessageCommands-expand-compose",
+      "newMessageCommands-message-extension-flyout-command",
+      "newMessageCommands-popup-semo",
+      "newMessageCommands-send",
+      "simplified-compose-bottom-toolbar"
+     ],
+     "desktop_only": [
+      "sendMessageCommands-FilePicker",
+      "sendMessageCommands-UnifiedFunPicker",
+      "sendMessageCommands-expand-compose",
+      "sendMessageCommands-message-extension-flyout-command",
+      "sendMessageCommands-popup-semo",
+      "sendMessageCommands-send"
+     ]
+    }
+   }
+  }
+ }
+}

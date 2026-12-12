@@ -19,6 +19,7 @@
 #   whosaid teams live|chats|sync|cache-status  Read Teams chats live from the desktop app's local cache.
 #   whosaid teams calendar [...]   Your Teams calendar from the same local cache.
 #   whosaid teams launch [...]     Start the Teams desktop app with a DevTools port.
+#   whosaid teams compose-dom capture|diff  Read-only: diff the Teams web and desktop compose boxes.
 #   whosaid teams transcript-live  Read-only live source: the call's transcript panel as JSONL.
 #   whosaid teams open-transcript  Open the call's transcript panel (allow-listed click only).
 #   whosaid outlook ingest <export.json> --into D  Ingest an Outlook mail export the same way.
@@ -340,6 +341,15 @@ USAGE
                                         (default 15) and prints what Teams pushes. Never
                                         sends a command. --check only listens.
                                         UNVERIFIED protocol (see README); unpair-api removes it.
+  whosaid teams compose-dom capture [--port N] [--target T] [--out F]
+  whosaid teams compose-dom diff WEB.json DESKTOP.json [--expect PAIR] [--json]
+                                        Read-only (Runtime.evaluate only, no click):
+                                        capture one compose footer's skeleton and
+                                        what each stager selector matches there;
+                                        diff a Teams web capture with a desktop one.
+                                        Exit 1 when editor, Attach or Send is not
+                                        exactly one control on a side, or (--expect)
+                                        the diff moved from the committed baseline.
   whosaid teams launch [--port N] [--check] [--force] [--wait S]
                                         Start the Teams desktop app with a DevTools
                                         port (--port, else WHOSAID_TEAMS_CDP_PORT,
@@ -2668,6 +2678,7 @@ cmd_teams() {
     cache-status) exec "$WHOSAID_PY" "$REPO_DIR/lib/teams_cache.py" status "${@:2}" ;;
     calendar) exec "$WHOSAID_PY" "$REPO_DIR/lib/teams_calendar.py" "${@:2}" ;;
     launch) WHOSAID_BIN="$REPO_DIR/whosaid" exec "$WHOSAID_PY" "$REPO_DIR/lib/teams_launch.py" "${@:2}" ;;
+    compose-dom) exec uv run --quiet --with websockets python "$REPO_DIR/lib/compose_dom.py" "${@:2}" ;;
     transcript-live) exec uv run --quiet --with websockets python "$REPO_DIR/lib/teams_live_transcript.py" source "${@:2}" ;;
     open-transcript) exec uv run --quiet --with websockets python "$REPO_DIR/lib/teams_live_transcript.py" open-transcript "${@:2}" ;;
     pair-api) cmd_teams_pair_api "${@:2}"; exit $? ;;
@@ -2684,6 +2695,7 @@ cmd_teams() {
     log "       whosaid teams live|chats|sync|cache-status [...]   (local Teams cache; --help on each)"
     log "       whosaid teams calendar [--from today] [--days 7] [--q TEXT] [--json]   (calendar from the same cache)"
     log "       whosaid teams launch [--port N] [--check] [--force] [--wait S]   (start the Teams app with a DevTools port)"
+    log "       whosaid teams compose-dom capture [--port N] [--out F] | diff WEB DESKTOP [--expect PAIR]   (read-only compose box diff)"
     log "       whosaid teams transcript-live [--jsonl] [--title T] [--interval S]   (call transcript panel, read-only)"
     log "       whosaid teams open-transcript [--title T] [--dry-run]   (open the transcript panel; allow-listed click only)"
     log "       whosaid teams pair-api [--check] [--listen S] | unpair-api   (Teams local API as a mute source, opt-in)"
