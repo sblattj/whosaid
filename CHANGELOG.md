@@ -6,6 +6,8 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.67.4] - 2026-12-11
+
 ### Added
 - `whosaid teams compose-dom capture|diff` (#281): a read-only capture of a Teams compose footer (skeleton plus what each stager selector matches, computed in the page; no text, names or ids) and a diff of a Teams web capture against a Teams desktop app capture, selector by selector. Editor, Attach and Send must each match exactly one control on both sides; `--expect` compares with the committed baseline. `test/compose_dom_diff_test.py` runs it offline on committed web and desktop skeletons, so a compose change on either side, or a selector edit, fails with the selector that moved.
 
