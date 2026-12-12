@@ -19,6 +19,8 @@ when the user stages them.
     whosaid drafts stage ID|--all [--dry-run] [--tab TARGET] [--ws WS] [--force]
     whosaid drafts stage-file FILE [--dry-run] [--replace] [--tab TARGET]
     whosaid drafts posted --thread TID [--since ISO] [--body-file F] [--json]   read-only: your own posts in a thread
+    whosaid drafts arrived (ID | --thread TID --since ISO --body-file F [--mention NAME]) [--mid MID] [--json]
+                                                          read-only CDP: did the sent draft arrive (#280)
     whosaid drafts send ID (--approved-by NAME --approval-words "..." --decision-id DID
                          --expect-hash H --expect-thread-id TID | --approval-file F [--snapshot])
                        [--dry-run] [--tab TARGET]
@@ -3236,6 +3238,19 @@ def posted(thread_id: str, since: str | None = None, body_file: str | os.PathLik
     return {**out, "exit": 0 if len(matched) == 1 else 1 if not matched else 3}
 
 
+def arrived_args(p: argparse.ArgumentParser) -> None:
+    """`drafts arrived` arguments (lib/drafts_arrived.py, #280); here so other verbs never import the CDP code."""
+    p.add_argument("id", nargs="?", help="a draft id (thread, body, mentions and since come from it)")
+    p.add_argument("--thread", help="Teams thread id (19:...@thread.v2)")
+    p.add_argument("--since", help="ISO time of the send; only your messages at or after it count")
+    p.add_argument("--body-file", help="the markdown body that was sent")
+    p.add_argument("--mention", action="append", default=[], help="a name the stager typed as a mention first")
+    p.add_argument("--mid", help="the message id the send reported; the match must be it")
+    p.add_argument("--tab", help="only this DevTools target id")
+    p.add_argument("--cdp-port", type=int, default=None)
+    p.add_argument("--json", action="store_true", help="accepted; the output is always JSON")
+
+
 def read_stage_file(path: str | os.PathLike) -> dict:
     """A stage file from an outbox outside this store: {id, destination, threadId, body_file,
     attachments: [absolute paths of the original files], mentions: [names]}, optionally app ("teams") and
@@ -4064,6 +4079,9 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--since", help="only posts at or after this ISO time")
     a.add_argument("--body-file", help="a markdown body to match against the posts")
     a.add_argument("--json", action="store_true", help="accepted; the output is always JSON")
+    a = sub.add_parser("arrived", help="read-only: did a sent draft arrive, read from the chat open on the Teams page "
+                                       "over CDP (exit 0 arrived, 1 not found, 3 needs a person, 4 cannot tell)")
+    arrived_args(a)
     a = sub.add_parser("send", help="off unless WHOSAID_DRAFTS_SEND=1: press Send once on a staged draft, with an "
                                     "approval record (who, their words, a decision id); at most once per draft")
     a.add_argument("id")
@@ -4305,6 +4323,13 @@ def main(argv: list[str] | None = None) -> int:
             r = posted(args.thread, args.since, args.body_file)
             if r.get("error"):
                 print(f"posted: {r['error']}", file=sys.stderr)
+            print(json.dumps(r))
+            return int(r["exit"])
+        elif c == "arrived":
+            import drafts_arrived
+            r = drafts_arrived.run_args(args)
+            if r.get("error"):
+                print(f"arrived: {r['error']}", file=sys.stderr)
             print(json.dumps(r))
             return int(r["exit"])
         elif c == "stage-file":

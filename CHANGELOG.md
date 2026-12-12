@@ -6,6 +6,9 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Added
+- `drafts arrived` and the MCP tool `whosaid_draft_arrived` say whether a sent draft arrived, read from the chat open on the Teams page (desktop app or browser) over read-only CDP (#280). It takes a draft id, or `--thread`, `--since` and `--body-file` like `drafts posted`, and prints the same JSON shape, so an outbox that settles sends from `posted` can call it unchanged. Exit 0 means exactly one of your messages since the send is the body, with its message id; 1 not found; 3 two copies, an id-less match or a different `--mid`; 4 cannot tell (no browser, the chat isn't open, or the loaded messages don't reach back to the send). It never opens, scrolls, clicks or types: its CDP client refuses everything but listing, attaching, detaching and a fixed set of read expressions.
+
 ## [1.67.4] - 2026-12-11
 
 ### Added

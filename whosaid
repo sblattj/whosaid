@@ -1061,6 +1061,7 @@ DRAFTS
   whosaid drafts audit [ID|--staged-before 48h] [--ws WS] [--json]
   whosaid drafts stage-file FILE [--dry-run] [--replace] [--tab TARGET]   stage a draft kept outside this store (docs/fleet-snapshot-send.md); never sends
   whosaid drafts posted --thread TID [--since ISO] [--body-file F] [--json]   read-only: your own posts in a thread from the Teams cache; with a body, exit 0 one match, 1 none, 3 several
+  whosaid drafts arrived (ID | --thread TID --since ISO --body-file F [--mention NAME]) [--mid MID] [--json]   read-only CDP: did the sent draft arrive in the open chat; exit 0 arrived, 1 not found, 3 check the chat, 4 cannot tell
   whosaid drafts send ID (--approved-by NAME --approval-words "..." --decision-id DID --expect-hash H --expect-thread-id TID [--expect-mentions JSON] | --approval-file F [--snapshot]) [--dry-run] [--tab TARGET]
                                      off unless WHOSAID_DRAFTS_SEND=1: one Send press on a staged draft, once ever;
                                      --snapshot sends a fleet outbox snapshot receipt instead (docs/fleet-snapshot-send.md)

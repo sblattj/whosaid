@@ -147,3 +147,48 @@ needs the same `@Name`.
 
 Exit codes: without `--body-file`, 0. With it: 0 for exactly one match, 1 for none, 3 for two or more.
 2 for a usage error, a bad thread id, an unreadable body file or a missing cache.
+
+## Did it arrive? (`drafts arrived`)
+
+A read-only check of the chat as it is rendered on the Teams page already open on the DevTools port:
+the Teams desktop app (port 9333) or Teams in the browser (9222). Use it when the send ended
+`unconfirmed`, or when the desktop cache (`drafts posted`) has not caught up or does not exist because
+Teams runs in a browser tab.
+
+```
+whosaid drafts arrived --thread THREAD_ID --since ISO --body-file FILE [--mention NAME ...] [--mid MID] [--json]
+whosaid drafts arrived DRAFT_ID [--mid MID] [--json]
+```
+
+It never opens, navigates, activates, raises, scrolls, clicks or types. Its CDP client lets through only
+target listing, attach, detach and a fixed set of read expressions; anything else is refused before it
+reaches the browser. A chat that is not open on any Teams page is "cannot tell", never "not found",
+because opening it would mark it read.
+
+The output has the `drafts posted` shape, so a caller of `posted` can call it unchanged:
+`{thread_id, since, via: "cdp", result, exit, pages, oldest_rendered, posts: [...], match, error?}`.
+Each post is `{mid, message_id, mine: true, epoch_ms, at, text, matches}`. `posts` holds only your
+messages with a message id at or after `since`. `match` is `{bodyHash, matched: [mid], count,
+near: [{message_id, ratio}], unidentified}`.
+
+Matching is strict. Both sides are normalized the same way as `posted` (joiners, U+00A0, whitespace,
+link targets, list and emphasis markers), and a leading `@` on a word is dropped, since the page shows a
+mention as the name alone. The mentions the stager types before the body (`--mention`, or the draft's
+own list) may come first. A near miss is listed in `near` and never counts.
+
+| exit | result | means |
+|---|---|---|
+| 0 | `arrived` | exactly one of your messages since `--since` is the body, with a real id (and it is `--mid`, when given) |
+| 1 | `not_found` | the chat is open, the rendered messages reach back to `--since`, and none of yours is the body |
+| 3 | `several`, `mid_mismatch` | two or more copies, a matching message with no id, or the match is not `--mid`: check the chat |
+| 4 | `cannot_tell` | no browser on the port, the chat is not open on any Teams page, or the rendered window starts after `--since` |
+| 2 | `error` | a bad thread id, `--since` or body file, or an unknown draft |
+
+`--since` is required with `--thread`: without it an older identical message could pass for this send.
+With a draft id, the thread, body, mentions, `since` (the last send attempt, else `staged_at`) and the
+expected mid (`sent_message.mid`, when the send proved one) come from the draft, and the draft is never
+written. The MCP tool `whosaid_draft_arrived` takes the same arguments.
+
+For a fleet outbox, `adapter.posted` can point at it as is, with exit 4 read as "the chat couldn't be
+checked": `["whosaid", "drafts", "arrived", "--thread", "{thread}", "--since", "{since}", "--body-file",
+"{body_file}", "--json"]`.
