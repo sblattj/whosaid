@@ -679,10 +679,10 @@ whosaid drafts html                             # review page of every open draf
   is adopted by whoever changes it next.
 - **One draft per person.** `new` to someone who already has an open draft joins it: same id,
   you become a contributor who may write it, and your text becomes a new revision. Merge your
-  points in instead of starting a rival message. `--new` joins too: one open draft per
-  person, which may run past the word limit (verify skips that warning on a merged draft), since
-  you review it before sending. `[drafts] always_merge = false` in whosaid.toml lets `--new` make a
-  second draft; `--supersedes ID` always does.
+  points in instead of starting a rival message. A merged draft may run past the word limit
+  (verify skips that warning on it unless `[drafts] always_merge = false`), since you review it
+  before sending. `--new` and `--supersedes ID` always make a second draft, and a draft already
+  marked sent is never joined.
   `--mention NAME` records who to @mention; it is passed to the stager as `--mention`.
 - **Recipients can change in place.** `drafts recipients ID --to "Alice Adams, Bob Brown"
   [--new-chat|--no-new-chat] [--thread-id ID]` (MCP: `whosaid_draft_write` with `to` / `new_chat`)

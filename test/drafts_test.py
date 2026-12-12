@@ -33,8 +33,8 @@ GOOD_CLAIMS = {
 
 
 class DraftsBase(unittest.TestCase):
-    # Most tests build rival drafts with separate=True, which only makes a second draft when
-    # [drafts] always_merge is off (#246 made it default on). AlwaysMergeTest sets None: the real config.
+    # Most tests build rival drafts with separate=True (a second draft always, #279). Pinned off so the
+    # word-limit checks see unmerged drafts; AlwaysMergeTest sets None: the real config.
     ALWAYS_MERGE = False
 
     def setUp(self):
@@ -3255,7 +3255,7 @@ class RecipientsTest(DraftsBase):
 
 
 class AlwaysMergeTest(DraftsBase):
-    """#246: open drafts to the same person always merge into one (the user reviews it before sending)."""
+    """#246: new joins the open draft to the same person; #279: separate/--new always makes a second one."""
     ALWAYS_MERGE = None
 
     def _ws(self, body):
@@ -3264,23 +3264,50 @@ class AlwaysMergeTest(DraftsBase):
         (ws / "whosaid.toml").write_text(body)
         return ws
 
-    def test_separate_joins_by_default_and_says_so(self):
+    def test_new_flag_always_makes_a_separate_draft(self):
+        # Q907: separate/--new makes its own draft even with always_merge on (the default); the open one is untouched
         a = drafts.new("Test Person", "first ask")["id"]
+        before = drafts.load(a)
         r = drafts.new("Test Person", "second ask", separate=True)
-        self.assertTrue(r["joined"])
-        self.assertEqual(r["id"], a)
-        self.assertTrue(r["separate_ignored"])
-        self.assertIn("always_merge", r["note"])
-        self.assertEqual(len([d for d in drafts.all_drafts() if d["status"] in drafts.OPEN]), 1)
+        self.assertFalse(r["joined"])
+        self.assertNotEqual(r["id"], a)
+        self.assertNotIn("separate_ignored", r)
+        self.assertIn(a, r["note"])  # says which open draft it did not join
+        after = drafts.load(a)
+        self.assertEqual(after.get("contributors"), before.get("contributors"))
+        self.assertFalse([e for e in after["history"] if e["event"] == "joined"])
+        self.assertEqual(len([d for d in drafts.all_drafts() if d["status"] in drafts.OPEN]), 2)
+        self.assertTrue(drafts.always_merge(None))
 
-    def test_always_merge_false_restores_a_second_draft(self):
+    def test_new_flag_makes_a_separate_draft_with_always_merge_false_too(self):
         ws = self._ws("[drafts]\nalways_merge = false\n")
         a = drafts.new("Test Person", "first ask")["id"]
         r = drafts.new("Test Person", "second ask", separate=True, ws=ws)
         self.assertFalse(r["joined"])
         self.assertNotEqual(r["id"], a)
         self.assertFalse(drafts.always_merge(ws))
-        self.assertTrue(drafts.always_merge(None))
+
+    def test_plain_new_still_joins_the_open_draft(self):
+        # control: without --new the open draft to the same person is joined, as before
+        a = drafts.new("Test Person", "first ask")["id"]
+        r = drafts.new("Test Person", "second ask")
+        self.assertTrue(r["joined"])
+        self.assertEqual(r["id"], a)
+        self.assertEqual(len([d for d in drafts.all_drafts() if d["status"] in drafts.OPEN]), 1)
+
+    def test_a_sent_draft_is_never_joined(self):
+        # Q907: a draft marked sent is closed; neither new nor new --new builds on it
+        for to, separate in (("Test Person", False), ("Other Person", True)):
+            a = drafts.new(to, "first ask")["id"]
+            m = drafts.load(a)
+            drafts._mark_sent(m, None, "by hand")
+            drafts.save(m)
+            r = drafts.new(to, "next ask", separate=separate)
+            self.assertFalse(r["joined"], separate)
+            self.assertNotEqual(r["id"], a)
+            after = drafts.load(a)
+            self.assertEqual(after["status"], "sent")
+            self.assertFalse([e for e in after["history"] if e["event"] == "joined"])
 
     def test_supersedes_still_makes_a_second_draft(self):
         a = drafts.new("Test Person", "first ask")["id"]
