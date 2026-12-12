@@ -443,6 +443,20 @@ whosaid drafts stage <id> --edit                # a sent draft's verified correc
 whosaid drafts html                             # review page of every open draft
 ```
 
+- **Text color.** `draft.md` takes `**bold**`, `*italic*`, `` `code` ``, fenced code, links, lists and
+  headings, plus Teams' text color and highlight as an inline span:
+  `<span style="color:red">down</span>`, `<span style="background-color:marigold">ready</span>`, or both
+  in one style. A value is a palette name (font: red, orange, yellow, neon, green, teal, blue, maroon;
+  highlight: cranberry, pumpkin, marigold, forest, seafoam, lightteal, blue, lilac), a plain color name
+  (a `yellow` highlight is marigold, `purple` text is maroon), a hex or an `rgb()`, and the stager pastes
+  that slot's palette color (a hex goes to the nearest slot in CIE Lab, so a pure `#ff0000` lands on
+  orange: say `red`). Any other HTML, a gray, a nested span, one across lines or in code stays literal
+  text. After the paste the stager reads the colors back and stops (exit 1) when Teams dropped or
+  changed one. `drafts send` accepts exactly those spans inside the editor, in any form Teams shows them
+  (light or dark theme color, its recolor classes and variables, a highlight token), and refuses a send
+  whose colored text runs differ from the draft's, slot for slot. The forms come from the Teams web
+  client's own code and the jsdom suites; a compose box from a live Teams that refuses one is a bug to
+  file.
 - **Who wrote it.** `new` records the Claude Code session (`CLAUDE_CODE_SESSION_ID`, joined to
   the session registry for its name, cwd and pid) and a resume command. `show` prints it.
 - **Claims first.** Each claim in `claims.json` has a `kind` (code, tech, people, status, said), a

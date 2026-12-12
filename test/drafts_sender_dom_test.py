@@ -61,6 +61,8 @@ POSTS = ("(()=>{"
 class FixtureSendCase(unittest.TestCase):
     text = TEXT
     mentions = ("Ana B",)
+    before_stage = ""  # JS run on the fixture before staging (ed = the editor)
+    stage_refuses = False  # the stage must exit 1; self.stage_result holds it and nothing is marked staged
 
     def setUp(self):
         if WHY_NOT:
@@ -74,6 +76,9 @@ class FixtureSendCase(unittest.TestCase):
             "WHOSAID_STAGER_TIME_SCALE": "0.02", dsend.SWITCH: "1"})
         self.env.start()
         self.f = DomTeams()
+        if self.before_stage:
+            self.assertTrue(self.f.ask({"eval": "(()=>{const ed=document.querySelector('#compose [data-tid=ckeditor]');"
+                                                + self.before_stage + ";return true})()"})["value"])
         did = drafts.new("Ann Lee", "staging-hosts", mentions=list(self.mentions))["id"]
         drafts.write(did, text=self.text, claims=CLAIMS, stakeholders=STAKE, docs=[])
         drafts.verify(did, voice="off", reason="test")
@@ -84,6 +89,10 @@ class FixtureSendCase(unittest.TestCase):
                             "--md", str(drafts.ddir(did) / "draft.md"), *mention_args, "--cdp-port", str(self.f.port)],
                            capture_output=True, text=True, timeout=90,
                            env={**os.environ, "TEAMS_OUTBOX_LOCK": str(lockd)})
+        self.stage_result = r
+        if self.stage_refuses:
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            return
         self.assertEqual(r.returncode, 0, r.stderr)
         m = drafts.load(did)
         m["status"], m["staged_hash"], m["staged_at"] = "staged", drafts.content_hash(m), drafts.now()
@@ -1200,6 +1209,165 @@ class DesktopComposeFooterAgainstFixtureDom(FixtureSendCase):
             self.assertIn("in chat-pane-compose-message-footer", r["error"])
         finally:
             case.tearDown()
+
+
+# #283: Teams text color. The draft marks palette spans; the stager pastes Teams' canonical palette hex; the
+# compose editor may show the slot in its theme's picker color (light/dark), with recolor classes and CSS
+# variables, or a highlight as a var(--colorPalette...) token. The check allows exactly those spans, slot
+# for slot with the draft, inside the editor.
+COLOR_TEXT = ('the <span style="color:red">staging hosts</span> are '
+              '**<span style="background-color:marigold">ready</span>** now\n')
+RED_SPAN = "#compose [data-tid=ckeditor] span[style*='B6424C' i]"
+HL_SPAN = "#compose [data-tid=ckeditor] span[style*='FDD472' i]"
+
+
+class TextColorAgainstFixtureDom(FixtureSendCase):
+    text = COLOR_TEXT
+    mentions = ()
+
+    def box_spans(self):
+        return self.f.ask({"eval": "[...document.querySelectorAll('#compose [data-tid=ckeditor] span[style]')]"
+                                   ".map(s=>[s.getAttribute('style'),s.textContent])"})["value"]
+
+    def restyle(self, selector, style, extra=""):
+        self.edit_fixture(f"const s=document.querySelector({json.dumps(selector)});"
+                          f"s.setAttribute('style',{json.dumps(style)});{extra}")
+
+    def refuses(self, edit, why):
+        self.edit_fixture(edit)
+        r = self.send(dry_run=True)
+        self.assertEqual((r["exit"], r["sent"]), (1, False), r)
+        self.assertIn(why, r["error"])
+        self.assertEqual(self.inputs(), [])
+        return r
+
+    def test_the_stager_pastes_the_canonical_palette_spans(self):
+        self.assertEqual(self.box_spans(), [["color:#B6424C", "staging hosts"],
+                                            ["background-color:#FDD472", "ready"]])
+
+    def test_canonical_palette_spans_send(self):
+        self.assert_confirmed_send()
+
+    def test_the_theme_forms_teams_shows_send(self):
+        forms = {
+            "light picker colors": ("color:#c4314b", "background-color:#fdd472", ""),
+            "dark picker colors with recolor vars": (
+                "color:#e7adb2;--composeTextDarkColor:#f1c4c8", "background-color:#72581e",
+                "s.className='compose-text-dark-recolor'"),
+            "rgb() and a highlight token": ("color: rgb(196, 49, 75);",
+                                           "background-color: var(--colorPaletteMarigoldBackground2)", ""),
+            "both recolor classes": ("color:#B6424C;--composeTextDarkColor:#e7adb2;--composeTextContrastColor:#ff9aa5",
+                                     "background-color:#FDD472;--composeHighlightDarkBg:#72581e",
+                                     "s.className='compose-text-dark-recolor compose-text-contrast-recolor'",
+                                     "s.className='compose-highlight-dark-recolor'"),
+        }
+        for name, (font, hl, extra, *hl_extra) in forms.items():
+            with self.subTest(name):
+                fresh = TextColorAgainstFixtureDom("run")
+                fresh.setUp()
+                try:
+                    fresh.restyle(RED_SPAN, font, extra)
+                    fresh.restyle(HL_SPAN, hl, "".join(hl_extra))
+                    r = fresh.send(dry_run=True)
+                    self.assertEqual(r.get("result"), "dry-run", r)
+                finally:
+                    fresh.tearDown()
+
+    def test_ckeditor_splitting_a_colored_run_still_sends(self):
+        # the editor may split one span in two around other markup; the colored text runs are the same
+        self.edit_fixture("const s=document.querySelector(" + json.dumps(RED_SPAN) + ");"
+                          "s.innerHTML='staging <span style=\"color:#B6424C\">hosts</span>'")
+        self.assert_confirmed_send()
+
+    def test_an_off_palette_color_refuses(self):
+        self.refuses(f"document.querySelector({json.dumps(RED_SPAN)}).setAttribute('style','color:#123456')",
+                     "styled span")
+
+    def test_a_font_color_used_as_a_highlight_refuses(self):
+        self.refuses(f"document.querySelector({json.dumps(HL_SPAN)}).setAttribute('style','background-color:#B6424C')",
+                     "styled span")
+
+    def test_another_declaration_refuses(self):
+        self.refuses(f"document.querySelector({json.dumps(RED_SPAN)})"
+                     ".setAttribute('style','color:#B6424C;font-weight:bold')", "styled span")
+
+    def test_a_recolor_class_without_its_variable_refuses(self):
+        self.refuses(f"document.querySelector({json.dumps(RED_SPAN)}).className='compose-text-dark-recolor'",
+                     "class on span")
+
+    def test_a_recolor_variable_without_its_class_refuses(self):
+        self.refuses(f"document.querySelector({json.dumps(HL_SPAN)})"
+                     ".setAttribute('style','background-color:#FDD472;--composeHighlightDarkBg:#72581e')", "styled span")
+
+    def test_a_recolor_variable_without_its_base_color_refuses(self):
+        self.refuses(f"const s=document.querySelector({json.dumps(HL_SPAN)});"
+                     "s.setAttribute('style','background-color:#FDD472;--composeTextDarkColor:#e7adb2');"
+                     "s.className='compose-text-dark-recolor'", "styled span")
+
+    def test_another_class_or_attribute_refuses(self):
+        self.refuses(f"document.querySelector({json.dumps(RED_SPAN)}).className='fixture-accent'", "class on span")
+
+    def test_another_attribute_refuses(self):
+        self.refuses(f"document.querySelector({json.dumps(RED_SPAN)}).setAttribute('title','x')", "styled span")
+
+    def test_another_palette_slot_refuses(self):
+        self.refuses(f"document.querySelector({json.dumps(RED_SPAN)}).setAttribute('style','color:#1E53A3')",
+                     "colors differ")
+
+    def test_a_palette_span_the_draft_lacks_refuses(self):
+        self.refuses("const p=ed.querySelector('p'), s=document.createElement('span');"
+                     "s.setAttribute('style','color:#2B9B62'); s.append(p.lastChild); p.append(s)", "colors differ")
+
+    def test_a_dropped_color_refuses(self):
+        self.refuses(f"const s=document.querySelector({json.dumps(RED_SPAN)}); s.replaceWith(...s.childNodes)",
+                     "colors differ")
+
+    def test_a_palette_color_on_a_paragraph_refuses(self):
+        self.refuses("ed.querySelector('p').setAttribute('style','color:#B6424C')", "styled p")
+
+    def test_a_palette_span_outside_the_editor_refuses(self):
+        self.refuses("ed.insertAdjacentHTML('afterend','<div><span style=\"color:#B6424C\">extra</span></div>')",
+                     "content outside the editor")
+
+
+class TextColorDroppedOnPasteAgainstFixtureDom(FixtureSendCase):
+    """Teams drops a pasted color it has no slot for: the stage says so instead of staging it uncolored."""
+    text = COLOR_TEXT
+    mentions = ()
+    before_stage = ("ed.addEventListener('paste',()=>setTimeout(()=>ed.querySelectorAll('span[style*=\"FDD472\" i]')"
+                    ".forEach(s=>s.replaceWith(...s.childNodes)),0))")
+    stage_refuses = True
+
+    def test_the_stage_refuses_and_names_the_runs_not_the_text(self):
+        err = self.stage_result.stderr
+        self.assertIn("Teams changed the draft's text color: staged 2 colored run(s), the compose box holds 1", err)
+        self.assertNotIn("ready", err)
+        self.assertNotIn("staging hosts", err)
+
+
+class TextColorStagedAsIsAgainstFixtureDom(FixtureSendCase):
+    """Control for the one above: the same fixture hook that leaves the spans alone stages fine."""
+    text = COLOR_TEXT
+    mentions = ()
+    before_stage = "ed.addEventListener('paste',()=>setTimeout(()=>ed.querySelectorAll('b').forEach(()=>0),0))"
+
+    def test_the_stage_passes_and_the_send_confirms(self):
+        self.assertEqual(self.stage_result.returncode, 0, self.stage_result.stderr)
+        self.assert_confirmed_send()
+
+
+class TextColorOnALinkAgainstFixtureDom(FixtureSendCase):
+    text = 'see <span style="color:teal">[the runbook](https://example.com/rb)</span>\n'
+    mentions = ()
+
+    def test_a_colored_link_sends(self):
+        self.assert_confirmed_send()
+
+    def test_a_palette_color_on_the_link_itself_refuses(self):
+        self.edit_fixture("ed.querySelector('a').setAttribute('style','color:#37797B')")
+        r = self.send(dry_run=True)
+        self.assertEqual((r["exit"], r["sent"]), (1, False), r)
+        self.assertIn("styled a", r["error"])
 
 
 if __name__ == "__main__":

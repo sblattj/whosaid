@@ -52,6 +52,7 @@ FAKE-CDP CONTRACT (ops this module adds; the stager's ops are documented in draf
                          data-track-thread-id
   compose_state {}       {text: compose innerText, links: [href of links not inside a mention],
                          mentions: [mention element texts, in order], markup: [[tag, text], ...],
+                         colors: [[slots, text], ...] as the stager's color_runs op (#283),
                          unexpected: [unstaged elements or styles]} or null without a compose box
   send_hit {x, y, tid}   bool, the element at x,y is (inside) a Send control in the compose footer whose
                          data-track-thread-id is tid
@@ -107,6 +108,7 @@ JS_COMPOSE_STATE = (
     _FOOT + f"const e=ED();if(!e)return null;const ms={json.dumps(ds.MENTION_SEL)}, tags={json.dumps(MARKUP_TAGS)};"
     + f"const chips={json.dumps(ds.CHIP_SEL)}, controls={json.dumps(ds.ATTACH_SEL + ',' + ds.SEND_GUARD)};"
     + f"const remove={json.dumps(ds.CHIP_REMOVE_SEL)}, sendSel={json.dumps(ds.SEND_GUARD)};"
+    + ds.JS_PALETTE
     + r"""
     const nodes=[...e.querySelectorAll('*')], ments=nodes.filter(n=>n.matches(ms));
     const neutral=new Set(['p','div','span','br','a']), markup=[], unexpected=[];
@@ -358,21 +360,22 @@ JS_COMPOSE_STATE = (
     }
     for(const n of [e,...nodes]){
       const tag=n.localName, style=getComputedStyle(n), mention=n.closest(ms);
+      const pspan=n===e?null:paletteSpan(n,ms);
       if((style.textDecorationLine+' '+style.textDecoration).includes('line-through')){
         unexpected.push('strikethrough');
       }
       const inline=(n.getAttribute('style')||'').trim();
       // Teams sets overflow:hidden on the editor itself; that one style, on that element, is chrome.
-      if(inline && !(n===e && inline.toLowerCase().replace(/\s+/g,'').replace(/;$/,'')==='overflow:hidden')){
+      if(inline && !pspan && !(n===e && inline.toLowerCase().replace(/\s+/g,'').replace(/;$/,'')==='overflow:hidden')){
         unexpected.push('styled '+tag);
       }
       if(n===e)continue;
       const codeLanguage=tag==='code' && n.parentElement.localName==='pre' &&
         n.classList.length===1 && /^language-.+$/.test(n.classList[0]);
-      if(!codeLanguage && [...n.classList].some(name=>!editorClass(n,name) && !(n===mention && name==='mention'))){
+      if(!codeLanguage && !pspan && [...n.classList].some(name=>!editorClass(n,name) && !(n===mention && name==='mention'))){
         unexpected.push('class on '+tag);
       }
-      if(!mention && neutral.has(tag) && tag!=='a'){
+      if(!mention && !pspan && neutral.has(tag) && tag!=='a'){
         const parentStyle=getComputedStyle(n.parentElement);
         if(['fontWeight','fontStyle','color'].some(
             key=>style[key] && parentStyle[key] && style[key]!==parentStyle[key])){
@@ -391,8 +394,9 @@ JS_COMPOSE_STATE = (
     }
     const leftover=outsideContent || ments.length>0 || nodes.some(n=>n.matches('a[href]') ||
       (!neutral.has(n.localName) && !Object.hasOwn(tags,n.localName)));
+    const colors=colorRuns(e,ms);
     return {text:e.innerText,rawText:e.textContent,links:nodes.filter(a=>a.matches('a[href]')&&!a.closest(ms))
-      .map(a=>a.getAttribute('href')),mentions:ments.map(n=>n.innerText),markup,unexpected,leftover};
+      .map(a=>a.getAttribute('href')),mentions:ments.map(n=>n.innerText),markup,colors,unexpected,leftover};
     """)
 # Your messages with Teams' message id: the body carries an element id content-<n>, n the post time in
 # epoch ms (the id the desktop cache stores as message_id). mid is n only when exactly one content-<n> in
@@ -898,7 +902,8 @@ def expected(m: dict, appr: dict) -> dict:
     h = ds.md_to_html(plain)
     links = [htmllib.unescape(x) for x in re.findall(r'<a href="([^"]*)"', h)]
     return {"text": "".join(mentions) + _html_text(h), "links": links, "mentions": mentions,
-            "pages": pages, "markdown": md, "markup": ComposeMarkup(h).elements}
+            "pages": pages, "markdown": md, "markup": ComposeMarkup(h).elements,
+            "colors": ds.html_color_runs(h)}
 
 
 def _short_hash(t: str) -> str:
@@ -914,6 +919,12 @@ def compare(want: dict, box: dict | None, chips: list[str] | None) -> list[str]:
         why.append("the compose box contains unexpected elements or formatting: " + ", ".join(box["unexpected"]))
     if [[tag, squash(text)] for tag, text in box["markup"]] != want["markup"]:
         why.append("the compose box formatting differs from the staged draft")
+    got_c, want_c = ds.color_runs(box.get("colors")), want.get("colors") or []
+    if got_c != want_c:
+        k = next((j for j in range(min(len(got_c), len(want_c))) if got_c[j] != want_c[j]),
+                 min(len(got_c), len(want_c)))
+        why.append(f"text colors differ: staged {len(want_c)} colored run(s), box {len(got_c)}, "
+                   f"first difference at run {k + 1}")
     # A refusal reaches logs, an outbox and relays, so it names the mismatch (counts, the first differing
     # position, short hashes of the whitespace-free text) and never the draft's text, links or mentioned people.
     if squash(box.get("text")) != squash(want["text"]):

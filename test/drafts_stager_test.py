@@ -2501,5 +2501,51 @@ class MakeVisibleTest(unittest.TestCase):
         self.assertEqual(self.go(["hidden"], False)[0], "raised")
 
 
+class TextColor(unittest.TestCase):
+    """#283: a draft's palette spans become Teams' canonical palette spans; anything else stays escaped."""
+
+    def test_names_hex_and_rgb_map_to_the_nearest_palette_slot(self):
+        self.assertEqual(ds.md_to_html('<span style="color:red">a</span>'),
+                         '<p><span style="color:#B6424C">a</span></p>')
+        for value, slot in (("#008000", "#2B9B62"), ("#ff0000", "#CD5937"),  # Lab: pure red is nearest the orange slot
+                            ("Red", "#B6424C"), ("rgb(30, 83, 163)", "#1E53A3"),
+                            ("#c4314b", "#B6424C"), ("#00f", "#1E53A3"), ("Maroon", "#A5397A")):
+            with self.subTest(value):
+                self.assertIn(f'style="color:{slot}"', ds.md_to_html(f'<span style="color:{value}">a</span>'))
+        self.assertIn('style="background-color:#FDD472"',
+                      ds.md_to_html("<span style='background-color: #ffeb3b'>a</span>"))
+        # plain names map to the slot they read as, per property: a yellow highlight is marigold
+        for prop, name, slot in (("background-color", "yellow", "#FDD472"), ("background-color", "red", "#DF9299"),
+                                 ("background-color", "purple", "#EBD3E1"), ("color", "purple", "#A5397A"),
+                                 ("color", "navy", "#1E53A3"), ("background-color", "light-teal", "#9DD9DB")):
+            with self.subTest(f"{prop} {name}"):
+                self.assertIn(f'style="{prop}:{slot}"', ds.md_to_html(f'<span style="{prop}:{name}">a</span>'))
+        self.assertIn('style="color:#1E53A3;background-color:#C7D4E8"',
+                      ds.md_to_html('<span style="color:blue; background-color:blue">a</span>'))
+
+    def test_inner_markdown_still_renders(self):
+        self.assertEqual(ds.md_to_html('x <span style="color:green">**b** [l](https://e.com)</span> y'),
+                         '<p>x <span style="color:#2B9B62"><b>b</b> <a href="https://e.com">l</a></span> y</p>')
+
+    def test_anything_else_stays_escaped(self):
+        for md in ('<span style="font-weight:bold">a</span>', '<span style="color:red" onclick="x">a</span>',
+                   '<span class="c" style="color:red">a</span>', '<span style="color:url(x)">a</span>',
+                   '<span style="color:red;color:blue">a</span>', '<span style="color:notacolor">a</span>',
+                   '<span style="color:black">a</span>', '<span style="color:lilac">a</span>',
+                   '<span style="color:red">a', '<span style="color:#808080">a</span>',
+                   '<span style="background-color:white">a</span>', '<span style="color:red"><span style="color:blue">a</span></span>',
+                   '<div style="color:red">a</div>'):
+            with self.subTest(md):
+                h = ds.md_to_html(md)
+                self.assertNotIn("<span", h)
+                self.assertNotIn("<div", h)
+                self.assertIn("&lt;", h)
+
+    def test_spans_in_code_stay_literal(self):
+        h = ds.md_to_html('`<span style="color:red">a</span>`\n\n```\n<span style="color:red">b</span>\n```')
+        self.assertNotIn("<span", h)
+        self.assertEqual(h.count("&lt;span"), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

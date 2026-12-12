@@ -11,6 +11,11 @@ P = {"max_words": 12, "max_paragraphs": 1, "greeting": r"(hi|hey)\s+\w+",
 
 
 class VoiceLint(unittest.TestCase):
+    def test_a_color_span_counts_as_its_words(self):
+        # #283: the span tags are not words of the message
+        r = V.lint('the <span style="color:red; background-color:marigold">staging hosts</span> are up', {"max_words": 5})
+        self.assertNotIn("max_words", r["hits"], r)
+
     def test_empty_profile_hits_nothing(self):
         r = V.lint("Hey Quill, shall I zorp the widget?\n\nCheers!", {})
         self.assertEqual(r["score"], 0)

@@ -1175,6 +1175,12 @@ class SentTrackingTest(DraftsBase):
         self.assertTrue(drafts.same_message(self.EDITED_DRAFT, self.EDITED_SENT.replace(
             "setup guide (https://example.com/docs/setup-guide.md)", "https://example.com/docs/setup-guide.md")))
 
+    def test_a_colored_draft_matches_its_plain_posted_text(self):
+        # #283: the chat shows a color span's text, never its tags
+        draft = 'the <span style="color:red">staging hosts</span> are <span style=\'background-color:#FDD472\'>ready</span>'
+        self.assertTrue(drafts.same_message(draft, "the staging hosts are ready"))
+        self.assertFalse(drafts.same_message(draft, "the prod hosts are down"))
+
     def test_a_different_message_in_the_same_chat_does_not_match(self):
         other = ("Alex, the release notes are up now: the guide covers installing from a fresh clone, the "
                  "video is short, and the approval prompts section moved to the end of the page")

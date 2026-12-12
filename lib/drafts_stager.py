@@ -118,6 +118,9 @@ so it stays valid JSON). A fake dispatches on NAME. Ops and their return values:
   chip_seen    {name}             LEGACY, unused: page-wide "name appears anywhere" (the old, unsound check)
   caret_end   {}                 null, puts the caret at the end of the draft
   final        {}                 {"len": int, "links": int}
+  color_runs   {}                 [[slots, text]] every text node of the compose box outside mentions, slots
+                                  "font/highlight" of its nearest palette spans ("/" uncolored); only run when
+                                  the draft has text color (#283)
 Wave 2 ops:
   root_chip_removers {}           [{x,y}] remove control of each attachment chip INSIDE the compose root
   root_chip_names {}              [str] one text per attachment chip inside the compose root (null: no root)
@@ -151,6 +154,7 @@ Wave 3 ops (--edit-sent):
   edit_len     {}                 int, trimmed text length of the one edit box (-1 when not exactly one)
   edit_select  {}                 null, selects the edit box contents with a range
   edit_paste   {html, plain}      {"len": int, "links": int} after a synthetic paste into the edit box
+  edit_color_runs {}              as color_runs, for the edit box (only when the draft has text color)
   edit_check   {}                 {"len": int, "links": int} of the edit box inside the message item (else the one
                                   edit box), re-read after a paste that read empty (#221); len -1 when none
 (caret_end also means: the compose box has focus with the caret at its end.)
@@ -171,6 +175,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+from html.parser import HTMLParser
 
 # Anchored to the URL's host: a Teams URL inside another page's path or query must not match.
 IS_TEAMS = re.compile(r"^https://teams\.(cloud\.)?microsoft(\.com)?(:\d+)?/", re.I)
@@ -308,9 +313,219 @@ async def nap(seconds: float) -> None:
     await asyncio.sleep(seconds * scale())
 
 
+# ---- Teams text color (#283) ------------------------------------------------------------
+# Teams' message palette (stored message HTML) and the compose picker's theme colors per slot, read from the
+# Teams web client's bundle. The paste filter turns a canonical color into the current theme's picker color,
+# so the send check accepts any of a slot's forms; the stager always pastes the canonical one.
+TEAMS_FONT_COLORS = {  # slot: (canonical, light theme, dark theme)
+    "red": ("#B6424C", "#C4314B", "#E7ADB2"), "orange": ("#CD5937", "#CD5937", "#DA846B"),
+    "yellow": ("#FDC030", "#FDC030", "#FEDF95"), "neon": ("#BDCB4C", "#BFD03C", "#E9F77C"),
+    "green": ("#2B9B62", "#2B9852", "#A1DABD"), "teal": ("#37797B", "#37797B", "#B5E3E3"),
+    "blue": ("#1E53A3", "#1E53A3", "#99B3D4"), "maroon": ("#A5397A", "#A5397A", "#CC87B1"),
+}
+TEAMS_HIGHLIGHT_COLORS = {  # slot: (canonical, light theme, dark theme, token name)
+    "cranberry": ("#DF9299", "#DF9299", "#883B42", "Cranberry"), "pumpkin": ("#F4A593", "#F4A593", "#9C4D3B", "Pumpkin"),
+    "marigold": ("#FDD472", "#FDD472", "#72581E", "Marigold"), "forest": ("#E5F18F", "#E5EF93", "#9EA84D", "Forest"),
+    "seafoam": ("#82CDA8", "#82CDA8", "#2B7550", "Seafoam"), "lightteal": ("#9DD9DB", "#9DD9DB", "#468183", "LightTeal"),
+    "blue": ("#C7D4E8", "#C7D4E8", "#1A50A1", "Blue"), "lilac": ("#EBD3E1", "#E8D3E1", "#522B42", "Lilac"),
+}
+_COLOR_NAME_SLOTS = {  # plain color names a draft might use, to the slot each reads as (a slot's own name wins)
+    "color": {"purple": "maroon", "violet": "maroon", "magenta": "maroon", "fuchsia": "maroon", "pink": "maroon",
+              "navy": "blue", "cyan": "teal", "aqua": "teal", "lime": "neon", "olive": "neon", "gold": "yellow",
+              "brown": "red", "salmon": "orange"},
+    "background-color": {"red": "cranberry", "pink": "cranberry", "maroon": "cranberry", "orange": "pumpkin",
+                         "salmon": "pumpkin", "brown": "pumpkin", "yellow": "marigold", "gold": "marigold",
+                         "lime": "forest", "olive": "forest", "green": "seafoam", "teal": "lightteal",
+                         "cyan": "lightteal", "aqua": "lightteal", "navy": "blue", "lavender": "blue",
+                         "purple": "lilac", "violet": "lilac", "magenta": "lilac", "fuchsia": "lilac"},
+}
+
+
+def _hex_of(value: str) -> str | None:
+    v = value.strip().lower()
+    if m := re.fullmatch(r"#([0-9a-f]{3})", v):
+        return "#" + "".join(c * 2 for c in m.group(1)).upper()
+    if re.fullmatch(r"#[0-9a-f]{6}", v):
+        return v.upper()
+    if m := re.fullmatch(r"rgb\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})\s*\)", v):
+        parts = [int(x) for x in m.groups()]
+        return "#" + "".join(f"{x:02X}" for x in parts) if all(x <= 255 for x in parts) else None
+    return None
+
+
+def _lab(hexv: str) -> tuple[float, float, float]:
+    def lin(c: float) -> float:
+        return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+    r, g, b = (lin(int(hexv[i:i + 2], 16) / 255) for i in (1, 3, 5))
+    x, y, z = ((0.4124 * r + 0.3576 * g + 0.1805 * b) / 0.95047, 0.2126 * r + 0.7152 * g + 0.0722 * b,
+               (0.0193 * r + 0.1192 * g + 0.9505 * b) / 1.08883)
+
+    def f(t: float) -> float:
+        return t ** (1 / 3) if t > 216 / 24389 else (24389 / 27 * t + 16) / 116
+    return 116 * f(y) - 16, 500 * (f(x) - f(y)), 200 * (f(y) - f(z))
+
+
+def teams_palette_slot(prop: str, value: str) -> str | None:
+    """The Teams palette slot a draft's color value maps to: a slot name or any known form of a slot maps
+    straight to it, a plain color name to the slot it reads as, another hex or rgb() to the nearest slot (CIE
+    Lab; pure #FF0000 sits nearer Teams' orange than its muted red, so a draft says red by name). None: not a
+    color we know, or a gray."""
+    table = TEAMS_FONT_COLORS if prop == "color" else TEAMS_HIGHLIGHT_COLORS
+    name = re.sub(r"[\s_-]", "", value.strip().lower())
+    if name in table:
+        return name
+    if name in _COLOR_NAME_SLOTS[prop]:
+        return _COLOR_NAME_SLOTS[prop][name]
+    hexv = _hex_of(value)
+    if not hexv:
+        return None
+    for slot, forms in table.items():
+        if hexv in forms[:3]:
+            return slot
+    lab = _lab(hexv)
+    if (lab[1] ** 2 + lab[2] ** 2) ** 0.5 < 8:
+        return None  # black, white, a gray: no palette slot is near it, so the span stays literal text
+    return min(table, key=lambda s: sum((a - b) ** 2 for a, b in zip(lab, _lab(table[s][0]))))
+
+
+# every form a palette slot takes in the compose box, lowercase hex (and highlight token) -> slot
+PALETTE_FORMS = {
+    "font": {h.lower(): slot for slot, forms in TEAMS_FONT_COLORS.items() for h in forms},
+    "hl": {h.lower(): slot for slot, forms in TEAMS_HIGHLIGHT_COLORS.items() for h in forms[:3]},
+    "tokens": {f"var(--colorpalette{forms[3].lower()}background2)": slot
+               for slot, forms in TEAMS_HIGHLIGHT_COLORS.items()},
+}
+# JS shared by the stager's color readback and the sender's compose check: paletteSpan(n, ms) is a span's
+# {font, hl} slots when it is a palette span in a form the compose editor shows, else null; colorRuns(e, ms)
+# lists e's text nodes outside mentions with their slots.
+JS_PALETTE = f"const palette={json.dumps(PALETTE_FORMS)};" + r"""
+    // a span holding one Teams palette color and/or highlight, in any form the compose editor shows
+    // it (canonical, light or dark theme color, a highlight token), with only the recolor variables and
+    // classes the editor pairs with them. Anything else on it, or off the palette, is not one.
+    const lookup=(table,key)=>key&&Object.hasOwn(table,key)?table[key]:null;
+    const hex=v=>{v=v.trim().toLowerCase();let m=/^#([0-9a-f]{3})$/.exec(v);
+      if(m)return '#'+[...m[1]].map(c=>c+c).join('');if(/^#[0-9a-f]{6}$/.test(v))return v;
+      m=/^rgb\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})\s*\)$/.exec(v);
+      return m&&m.slice(1).every(x=>+x<=255)?'#'+m.slice(1).map(x=>(+x).toString(16).padStart(2,'0')).join(''):null;};
+    const recolor={'--composeTextDarkColor':['color','compose-text-dark-recolor'],
+      '--composeTextContrastColor':['color','compose-text-contrast-recolor'],
+      '--composeHighlightDarkBg':['background-color','compose-highlight-dark-recolor'],
+      '--composeHighlightContrastBg':['background-color','compose-highlight-contrast-recolor']};
+    const paletteSpan=(n,ms)=>{
+      if(n.localName!=='span'||n.closest(ms)||[...n.attributes].some(a=>a.name!=='style'&&a.name!=='class'))return null;
+      const decls={};
+      for(const d of (n.getAttribute('style')||'').split(';')){
+        if(!d.trim())continue;
+        const i=d.indexOf(':');if(i<0)return null;
+        let prop=d.slice(0,i).trim();const value=d.slice(i+1).trim();
+        if(!prop.startsWith('--'))prop=prop.toLowerCase();
+        if(Object.hasOwn(decls,prop))return null;
+        decls[prop]=value;
+      }
+      const out={font:null,hl:null};
+      for(const [prop,value] of Object.entries(decls)){
+        if(prop==='color'){out.font=lookup(palette.font,hex(value));if(!out.font)return null;}
+        else if(prop==='background-color'){
+          out.hl=lookup(palette.hl,hex(value))||lookup(palette.tokens,value.replace(/\s+/g,'').toLowerCase());
+          if(!out.hl)return null;}
+        else if(!Object.hasOwn(recolor,prop)||!Object.hasOwn(decls,recolor[prop][0])||!hex(value))return null;
+      }
+      if(!out.font&&!out.hl)return null;
+      const classes=[...n.classList], paired=Object.keys(recolor).filter(v=>Object.hasOwn(decls,v)).map(v=>recolor[v][1]);
+      if(classes.length!==new Set(classes).size||classes.length!==paired.length||
+         paired.some(c=>!classes.includes(c)))return null;
+      return out;
+    };
+    // every text node outside mentions with the slots of its nearest palette spans ("font/highlight", "/" none)
+    const colorRuns=(e,ms)=>{
+      const out=[], walk=document.createTreeWalker(e,NodeFilter.SHOW_TEXT);
+      for(let t=walk.nextNode();t;t=walk.nextNode()){
+        if(t.parentElement.closest(ms))continue;
+        let font=null, hl=null;
+        for(let a=t.parentElement;a&&a!==e;a=a.parentElement){
+          const p=paletteSpan(a,ms);
+          if(p){font=font||p.font;hl=hl||p.hl;}
+        }
+        out.push([(font||'')+'/'+(hl||''),t.data]);
+      }
+      return out;
+    };
+    """
+
+_RUN_BLANK = re.compile("[\\s\u00a0\u200b\u200c\u200d\u2060\ufeff]+")
+
+
+def color_runs(pairs) -> list[list[str]]:
+    """Colored text runs from [slots, text] pairs: whitespace (and invisible characters) dropped, blank
+    text dropped, neighbors with the same slots joined, uncolored text only a break between runs."""
+    runs: list[list[str]] = []
+    for key, text in pairs or []:
+        text = _RUN_BLANK.sub("", text or "")
+        if not text:
+            continue
+        if runs and runs[-1][0] == key:
+            runs[-1][1] += text
+        else:
+            runs.append([key, text])
+    return [r for r in runs if r[0] != "/"]
+
+
+class _HtmlColors(HTMLParser):
+    def __init__(self, html: str):
+        super().__init__()
+        self.stack: list[tuple[str | None, str | None]] = []
+        self.pairs: list[list[str]] = []
+        self.feed(html)
+        self.close()
+
+    def handle_starttag(self, tag, attrs):
+        if tag != "span":
+            return
+        decl = dict(d.split(":", 1) for d in (dict(attrs).get("style") or "").split(";") if ":" in d)
+        self.stack.append((PALETTE_FORMS["font"].get((decl.get("color") or "").strip().lower()),
+                           PALETTE_FORMS["hl"].get((decl.get("background-color") or "").strip().lower())))
+
+    def handle_endtag(self, tag):
+        if tag == "span" and self.stack:
+            self.stack.pop()
+
+    def handle_data(self, data):
+        font = next((f for f, _ in reversed(self.stack) if f), None)
+        hl = next((h for _, h in reversed(self.stack) if h), None)
+        self.pairs.append([f"{font or ''}/{hl or ''}", data])
+
+
+def html_color_runs(html: str) -> list[list[str]]:
+    """The colored text runs of HTML the stager renders, as color_runs gives them for the compose box."""
+    return color_runs(_HtmlColors(html).pairs)
+
+
+_SPAN_OPEN = r"<span\s+style\s*=\s*(?:\"([^\"<>]*)\"|'([^'<>]*)')\s*>"
+_SPAN = re.compile(_SPAN_OPEN + r"((?:(?!</?span\b).)*?)</span>", re.I | re.S)
+
+
+def _palette_style(style: str) -> str | None:
+    """A draft span's style as Teams' canonical palette style, or None when it is anything but one color
+    and/or one highlight."""
+    found: dict[str, str] = {}
+    for decl in (d for d in style.split(";") if d.strip()):
+        prop, sep, value = decl.partition(":")
+        prop = prop.strip().lower()
+        if not sep or prop not in ("color", "background-color") or prop in found:
+            return None
+        slot = teams_palette_slot(prop, value)
+        if not slot:
+            return None
+        found[prop] = (TEAMS_FONT_COLORS if prop == "color" else TEAMS_HIGHLIGHT_COLORS)[slot][0]
+    if not found:
+        return None
+    return ";".join(f"{p}:{found[p]}" for p in ("color", "background-color") if p in found)
+
+
 # ---- markdown to HTML (stdlib only) ----------------------------------------------------
 
-def _inline(text: str) -> str:
+def _inline(text: str, colors: bool = True) -> str:
+    source = text
     spans: list[str] = []
 
     def stash(m: re.Match) -> str:
@@ -318,6 +533,24 @@ def _inline(text: str) -> str:
         return f"\x00{len(spans) - 1}\x00"
 
     text = re.sub(r"`([^`]+)`", stash, text)
+
+    # Palette spans (#283): only a span whose style is one Teams palette color and/or highlight, unnested.
+    # Its tags become tokens so the text inside still gets escaping, links and emphasis; with any other span
+    # tag on the line, every span on it stays literal text.
+    tags: list[str] = []
+
+    def color(m: re.Match) -> str:
+        style = _palette_style(m.group(1) if m.group(1) is not None else m.group(2))
+        if style is None:
+            return m.group(0)
+        tags.extend((f'<span style="{style}">', "</span>"))
+        return f"\x01{len(tags) - 2}\x01{m.group(3)}\x01{len(tags) - 1}\x01"
+
+    colored = _SPAN.sub(color, text) if colors else text
+    if tags and not re.search(r"</?span\b", colored, re.I):
+        text = colored
+    else:
+        tags = []
     text = htmllib.escape(text, quote=False)
 
     def link(m: re.Match) -> str:
@@ -333,7 +566,21 @@ def _inline(text: str) -> str:
     text = re.sub(r"\[([^\]]+)\]\(([^)\s]+)\)", link, text)
     text = re.sub(r"\*\*(?=\S)(.+?)(?<=\S)\*\*", r"<b>\1</b>", text)
     text = re.sub(r"(?<![\w*])\*(?=[^\s*])(.+?)(?<=[^\s*])\*(?![\w*])", r"<i>\1</i>", text)
+    if tags:
+        text = re.sub(r"\x01(\d+)\x01", lambda m: tags[int(m.group(1))], text)
+        if not _nests(text):  # a span across a link or emphasis edge: the spans stay literal text
+            return _inline(source, colors=False)
     return re.sub(r"\x00(\d+)\x00", lambda m: spans[int(m.group(1))], text)
+
+
+def _nests(fragment: str) -> bool:
+    stack: list[str] = []
+    for m in re.finditer(r"<(/?)(span|a|b|i)\b[^>]*>", fragment):
+        if not m.group(1):
+            stack.append(m.group(2))
+        elif not stack or stack.pop() != m.group(2):
+            return False
+    return not stack
 
 
 def md_to_html(md: str) -> str:
@@ -622,6 +869,7 @@ if(!m)return null;const r=m.getBoundingClientRect();return {x:r.x+r.width/2,y:r.
 JS_CARET = """const e=ED();e.focus();const r=document.createRange();r.selectNodeContents(e);r.collapse(false);
 const x=getSelection();x.removeAllRanges();x.addRange(r);return null"""
 JS_FINAL = "const e=ED();return {len:e.innerText.trim().length,links:e.querySelectorAll('a').length}"
+JS_COLOR_RUNS = JS_PALETTE + f"return colorRuns(ED(),{json.dumps(MENTION_SEL)})"
 JS_LEN = "return (ED()?.innerText||'').trim().length"
 _XY = "const xy=e=>{const r=e.getBoundingClientRect();return r.width?{x:r.x+r.width/2,y:r.y+r.height/2}:null};"
 _OPTS = ("const o=[...document.querySelectorAll(" + json.dumps(SUGGEST_SEL) + ")];"
@@ -733,6 +981,7 @@ JS_EDIT_PASTE = (_EDITS + "const e=IE();e.focus();const dt=new DataTransfer();dt
                  "dt.setData('text/plain',A.plain);e.dispatchEvent(new ClipboardEvent('paste',{clipboardData:dt,"
                  "bubbles:true,cancelable:true}));return {len:e.innerText.trim().length,links:e.querySelectorAll('a').length}")
 # Re-read after the paste (#221): looked up afresh each time (the app may re-render the editor).
+JS_EDIT_COLOR_RUNS = (_EDITS + JS_PALETTE + f"const e=IE();return e?colorRuns(e,{json.dumps(MENTION_SEL)}):[]")
 JS_EDIT_CHECK = (_EDITS + "const e=IE();return e?{len:e.innerText.trim().length,links:e.querySelectorAll('a').length}"
                  ":{len:-1,links:0}")
 
@@ -1821,6 +2070,7 @@ async def stage(a) -> dict:
             pasted = await c.ev(op("paste", JS_PASTE, html=html, plain=plain))
             if not pasted or not pasted.get("len"):
                 raise StagerError("paste left the compose box empty")
+            await check_colors(c, html)
 
             if a.attach:
                 step("attaching pages")
@@ -1856,6 +2106,22 @@ async def stage(a) -> dict:
             return out
         finally:
             c.reader.cancel()
+
+
+async def check_colors(c: CDP, html: str, edit: bool = False) -> None:
+    """A draft with text color (#283): the box must hold the same colored text runs, slot for slot. Teams
+    drops a pasted color it has no palette slot for in the current theme, and a person who presses Send in
+    Teams would post the message without it."""
+    want = html_color_runs(html)
+    if not want:
+        return
+    got = color_runs(await c.ev(op("edit_color_runs", JS_EDIT_COLOR_RUNS) if edit else op("color_runs", JS_COLOR_RUNS)))
+    if got != want:
+        k = next((j for j in range(min(len(got), len(want))) if got[j] != want[j]), min(len(got), len(want)))
+        box, then = ("edit box", "Esc cancels the edit") if edit else ("compose box", "clear it in Teams before staging again")
+        raise StagerError(f"Teams changed the draft's text color: staged {len(want)} colored run(s), the {box} "
+                          f"holds {len(got)}, first difference at run {k + 1}. The draft text is in the {box} "
+                          f"without it; {then}")
 
 
 def _norm_text(t: str) -> str:
@@ -1950,6 +2216,7 @@ async def edit_sent(c: CDP, a, title: str, html: str, plain: str) -> dict:
     if not res or (res.get("len") or 0) <= 0:
         raise StagerError("the edit box still looks empty after the paste; check the edit box in Teams: if the "
                           "new text is there, save it, if not, Esc cancels the edit")
+    await check_colors(c, html, edit=True)
     return {"sent": False, "saved": False, "edit": True, "chat": title, "chars": res["len"], "links": res["links"]}
 
 

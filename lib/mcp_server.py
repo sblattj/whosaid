@@ -3563,7 +3563,8 @@ _DESC_DRAFT_NEW = (
 )
 
 _DESC_DRAFT_WRITE = (
-    "Write parts of an outbox draft. text = the message (markdown), replaced whole. claims = "
+    "Write parts of an outbox draft. text = the message (markdown; Teams text color as "
+    "<span style=\"color:red\">..</span> or background-color, a palette name or hex), replaced whole. claims = "
     "[{key, text, kind: code|tech|people|status|said, verdict: confirmed|refuted|unverified, evidence, "
     "dropped}]; a said claim (who said/agreed/decided what) has evidence [{meeting, t, quote}] or "
     "[{message_id, quote}], real turns, never a summary. stakeholders = [{name, speaker, why, searched: [topics], found}], docs = [{url, "

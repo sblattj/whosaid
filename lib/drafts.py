@@ -1667,6 +1667,7 @@ CHAT_KIND = "teams-chat"
 def _plain(s: str) -> str:
     """Markdown or chat text to comparable plain text: link labels kept, markup and case dropped."""
     s = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", s or "")
+    s = re.sub(r"</?span\b[^>]*>", "", s, flags=re.I)  # a draft's color spans (#283) post as plain text
     s = re.sub(r"^\s*(?:[-+*]|\d+\.)\s+", "", s, flags=re.M)
     s = re.sub(r"[*_`>#~]", "", s)
     s = re.sub(r"\(\s*<?https?://[^\s)]*>?\s*\)", "", s)  # Teams renders [label](url) as "label (url)"
@@ -3159,10 +3160,11 @@ def readback_norm(text: str) -> str:
 
 
 def body_plain(markdown: str) -> str:
-    """A markdown body as the cache shows it once posted: [label](url) becomes label, the markers * _ `
+    """A markdown body as the cache shows it once posted: [label](url) becomes label, a color span its text, the markers * _ `
     and leading list, heading and quote markers go, case is kept, then readback_norm. (The cache renders a
     link as "label (url)"; posted() drops that " (url)" from the post side before comparing.)"""
     s = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", markdown or "")
+    s = re.sub(r"</?span\b[^>]*>", "", s, flags=re.I)  # a color span (#283) posts as its text
     s = re.sub(r"^[ \t]*(?:[-+*]|\d+\.|#{1,6}|>)[ \t]+", "", s, flags=re.M)
     s = re.sub(r"[*_`]", "", s)
     return readback_norm(s)

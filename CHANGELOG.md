@@ -6,6 +6,12 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Added
+- Teams text color and highlight in drafts (#283). A draft marks a span inline, `<span style="color:red">..</span>` or `background-color:`, with a palette name, a plain color name, a hex or `rgb()`. The stager pastes that slot's color from Teams' message palette (8 font colors, 8 highlights; a hex goes to the nearest slot); any other HTML, a gray, a nested span or one in code stays literal text. After the paste (and in `--edit-sent`) it reads the colors back and stops with exit 1 when Teams dropped or changed one, naming run counts, never the text. `drafts send` allows exactly those spans inside the editor: the slot's canonical, light-theme or dark-theme color, the editor's recolor classes only with their variables, and highlight tokens. The colored text runs in the box must match the draft's, slot for slot. An off-palette color, a font color as a highlight, any other style, attribute or class, color on a paragraph or link, a colored span the draft lacks or a dropped one, and colored content outside the editor still refuse.
+
+### Fixed
+- Matching a posted message to its draft (send confirm, `mark-sent --check`, posted detection) and the voice lint's word count ignore a draft's span tags, so a colored draft matches the plain text Teams shows (#283).
+
 ## [1.68.0] - 2026-12-11
 
 ### Added
