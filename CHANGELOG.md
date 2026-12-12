@@ -6,6 +6,11 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.67.2] - 2026-12-11
+
+### Fixed
+- `drafts new --new` (MCP `separate=true`) always makes a separate draft again (#279). Since 1.55.0 (#246), with `[drafts] always_merge` on (the default) it was ignored and the new message was folded into the open draft to the same recipient, even one already delivered by another sender, which then had to be closed by hand. A plain `new` still joins the open draft, `--supersedes` still makes a second one, a draft marked sent is never joined, and `always_merge` now only controls the word-limit skip on merged drafts. The `separate_ignored` result field is gone.
+
 ## [1.67.1] - 2026-12-11
 
 ### Fixed
