@@ -6,8 +6,10 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.67.3] - 2026-12-11
+
 ### Fixed
-- `drafts send` accepts inline code in a staged draft (#282). 1.67.1 refused it with "the compose box contains unexpected elements or formatting: class on code": the Teams desktop app puts `skipProofing` on every inline `<code>` in the compose box, and CKEditor puts `ck-code_selected` on the inline code span holding the caret (as it puts `ck-link_selected` on a link). Exactly those two classes are allowed, on inline `<code>` only; any other class, either one mixed with a foreign class, either one on another tag, or either one on a code block's `<code>` still refuses.
+- `drafts send` accepts inline code in a staged draft (#282). 1.67.2 and earlier refused it with "the compose box contains unexpected elements or formatting: class on code": the Teams desktop app puts `skipProofing` on every inline `<code>` in the compose box, and CKEditor puts `ck-code_selected` on the inline code span holding the caret (as it puts `ck-link_selected` on a link). Exactly those two classes are allowed, on inline `<code>` only; any other class, either one mixed with a foreign class, either one on another tag, or either one on a code block's `<code>` still refuses.
 
 ## [1.67.2] - 2026-12-11
 
