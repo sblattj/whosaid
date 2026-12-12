@@ -113,6 +113,14 @@ class FixtureSendCase(unittest.TestCase):
                               + edit + ";return true})()"})
         self.assertTrue(r["value"], r)
 
+    def check_unstaged_markup(self, edit, **send_options):
+        self.edit_fixture(edit)
+        r = self.send(**send_options)
+        self.assertEqual((r["exit"], r["sent"]), (1, False), r)
+        self.assertIn("unexpected elements or formatting", r["error"])
+        self.assertEqual(self.inputs(), [])
+        self.assertEqual(drafts.send_log(), [])
+
     def replace_editor_fragment(self, selector, sample):
         self.edit_fixture("const sample=document.createElement('template');"
                           f"sample.innerHTML={json.dumps(CKEDITOR[sample])};"
@@ -179,14 +187,6 @@ class SendAgainstFixtureDom(FixtureSendCase):
         r = self.send(dry_run=True)
         self.assertNotEqual(r.get("result"), "dry-run", r)
         self.assertEqual(self.inputs(), [])
-
-    def check_unstaged_markup(self, edit, **send_options):
-        self.edit_fixture(edit)
-        r = self.send(**send_options)
-        self.assertEqual((r["exit"], r["sent"]), (1, False), r)
-        self.assertIn("unexpected elements or formatting", r["error"])
-        self.assertEqual(self.inputs(), [])
-        self.assertEqual(drafts.send_log(), [])
 
     def test_pasted_image_refuses(self):
         self.check_unstaged_markup("ed.querySelector('p').appendChild(document.createElement('img'))")
@@ -255,7 +255,8 @@ class SendAgainstFixtureDom(FixtureSendCase):
         self.assertEqual(sum(p.get("type") == "mousePressed" for _, p in self.inputs()), 1)
 
     def test_ckeditor_classes_are_refused_on_other_tags(self):
-        for name in ("ck-list-bogus-paragraph", "ck-link_selected", "ck-placeholder"):
+        for name in ("ck-list-bogus-paragraph", "ck-link_selected", "ck-placeholder", "ck-code_selected",
+                     "skipProofing"):
             with self.subTest(name=name):
                 self.check_unstaged_markup(f"ed.querySelector('li').className={json.dumps(name)}")
 
@@ -567,6 +568,61 @@ class FencedCodeAgainstFixtureDom(FixtureSendCase):
                     self.edit_fixture("ed.querySelectorAll('pre,code').forEach(n=>n.removeAttribute('class'))")
         self.edit_fixture("ed.querySelector('pre code').className='language-plaintext'")
         self.assert_confirmed_send()
+
+
+class InlineCodeClassesAgainstFixtureDom(FixtureSendCase):
+    """The editor's own classes on inline code: Teams desktop puts skipProofing on every inline code span (read
+    from a live compose box, 2026-12), and CKEditor marks the one holding the caret with ck-code_selected (as it
+    marks a link with ck-link_selected). Only those, only on inline code, pass; anything else still refuses."""
+    text = "run `example`\n"
+    mentions = ()
+
+    def test_teams_desktop_skip_proofing_on_inline_code_sends(self):
+        self.edit_fixture("ed.querySelector('p code').className='skipProofing'")
+        self.assert_confirmed_send()
+
+    def test_ckeditor_selected_code_at_end_sends(self):
+        self.replace_editor_fragment("p", "code_at_end")
+        self.assert_confirmed_send()
+
+    def test_both_editor_classes_on_inline_code_send(self):
+        self.edit_fixture("ed.querySelector('p code').className='skipProofing ck-code_selected'")
+        self.assert_confirmed_send()
+
+    def test_other_classes_on_inline_code_still_refuse(self):
+        for name in ("fixture-highlight", "skipProofing fixture-highlight", "ck-code_selected fixture-highlight",
+                     "ck-link_selected", "skipproofing", "skipProofing-extra",
+                     "ck-code_selected ck-code_selected-extra"):
+            with self.subTest(name=name):
+                try:
+                    self.check_unstaged_markup(f"ed.querySelector('p code').className={json.dumps(name)}")
+                finally:
+                    self.edit_fixture("ed.querySelector('p code').removeAttribute('class')")
+
+    def test_code_classes_on_other_tags_refuse(self):
+        for name in ("skipProofing", "ck-code_selected"):
+            for edit in (f"ed.querySelector('p').className={json.dumps(name)}",
+                         f"const s=document.createElement('span');s.className={json.dumps(name)};"
+                         "ed.querySelector('p code').replaceWith(s);s.textContent='example'"):
+                with self.subTest(edit=edit):
+                    try:
+                        self.check_unstaged_markup(edit)
+                    finally:
+                        self.edit_fixture("ed.innerHTML='<p>run <code>example</code></p>'")
+                        self.assertEqual(self.send(dry_run=True).get("result"), "dry-run")
+
+
+class InlineCodeClassesInFencedBlockAgainstFixtureDom(FixtureSendCase):
+    text = "Example with a code block.\n\n```\nrun example\n```\n"
+    mentions = ()
+
+    def test_code_classes_inside_a_code_block_refuse(self):
+        for name in ("skipProofing", "ck-code_selected", "language-plaintext skipProofing"):
+            with self.subTest(name=name):
+                try:
+                    self.check_unstaged_markup(f"ed.querySelector('pre code').className={json.dumps(name)}")
+                finally:
+                    self.edit_fixture("ed.querySelector('pre code').removeAttribute('class')")
 
 
 class PostedMessageIdAgainstFixtureDom(FixtureSendCase):

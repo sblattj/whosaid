@@ -110,7 +110,14 @@ JS_COMPOSE_STATE = (
     + r"""
     const nodes=[...e.querySelectorAll('*')], ments=nodes.filter(n=>n.matches(ms));
     const neutral=new Set(['p','div','span','br','a']), markup=[], unexpected=[];
-    const editorClasses={span:'ck-list-bogus-paragraph',a:'ck-link_selected',p:'ck-placeholder'};
+    // The editor's own classes, each only on its tag. CKEditor's ck-link_selected and ck-code_selected mark the link
+    // or inline code holding the caret (a draft that ends in one is staged that way); Teams desktop puts
+    // skipProofing on every inline code span (read from a live compose box, 2026-12). Code gets them only outside
+    // a code block.
+    const editorClasses={span:['ck-list-bogus-paragraph'],a:['ck-link_selected'],p:['ck-placeholder'],
+      code:['ck-code_selected','skipProofing']};
+    const editorClass=(n,name)=>Object.hasOwn(editorClasses,n.localName) && editorClasses[n.localName].includes(name) &&
+      !(n.localName==='code' && n.closest('pre'));
     const htmlNamespace='http://www.w3.org/1999/xhtml', svgNamespace='http://www.w3.org/2000/svg';
     const footer=FOOT();
     const fields=['textbox','searchbox','combobox','listbox','checkbox','radio','slider','spinbutton','switch'];
@@ -362,7 +369,7 @@ JS_COMPOSE_STATE = (
       if(n===e)continue;
       const codeLanguage=tag==='code' && n.parentElement.localName==='pre' &&
         n.classList.length===1 && /^language-.+$/.test(n.classList[0]);
-      if(!codeLanguage && [...n.classList].some(name=>name!==editorClasses[tag] && !(n===mention && name==='mention'))){
+      if(!codeLanguage && [...n.classList].some(name=>!editorClass(n,name) && !(n===mention && name==='mention'))){
         unexpected.push('class on '+tag);
       }
       if(!mention && neutral.has(tag) && tag!=='a'){
