@@ -1011,6 +1011,113 @@ class TabsterDummyInFooterAgainstFixtureDom(LiveTeamsFooterAgainstFixtureDom):
         self.assertEqual(self.inputs(), [])
 
 
+# A picked @mention as the Teams compose editor holds it (#287, read-only probe of a live compose box on 1.70.2:
+# tags, class names and attribute names only): <readonly class="skipProofing" itemtype=".../Mention"
+# spellcheck="false"> holding one <mention aria-label mri type> per word of the name. The fixture's picker puts
+# a bare mention span; this rebuilds each into that shape (made-up ids). opts.space puts a space between the
+# words, opts.joiner a word joiner before the name.
+TEAMS_MENTIONS = r"""
+const teamsMentions=(opts={})=>{
+  [...ed.querySelectorAll('[itemtype*=Mention]')].forEach((m,k)=>{
+    const words=m.textContent.replace(/⁠/g,'').trim().split(/\s+/);
+    const r=document.createElement('readonly');
+    r.className='skipProofing';
+    r.setAttribute('itemtype','http://schema.skype.com/Mention');
+    r.setAttribute('spellcheck','false');
+    words.forEach((w,i)=>{
+      if(i&&opts.space)r.append(' ');
+      const p=document.createElement('mention');
+      p.setAttribute('aria-label',w);p.setAttribute('mri','8:orgid:fixture-'+k);p.setAttribute('type','person');
+      p.textContent=(i===0&&opts.joiner?'⁠':'')+w;
+      r.append(p);
+    });
+    m.replaceWith(r);
+  });
+};
+"""
+
+
+class TeamsMentionMarkupAgainstFixtureDom(FixtureSendCase):
+    """#287 (mention drafts): three picked @mentions in Teams' own compose markup send; anything else in a
+    readonly or mention element still refuses."""
+    mentions = ("Ana B", "Bo Chen")
+
+    def send(self, **kw):
+        return super().send(**{"expect_mentions": list(self.mentions), **kw})
+
+    def teams(self, extra="", **opts):
+        self.edit_fixture(TEAMS_MENTIONS + f"teamsMentions({json.dumps(opts)})")
+        self.assertEqual(self.f.ask({"eval": "document.querySelectorAll('#compose readonly > mention').length"})
+                         ["value"], 4)
+        if extra:
+            self.edit_fixture(extra)
+
+    def test_teams_mention_markup_passes_dry_run(self):
+        self.teams()
+        r = self.send(dry_run=True)
+        self.assertEqual(r.get("result"), "dry-run", r)
+        self.assertEqual(self.inputs(), [])
+
+    def test_teams_mention_markup_with_spaces_and_word_joiner_sends(self):
+        self.teams(space=True, joiner=True)
+        self.assert_confirmed_send()
+
+    def test_teams_mention_markup_sends(self):
+        self.teams()
+        self.assert_confirmed_send()
+
+    def test_mention_look_alikes_still_refuse(self):
+        first = "const r=ed.querySelector('readonly'), p=r.querySelector('mention');"
+        cases = {
+            "another class on readonly": (first + "r.className='skipProofing fixture-highlight'", "class on readonly"),
+            "a lone highlight class on readonly": (first + "r.className='fixture-highlight'", "class on readonly"),
+            "readonly not a mention": (first + "r.removeAttribute('itemtype')", "readonly"),
+            "readonly editable": (first + "r.setAttribute('contenteditable','true')", "readonly"),
+            "readonly with a title": (first + "r.setAttribute('title','Fixture')", "readonly"),
+            "readonly styled": (first + "r.setAttribute('style','color:red')", "styled readonly"),
+            "readonly holding text": (first + "r.append('Fixture extra')", "readonly"),
+            "readonly holding a span": (first + "r.append(document.createElement('span'))", "readonly"),
+            "readonly holding a readonly": (first + "r.append(r.cloneNode(true))", "readonly"),
+            "class on mention": (first + "p.className='skipProofing'", "class on mention"),
+            "mention with a link": (first + "p.setAttribute('href','https://example.com')", "mention"),
+            "mention styled": (first + "p.setAttribute('style','font-weight:bold')", "styled mention"),
+            "mention holding bold": (first + "const b=document.createElement('b');b.textContent='x';p.append(b)",
+                                     "mention"),
+            "mention outside a readonly": ("const p=document.createElement('mention');p.textContent='Fixture';"
+                                           "ed.querySelector('p').append(p)", "mention"),
+            "mention in a plain span": ("const s=document.createElement('span');s.className='skipProofing';"
+                                        "s.setAttribute('itemtype','http://schema.skype.com/Mention');"
+                                        "s.append(document.createElement('mention'));ed.querySelector('p').append(s)",
+                                        "class on span"),
+        }
+        for name, (edit, why) in cases.items():
+            with self.subTest(name):
+                fresh = TeamsMentionMarkupAgainstFixtureDom("run")
+                fresh.setUp()
+                try:
+                    fresh.teams(edit)
+                    r = fresh.send(dry_run=True)
+                    self.assertEqual((r["exit"], r["sent"]), (1, False), r)
+                    self.assertIn("unexpected elements or formatting", r["error"])
+                    self.assertIn(why, r["error"])
+                    self.assertNotIn("Fixture", r["error"])
+                    self.assertEqual(fresh.inputs(), [])
+                finally:
+                    fresh.tearDown()
+
+    def test_a_changed_mention_word_refuses(self):
+        self.teams("ed.querySelectorAll('readonly mention')[1].textContent='Bella'")
+        r = self.send(dry_run=True)
+        self.assertEqual((r["exit"], r["sent"]), (1, False), r)
+        self.assertIn("mentions differ", r["error"])
+
+    def test_a_dropped_mention_word_refuses(self):
+        self.teams("ed.querySelectorAll('readonly mention')[1].remove()")
+        r = self.send(dry_run=True)
+        self.assertEqual((r["exit"], r["sent"]), (1, False), r)
+        self.assertIn("mentions differ", r["error"])
+
+
 class IconWrappedFooterAgainstFixtureDom(FixtureSendCase):
     """Teams' current compose footer, both layouts: wrapped icons and the hint block are chrome, not draft."""
     layout = ICON_FOOTER
