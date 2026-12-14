@@ -21,6 +21,9 @@ when the user stages them.
     whosaid drafts posted --thread TID [--since ISO] [--body-file F [--mention NAME ...]] [--json]   read-only: your own posts in a thread
     whosaid drafts arrived (ID | --thread TID --since ISO --body-file F [--mention NAME]) [--mid MID] [--json]
                                                           read-only CDP: did the sent draft arrive (#280)
+    whosaid drafts delivered (ID | --thread TID --since ISO --body-file F [--mention NAME]) [--mid MID] [--wait S]
+                             [--interval S] [--no-browser] [--cdp-port N] [--json]
+                                                          read-only: did a send land? app cache, then CDP (#288)
     whosaid drafts send ID (--approved-by NAME --approval-words "..." --decision-id DID
                          --expect-hash H --expect-thread-id TID | --approval-file F [--snapshot])
                        [--dry-run] [--tab TARGET]
@@ -3204,13 +3207,14 @@ def _mention_keys(markdown: str, names: list[str]) -> set[str]:
 
 
 def posted(thread_id: str, since: str | None = None, body_file: str | os.PathLike | None = None,
-           data: dict | None = None, mentions: list[str] | None = None) -> dict:
+           data: dict | None = None, mentions: list[str] | None = None, body_text: str | None = None) -> dict:
     """The signed-in user's own recent posts in one thread, read from the offline Teams cache (data is a
     teams_cache.decode()-shaped dict, None reads the cache); with body_file, which of them are that body.
     mentions (#284): the names the stager typed first, in order; then a post matches the body as written or as
     the stager posts it, and only when every mention is in it. Never types or sends. exit: no body 0; with a
     body 0 one match, 1 none, 3 several; 2 on a usage error, a bad thread id or --since, an unreadable body
-    file, mentions without a body, or no cache (then "error" says why)."""
+    file, mentions without a body, or no cache (then "error" says why). body_text: the body itself instead of
+    body_file. The self-chat (48:notes) is read too (#288), which other cache readers hide."""
     out: dict = {"thread_id": thread_id, "since": since or None}
     names = [" ".join(n.split()) for n in mentions or [] if n and n.strip()]
     if names:
@@ -3219,7 +3223,7 @@ def posted(thread_id: str, since: str | None = None, body_file: str | os.PathLik
     def fail(msg: str) -> dict:
         return {**out, "error": msg, "exit": 2}
 
-    if names and body_file is None:
+    if names and body_file is None and body_text is None:
         return fail("--mention needs --body-file: a mention only changes how the body is matched")
 
     tid = (thread_id or "").strip()
@@ -3236,7 +3240,11 @@ def posted(thread_id: str, since: str | None = None, body_file: str | os.PathLik
             dt = dt.astimezone()
         floor = int(dt.timestamp() * 1000)
     body = bhash = None
-    if body_file is not None:
+    if body_text is not None:
+        md, raw = body_text, body_text.encode("utf-8")
+        body = body_plain(md)
+        bhash = hashlib.sha256(raw).hexdigest()
+    elif body_file is not None:
         try:
             raw = Path(body_file).read_bytes()
             md = raw.decode("utf-8")
@@ -3247,7 +3255,7 @@ def posted(thread_id: str, since: str | None = None, body_file: str | os.PathLik
     if data is None:
         import teams_cache
         try:
-            data = teams_cache.load()
+            data = teams_cache.load(notes=tid == teams_cache.NOTES_ID)
         except teams_cache.CacheError as exc:
             return fail(str(exc))
     rows = sorted((m for m in data.get("messages") or []
@@ -3256,7 +3264,7 @@ def posted(thread_id: str, since: str | None = None, body_file: str | os.PathLik
     out["self"] = {"name": (data.get("self") or {}).get("name")}
     out["posts"] = [{"mid": str(m.get("message_id")), "message_id": m.get("message_id"), "mine": True,
                      "epoch_ms": int(m["epoch_ms"]),
-                     "at": _iso_z(int(m["epoch_ms"])), "text": readback_norm(m.get("text") or "")} for m in rows]
+                     "server_ms": m.get("server_ms"), "at": _iso_z(int(m["epoch_ms"])), "text": readback_norm(m.get("text") or "")} for m in rows]
     if body is None:
         return {**out, "exit": 0}
     matched, near = [], []
@@ -3288,6 +3296,21 @@ def arrived_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--mid", help="the message id the send reported; the match must be it")
     p.add_argument("--tab", help="only this DevTools target id")
     p.add_argument("--cdp-port", type=int, default=None)
+    p.add_argument("--json", action="store_true", help="accepted; the output is always JSON")
+
+
+def delivered_args(p: argparse.ArgumentParser) -> None:
+    """`drafts delivered` arguments (lib/drafts_delivered.py, #288); here so other verbs never import the CDP code."""
+    p.add_argument("id", nargs="?", help="a draft id (thread, body, mentions and since come from it)")
+    p.add_argument("--thread", help="Teams thread id (19:...@thread.v2, or 48:notes for your own notes)")
+    p.add_argument("--since", help="ISO time of the send; only your messages at or after it count")
+    p.add_argument("--body-file", help="the markdown body that was sent")
+    p.add_argument("--mention", action="append", default=[], help="a name the stager typed as a mention first")
+    p.add_argument("--mid", help="the message id the send reported; the match must be it")
+    p.add_argument("--wait", type=float, default=60.0, help="seconds to keep polling (default 60)")
+    p.add_argument("--interval", type=float, default=3.0, help="seconds between polls (default 3)")
+    p.add_argument("--no-browser", action="store_true", help="read the app cache only")
+    p.add_argument("--cdp-port", type=int, default=None, help="only this DevTools port for the browser read")
     p.add_argument("--json", action="store_true", help="accepted; the output is always JSON")
 
 
@@ -4124,6 +4147,10 @@ def build_parser() -> argparse.ArgumentParser:
     a = sub.add_parser("arrived", help="read-only: did a sent draft arrive, read from the chat open on the Teams page "
                                        "over CDP (exit 0 arrived, 1 not found, 3 needs a person, 4 cannot tell)")
     arrived_args(a)
+    a = sub.add_parser("delivered", help="read-only: did a send land? waits up to --wait for the read-back from the "
+                                         "app cache (self-chat included), then the open Teams page over CDP; one "
+                                         "verdict with message id and server time (exit 0 verified, 3 unconfirmed)")
+    delivered_args(a)
     a = sub.add_parser("send", help="off unless WHOSAID_DRAFTS_SEND=1: press Send once on a staged draft, with an "
                                     "approval record (who, their words, a decision id); at most once per draft")
     a.add_argument("id")
@@ -4372,6 +4399,13 @@ def main(argv: list[str] | None = None) -> int:
             r = drafts_arrived.run_args(args)
             if r.get("error"):
                 print(f"arrived: {r['error']}", file=sys.stderr)
+            print(json.dumps(r))
+            return int(r["exit"])
+        elif c == "delivered":
+            import drafts_delivered
+            r = drafts_delivered.run_args(args)
+            if r.get("error"):
+                print(f"delivered: {r['error']}", file=sys.stderr)
             print(json.dumps(r))
             return int(r["exit"])
         elif c == "stage-file":

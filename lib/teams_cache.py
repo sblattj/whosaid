@@ -73,6 +73,7 @@ CACHE_VERSION = 2  # 2: messages carry edited_ms (#209)
 TEXT_TYPES = frozenset({"RichText/Html", "Text", "RichText", "RichText/Media_Card"})
 CHAT_KINDS = frozenset({"Chat", "Meeting"})
 CHANNEL_KINDS = frozenset({"Space", "Thread", "Topic"})
+NOTES_ID = "48:notes"  # the self-chat
 SKIP_IDS = ("48:notes", "48:notifications", "48:calllogs", "48:mentions", "48:drafts")
 MENTION = "http://schema.skype.com/Mention"
 REPLY = "http://schema.skype.com/Reply"
@@ -405,10 +406,12 @@ def _edit_ms(props: dict) -> int | None:
     return None
 
 
-def decode(raw: dict, channels: bool = False) -> dict:
+def decode(raw: dict, channels: bool = False, notes: bool = False) -> dict:
     """{self, chats, messages} from read_store() output. Pure: tests feed it plain dicts.
 
-    messages: {chat_id, author, author_mri, self, epoch_ms, message_id, text, edited, edited_ms,
+    notes keeps the self-chat (48:notes), which is skipped otherwise.
+    messages: {chat_id, author, author_mri, self, epoch_ms, server_ms (server arrival, else the id), message_id,
+              text, edited, edited_ms,
               images (inline image refs {source_id, url, alt}, only when the message has some)}
     chats:    {id: {id, kind, topic, members: [names], name (left-rail guess), last_ms}}
     """
@@ -436,7 +439,7 @@ def decode(raw: dict, channels: bool = False) -> dict:
             if prev is None or str(m.get("version") or "") >= str(prev.get("version") or ""):
                 msgs[key] = m
     # self: the author of notes-to-self, else whoever writes in the most conversations
-    notes = [m.get("creator") for (cid, _), m in msgs.items() if cid == "48:notes" and m.get("creator")]
+    note_authors = [m.get("creator") for (cid, _), m in msgs.items() if cid == "48:notes" and m.get("creator")]
     presence: dict[str, set] = {}
     for (cid, _), m in msgs.items():
         kind = (convs.get(cid) or {}).get("type")
@@ -448,17 +451,18 @@ def decode(raw: dict, channels: bool = False) -> dict:
                 for k in presence:
                     if _oid(k) == o:
                         presence[k].add("pair:" + cid)
-    self_mri = notes[0] if notes else (max(presence, key=lambda k: len(presence[k])) if presence else "")
+    self_mri = note_authors[0] if note_authors else (max(presence, key=lambda k: len(presence[k])) if presence else "")
     me = {"mri": self_mri, "name": names.get(self_mri, "")}
 
     chats: dict[str, dict] = {}
     out = []
     for (cid, mid), m in msgs.items():
-        if cid.startswith(SKIP_IDS):
+        self_chat = notes and cid == NOTES_ID  # notes-to-self, only for a read-back of a send there (#288)
+        if cid.startswith(SKIP_IDS) and not self_chat:
             continue
         conv = convs.get(cid) or {}
         kind = conv.get("type") or ("Chat" if cid.endswith("@unq.gbl.spaces") else "")
-        if kind and kind not in kinds:
+        if kind and kind not in kinds and not self_chat:
             continue
         if (m.get("messageType") or "") not in TEXT_TYPES:
             continue
@@ -472,10 +476,14 @@ def decode(raw: dict, channels: bool = False) -> dict:
             ms = int(float(_first(m.get("originalArrivalTime"), m.get("clientArrivalTime"), mid) or 0))
         except (TypeError, ValueError):
             continue
+        try:  # the server's clock only: its arrival time, else the id it assigned (epoch ms); never the client's
+            server_ms = int(float(_first(m.get("originalArrivalTime"), mid) or 0)) or None
+        except (TypeError, ValueError):
+            server_ms = None
         creator = m.get("creator") or ""
         author = names.get(creator) or _first(m.get("imDisplayName"), m.get("fromDisplayNameInToken")) or "Unknown"
         out.append({"chat_id": cid, "author": author, "author_mri": creator, "self": bool(creator) and creator == self_mri,
-                    "epoch_ms": ms, "message_id": mid, "text": text,
+                    "epoch_ms": ms, "server_ms": server_ms, "message_id": mid, "text": text,
                     "edited": bool(props.get("edittime") or props.get("editedTime")),
                     "edited_ms": _edit_ms(props), **({"images": images} if images else {})})
         c = chats.setdefault(cid, {"id": cid, "kind": kind or "Chat",
@@ -583,12 +591,13 @@ def _cache_file() -> Path:
     return Path(base) / "teams-live.json"
 
 
-def load(path=None, channels: bool = False, use_cache: bool = True) -> dict:
-    """decode(read_store()) with a cache keyed on the store's fingerprint."""
+def load(path=None, channels: bool = False, use_cache: bool = True, notes: bool = False) -> dict:
+    """decode(read_store()) with a cache keyed on the store's fingerprint. notes keeps the self-chat (48:notes),
+    which every other reader hides; only a read-back of a send there asks for it (#288)."""
     d = cache_dir(path)
     if not _leveldb(d).is_dir():
         raise CacheError(f"{_missing(d)} (set WHOSAID_TEAMS_CACHE)")
-    fp = fingerprint(d) + (":channels" if channels else "") + ":rosters1:account1:images1"  # bump when decode()'s output grows
+    fp = fingerprint(d) + (":channels" if channels else "") + (":notes" if notes else "") + ":rosters1:account1:images1:server1"  # bump when decode()'s output grows
     cf = _cache_file()
     if use_cache:
         try:
@@ -600,7 +609,7 @@ def load(path=None, channels: bool = False, use_cache: bool = True) -> dict:
             pass
     t0 = time.time()
     raw = read_store(d)
-    data = decode(raw, channels=channels)
+    data = decode(raw, channels=channels, notes=notes)
     data["account"] = raw.get("account")  # the signed-in account these messages were read for
     data["chats"] = {k: v for k, v in data["chats"].items()}
     data["read_seconds"] = round(time.time() - t0, 1)

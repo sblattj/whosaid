@@ -201,3 +201,54 @@ written. The MCP tool `whosaid_draft_arrived` takes the same arguments.
 For a fleet outbox, `adapter.posted` can point at it as is, with exit 4 read as "the chat couldn't be
 checked": `["whosaid", "drafts", "arrived", "--thread", "{thread}", "--since", "{since}", "--body-file",
 "{body_file}", "--json"]`.
+
+## Did the send land? (`drafts delivered`)
+
+One verdict for an outbox that records sends: waits for the read-back and says whether the message landed,
+with its message id and server time (#288). Run it right after `drafts send`.
+
+```
+whosaid drafts delivered DRAFT_ID [--wait SECONDS] [--interval SECONDS] [--no-browser] [--cdp-port N] [--json]
+whosaid drafts delivered --thread THREAD_ID --since ISO --body-file FILE [--mention NAME ...] [--mid MID] [--wait SECONDS] ...
+```
+
+Each poll (every `--interval`, default 3 s, until `--wait`, default 60 s) reads the Teams desktop app's
+offline cache first (the `posted` match, your self-chat `48:notes` included), then, if the cache did not
+confirm it, the chat as rendered on a Teams page that is already open (the `arrived` reader): the Teams app's
+DevTools port, then the browser's (`WHOSAID_CDP_PORT`, else the port in `CDP_BASE`, else 9222). The first
+confirmed read wins; the cache syncs lazily, so a send often shows up on a later poll. `--no-browser`
+reads the cache only; `--cdp-port` reads only that port.
+
+It is read-only end to end: no typing, clicking, navigation, activation or scrolling. A chat that is not
+open on any Teams page cannot be confirmed from the browser, which stays `cannot_tell`.
+
+Only `posted` and `delivered` read the self-chat: `teams live`, ingest and the draft audit still hide it.
+
+Output (the last stdout line):
+
+```json
+{"verified": true, "message_id": "1765740000000", "server_time": "2026-12-14T20:00:00Z", "source": "app",
+ "reason": null, "thread_id": "48:notes", "since": "2026-12-14T19:59:58Z", "waited_seconds": 3.1,
+ "attempts": 2, "app": {"exit": 0, "match": {}, "posts": []}, "browser": null, "exit": 0}
+```
+
+- `verified`: exactly one of your own posts at or after `since` is the body, with a real id (and it is
+  `--mid`, when given).
+- `message_id`: the Teams message id; `server_time`: ISO UTC on the server's clock (its arrival time,
+  else the id it assigned, which is epoch ms), never the client's; `source`: `app` or `browser`. All three
+  are null unless verified.
+- `reason`: null when verified, else `not_found` (a source read the chat and the post is not there),
+  `several` (two or more copies), `no_id` (a match with no message id), `mid_mismatch`, `cannot_tell`
+  (no cache and no open page could be read) or `usage`.
+- `app` and `browser`: the last `posted` and `arrived` result from each source, as evidence (`browser`
+  is null when the cache confirmed it first).
+
+| exit | means |
+|---|---|
+| 0 | verified |
+| 3 | unconfirmed: `reason` says why (`several`, `no_id` and `mid_mismatch` stop at once; the others wait out `--wait`) |
+| 2 | usage: a draft id and `--thread`, neither, a bad thread id, `--since` or body file, an unknown draft |
+
+`--since` is required with `--thread`. With a draft id the thread, body, mentions, `since` and expected
+mid come from the draft, which is never written. The MCP tool `whosaid_draft_delivered` takes the same
+arguments (`wait`, `interval`, `browser`).

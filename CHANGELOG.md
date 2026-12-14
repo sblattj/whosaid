@@ -6,6 +6,12 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Added
+- `drafts delivered` (and the MCP tool `whosaid_draft_delivered`) confirms a send landed (#288). It polls until `--wait` (default 60 s): the Teams app's offline cache first, then the chat as rendered on an already open Teams page over the read-only CDP reader of `drafts arrived` (the app's DevTools port, then the browser's). It returns one JSON verdict: `verified`, `message_id`, `server_time` (the server's arrival time, never the client clock), `source` (`app` or `browser`), or a `reason` (`not_found`, `several`, `no_id`, `mid_mismatch`, `cannot_tell`, `usage`). Exit 0 verified, 3 unconfirmed, 2 usage. Read-only end to end.
+
+### Fixed
+- `drafts posted --thread 48:notes` can now find a send to your own notes chat (#288). The cache decoder dropped the self-chat with the other `48:` system threads; it now keeps it only when asked (`decode(notes=True)`, `load(notes=True)`), so `teams live`, ingest and the draft audit still hide notes-to-self. The cached decode's key includes the flag. Cached messages also carry `server_ms`.
+
 ## [1.70.3] - 2026-12-14
 
 ### Fixed
