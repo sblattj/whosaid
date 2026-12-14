@@ -139,8 +139,10 @@ same text.
 `text` is the plain text Teams stores, normalized: U+2060, U+200B to U+200D and U+FEFF removed, U+00A0
 turned into a space, whitespace runs collapsed, trimmed, case kept. A link reads `label (url)`.
 
-With `--body-file`, the Markdown body gets the same treatment (a link becomes its label, emphasis and
-list markers go) and each post gains `matches: true|false`. The ` (url)` after a link label is ignored
+With `--body-file`, the Markdown body gets the same treatment, as the stager's own renderer pastes it (a
+link becomes its label; `**bold**`, `*italic*`, code marks and list markers go; a literal `_` or `*`, as in
+`fleet_outbox.py` or `ls *.py`, stays, #286). The body exactly as written (a plain-text paste) also counts,
+and each post gains `matches: true|false`. The ` (url)` after a link label is ignored
 for the compare. `match` is `{bodyHash, matched: [mid], count, near: [{message_id, ratio}]}`. A near
 miss (ratio 0.85 or more) is listed and never counts. Mentions read `@Name` in the cache, so the body
 needs the same `@Name`.
