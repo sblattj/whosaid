@@ -202,7 +202,11 @@ async def read_chat(port: int, tid: str, want_tab: str | None) -> dict:
     try:
         from websockets.asyncio.client import connect
     except ImportError:  # older websockets
-        from websockets import connect
+        try:
+            from websockets import connect
+        except ImportError:  # a whosaid dependency since #289; an env without it gets an answer, not a traceback
+            raise ArrivedError("drafts arrived needs the websockets package (pip install 'websockets>=12')",
+                               EXIT_CANNOT_TELL)
     async with connect(ws_url, max_size=None, ping_interval=None) as wsock:
         c = ReadOnlyCDP(wsock)
         try:
@@ -339,6 +343,9 @@ def arrived(draft_id: str | None = None, thread: str | None = None, since: str |
         res = "cannot_tell" if exc.code == EXIT_CANNOT_TELL else "error"
         return {**out, "result": res, "exit": exc.code, "error": str(exc), "posts": [],
                 "match": {"matched": [], "count": 0, "near": [], "unidentified": 0}}
+    except OSError as exc:  # the DevTools socket refused or dropped: the browser went away after /json/version
+        return {**out, "result": "cannot_tell", "exit": EXIT_CANNOT_TELL, "error": f"DevTools socket: {exc}",
+                "posts": [], "match": {"matched": [], "count": 0, "near": [], "unidentified": 0}}
     except ds.StagerError as exc:
         return {**out, "result": "cannot_tell", "exit": EXIT_CANNOT_TELL, "error": f"reading the page: {exc}",
                 "posts": [], "match": {"matched": [], "count": 0, "near": [], "unidentified": 0}}

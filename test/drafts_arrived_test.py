@@ -386,5 +386,98 @@ class ReadOnlyRail(unittest.TestCase):
         asyncio.run(go())
 
 
+class WithoutWebsockets(unittest.TestCase):
+    """#289: the git launcher runs lib/drafts.py on plain python3, which may lack websockets."""
+
+    def test_arrived_reruns_itself_under_uv_with_websockets(self):
+        calls = []
+
+        def execvp(file, args):
+            calls.append((file, args))
+            raise SystemExit(0)
+
+        argv = ["arrived", "--thread", TID, "--since", "2026-01-01T00:00:00Z", "--cdp-port", "9"]
+        with patch("importlib.util.find_spec", return_value=None), \
+                patch("shutil.which", return_value="/usr/bin/uv"), patch("os.execvp", execvp):
+            with self.assertRaises(SystemExit):
+                drafts.main(argv)
+        self.assertEqual(calls, [("uv", ["uv", "run", "--quiet", "--with", "websockets>=12", "python",
+                                         str(ROOT / "lib" / "drafts_arrived.py"), *argv[1:]])])
+
+    def test_delivered_reruns_itself_under_uv_unless_app_cache_only(self):
+        calls = []
+
+        def execvp(file, args):
+            calls.append((file, args))
+            raise SystemExit(0)
+
+        argv = ["delivered", "--thread", TID, "--since", "2026-01-01T00:00:00Z", "--wait", "0"]
+        with patch("importlib.util.find_spec", return_value=None), \
+                patch("shutil.which", return_value="/usr/bin/uv"), patch("os.execvp", execvp):
+            with self.assertRaises(SystemExit):
+                drafts.main(argv)
+            self.assertEqual(calls, [("uv", ["uv", "run", "--quiet", "--with", "websockets>=12", "python",
+                                             str(ROOT / "lib" / "drafts_delivered.py"), *argv[1:]])])
+            calls.clear()
+            with patch("drafts_delivered.run_args", return_value={"exit": 1}), patch("sys.stdout"):
+                self.assertEqual(drafts.main([*argv, "--no-browser"]), 1)
+        self.assertEqual(calls, [])  # app cache only: no CDP, so no re-exec
+
+    def test_arrived_runs_in_process_when_websockets_is_there(self):
+        with tempfile.TemporaryDirectory() as d:
+            body = Path(d) / "body.md"
+            body.write_text("hi\n")
+            with patch("os.execvp", side_effect=AssertionError("re-exec with websockets present")), \
+                    patch("sys.stdout"), patch("sys.stderr"):
+                code = drafts.main(["arrived", "--thread", TID, "--since", "2026-01-01T00:00:00Z",
+                                    "--body-file", str(body), "--cdp-port", "9"])
+        self.assertEqual(code, 4)  # no browser on port 9: cannot tell, answered in-process
+
+    def test_a_refused_devtools_socket_is_cannot_tell(self):
+        srv = self._version_server()
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                body = Path(d) / "body.md"
+                body.write_text("hi\n")
+                r = subprocess.run([sys.executable, DRAFTS_PY, "arrived", "--thread", TID, "--since",
+                                    "2026-01-01T00:00:00Z", "--body-file", str(body),
+                                    "--cdp-port", str(srv.server_address[1])], capture_output=True, text=True)
+        finally:
+            srv.shutdown()
+        self.assertNotIn("Traceback", r.stderr)
+        out = json.loads(r.stdout)
+        self.assertEqual((out["exit"], out["result"]), (4, "cannot_tell"))
+        self.assertIn("DevTools socket", out["error"])
+
+    @staticmethod
+    def _version_server():
+        class Version(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                b = json.dumps({"webSocketDebuggerUrl": "ws://127.0.0.1:9/devtools/browser/x"}).encode()
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b)
+
+            def log_message(self, *a):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), Version)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return srv
+
+    def test_no_websockets_and_no_uv_is_an_answer_not_a_traceback(self):
+        import drafts_arrived
+
+        srv = self._version_server()
+        try:
+            with patch.dict(sys.modules, {"websockets": None, "websockets.asyncio": None,
+                                          "websockets.asyncio.client": None}):
+                with self.assertRaises(drafts_arrived.ArrivedError) as cm:
+                    asyncio.run(drafts_arrived.read_chat(srv.server_address[1], TID, None))
+        finally:
+            srv.shutdown()
+        self.assertIn("websockets", str(cm.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -98,6 +98,7 @@ from __future__ import annotations
 import argparse
 import difflib
 import hashlib
+import importlib.util
 import html as htmllib
 import json
 import os
@@ -3314,6 +3315,20 @@ def delivered_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--json", action="store_true", help="accepted; the output is always JSON")
 
 
+def under_uv_with_websockets(module: str, rest: list[str]) -> list[str]:
+    """argv that runs lib/MODULE.py REST under uv with websockets, for an interpreter without it (#289)."""
+    return ["uv", "run", "--quiet", "--with", "websockets>=12", "python",
+            str(Path(__file__).resolve().parent / f"{module}.py"), *rest]
+
+
+def reexec_without_websockets(module: str, verb: str, argv: list[str]) -> None:
+    """The git launcher runs this file on plain python3. stage and send already run their CDP child under uv;
+    arrived and delivered read CDP in-process, so without websockets they re-run themselves there (#289).
+    Returns when websockets is importable or uv is missing (the verb then answers cannot-tell)."""
+    if importlib.util.find_spec("websockets") is None and shutil.which("uv"):
+        os.execvp("uv", under_uv_with_websockets(module, argv[argv.index(verb) + 1:]))
+
+
 def read_stage_file(path: str | os.PathLike) -> dict:
     """A stage file from an outbox outside this store: {id, destination, threadId, body_file,
     attachments: [absolute paths of the original files], mentions: [names]}, optionally app ("teams") and
@@ -4395,6 +4410,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(r))
             return int(r["exit"])
         elif c == "arrived":
+            reexec_without_websockets("drafts_arrived", "arrived", argv)
             import drafts_arrived
             r = drafts_arrived.run_args(args)
             if r.get("error"):
@@ -4402,6 +4418,8 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(r))
             return int(r["exit"])
         elif c == "delivered":
+            if not args.no_browser:
+                reexec_without_websockets("drafts_delivered", "delivered", argv)
             import drafts_delivered
             r = drafts_delivered.run_args(args)
             if r.get("error"):

@@ -36,6 +36,8 @@ dependencies = [
   "mcp>=2,<3",
   "numpy>=1.26",
   "sherpa-onnx==1.13.8",
+  # drafts arrived reads the Teams page over CDP in-process (#289); record_browser's sync client needs >= 12
+  "websockets>=12",
 ]
 
 [project.optional-dependencies]
