@@ -135,6 +135,65 @@ class PostedTest(PostedBase):
         self.assertEqual((r["exit"], r["error"]), (2, "no Teams cache here"))
 
 
+def pill(name: str) -> str:
+    return '<span itemtype="http://schema.skype.com/Mention">\u2060' + name + '</span>'
+
+
+class PostedMentionTest(PostedBase):
+    """--mention (#284): the stager types each mention first, then the body without its @Name literal."""
+    MD = "ping @Bob Builder about [the plan](https://example.test/plan)\n"
+    STAGED = "<p>" + pill("Bob Builder") + ' ping about <a href="https://example.test/plan">the plan</a></p>'
+
+    def only(self, *posts):
+        data = make_data([(THREAD, T0 + 10 + i, ME, html) for i, html in enumerate(posts)])
+        data["messages"] = [m for m in data["messages"] if m["message_id"] != str(T0 + 1)]
+        return data
+
+    def test_stager_form_matches_only_with_the_mention(self):
+        self.body.write_text(self.MD, encoding="utf-8")
+        data = self.only(self.STAGED)
+        r = drafts.posted(THREAD, body_file=self.body, data=data)
+        self.assertEqual((r["exit"], "mentions" in r), (1, False), r)  # unchanged without --mention
+        r = drafts.posted(THREAD, body_file=self.body, data=data, mentions=["Bob Builder"])
+        self.assertEqual((r["exit"], r["match"]["matched"], r["mentions"]), (0, [str(T0 + 10)], ["Bob Builder"]), r)
+
+    def test_post_missing_the_mention_never_matches(self):
+        self.body.write_text(self.MD, encoding="utf-8")
+        bare = '<p>ping about <a href="https://example.test/plan">the plan</a></p>'
+        typed = '<p>Bob Builder ping about <a href="https://example.test/plan">the plan</a></p>'  # no pill, no @
+        for html in (bare, typed):
+            r = drafts.posted(THREAD, body_file=self.body, data=self.only(html), mentions=["Bob Builder"])
+            self.assertEqual((r["exit"], r["match"]["matched"]), (1, []), (html, r))
+
+    def test_body_as_written_still_matches_with_the_mention(self):
+        r = drafts.posted(THREAD, body_file=self.body, data=make_data(), mentions=["Bob Builder"])
+        self.assertEqual((r["exit"], r["match"]["matched"]), (0, [str(T0 + 1)]), r)
+
+    def test_body_without_literal_and_two_mentions_in_order(self):
+        self.body.write_text("please look at the plan\n", encoding="utf-8")
+        both = "<p>" + pill("Bob Builder") + " " + pill("Cy Dee") + " please look at the plan</p>"
+        one = "<p>" + pill("Bob Builder") + " please look at the plan</p>"
+        r = drafts.posted(THREAD, body_file=self.body, data=self.only(both), mentions=["Bob Builder", "Cy Dee"])
+        self.assertEqual((r["exit"], r["match"]["matched"]), (0, [str(T0 + 10)]), r)
+        r = drafts.posted(THREAD, body_file=self.body, data=self.only(one), mentions=["Bob Builder", "Cy Dee"])
+        self.assertEqual(r["exit"], 1, r)  # Cy Dee's mention is missing
+        plain = "<p>please look at the plan</p>"
+        r = drafts.posted(THREAD, body_file=self.body, data=self.only(plain), mentions=["Bob Builder"])
+        self.assertEqual(r["exit"], 1, r)
+
+    def test_a_pill_split_per_word_still_counts(self):
+        self.body.write_text(self.MD, encoding="utf-8")
+        split = ("<p>" + pill("Bob") + " " + pill("Builder") +
+                 ' ping about <a href="https://example.test/plan">the plan</a></p>')
+        r = drafts.posted(THREAD, body_file=self.body, data=self.only(split), mentions=["Bob  Builder", " "])
+        self.assertEqual((r["exit"], r["mentions"]), (0, ["Bob Builder"]), r)
+
+    def test_mention_needs_a_body_file(self):
+        r = drafts.posted(THREAD, data=make_data(), mentions=["Bob Builder"])
+        self.assertEqual(r["exit"], 2, r)
+        self.assertIn("--body-file", r["error"])
+
+
 class PostedCliTest(PostedBase):
     def run_main(self, *argv, data=None, err=None):
         out, e = io.StringIO(), io.StringIO()
@@ -155,6 +214,17 @@ class PostedCliTest(PostedBase):
         code, out, stderr = self.run_main("--thread", THREAD, err=tc.CacheError("no cache"))
         self.assertEqual((code, out["exit"], out["error"]), (2, 2, "no cache"))
         self.assertIn("posted: no cache", stderr)
+
+    def test_cli_mention_repeats_in_order(self):
+        self.body.write_text("please look at the plan\n", encoding="utf-8")
+        html = "<p>" + pill("Bob Builder") + " " + pill("Cy Dee") + " please look at the plan</p>"
+        data = make_data([(THREAD, T0 + 10, ME, html)])
+        code, out, _ = self.run_main("--thread", THREAD, "--body-file", str(self.body), "--mention", "Bob Builder",
+                                     "--mention", "Cy Dee", data=data)
+        self.assertEqual((code, out["match"]["matched"], out["mentions"]), (0, [str(T0 + 10)], ["Bob Builder", "Cy Dee"]))
+        code, out, _ = self.run_main("--thread", THREAD, "--body-file", str(self.body), "--mention", "Cy Dee",
+                                     "--mention", "Bob Builder", data=data)
+        self.assertEqual(code, 1, out)  # the stager types them in the order given
 
 
 if __name__ == "__main__":

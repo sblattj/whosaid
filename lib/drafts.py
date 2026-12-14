@@ -18,7 +18,7 @@ when the user stages them.
     whosaid drafts stale-check [WS] [ID] [--json]         new statements since each draft was verified
     whosaid drafts stage ID|--all [--dry-run] [--tab TARGET] [--ws WS] [--force]
     whosaid drafts stage-file FILE [--dry-run] [--replace] [--tab TARGET]
-    whosaid drafts posted --thread TID [--since ISO] [--body-file F] [--json]   read-only: your own posts in a thread
+    whosaid drafts posted --thread TID [--since ISO] [--body-file F [--mention NAME ...]] [--json]   read-only: your own posts in a thread
     whosaid drafts arrived (ID | --thread TID --since ISO --body-file F [--mention NAME]) [--mid MID] [--json]
                                                           read-only CDP: did the sent draft arrive (#280)
     whosaid drafts send ID (--approved-by NAME --approval-words "..." --decision-id DID
@@ -3179,16 +3179,42 @@ def _iso_z(ms: int) -> str:
     return datetime.fromtimestamp(ms / 1000, timezone.utc).isoformat()[:19] + "Z"
 
 
+_AT_WORD = re.compile(r"(^|\s)@(?=\w)")
+
+
+def _mention_present(post: str, name: str) -> bool:
+    """A mention of name is in a cached post: @First Last, or one pill per word (@First @Last)."""
+    words = name.split()
+    return bool(re.search(r"(?<!\w)@" + r"\s+@?".join(map(re.escape, words)) + r"(?!\w)", post))
+
+
+def _mention_keys(markdown: str, names: list[str]) -> set[str]:
+    """The forms a body sent with these mentions can take, @ dropped from word starts: as written, and as the
+    stager posts it (each mention typed first, then the body without its @Name literals)."""
+    import drafts_stager
+    plain = body_plain(drafts_stager.strip_mention_literals(markdown, names))
+    return {k for k in (_AT_WORD.sub(r"\1", body_plain(markdown)), _AT_WORD.sub(r"\1", " ".join(names) + " " + plain))
+            if k}
+
+
 def posted(thread_id: str, since: str | None = None, body_file: str | os.PathLike | None = None,
-           data: dict | None = None) -> dict:
+           data: dict | None = None, mentions: list[str] | None = None) -> dict:
     """The signed-in user's own recent posts in one thread, read from the offline Teams cache (data is a
     teams_cache.decode()-shaped dict, None reads the cache); with body_file, which of them are that body.
-    Never types or sends. exit: no body 0; with a body 0 one match, 1 none, 3 several; 2 on a usage error,
-    a bad thread id or --since, an unreadable body file, or no cache (then "error" says why)."""
+    mentions (#284): the names the stager typed first, in order; then a post matches the body as written or as
+    the stager posts it, and only when every mention is in it. Never types or sends. exit: no body 0; with a
+    body 0 one match, 1 none, 3 several; 2 on a usage error, a bad thread id or --since, an unreadable body
+    file, mentions without a body, or no cache (then "error" says why)."""
     out: dict = {"thread_id": thread_id, "since": since or None}
+    names = [" ".join(n.split()) for n in mentions or [] if n and n.strip()]
+    if names:
+        out["mentions"] = names
 
     def fail(msg: str) -> dict:
         return {**out, "error": msg, "exit": 2}
+
+    if names and body_file is None:
+        return fail("--mention needs --body-file: a mention only changes how the body is matched")
 
     tid = (thread_id or "").strip()
     if not STAGE_FILE_THREAD.match(tid):
@@ -3207,7 +3233,8 @@ def posted(thread_id: str, since: str | None = None, body_file: str | os.PathLik
     if body_file is not None:
         try:
             raw = Path(body_file).read_bytes()
-            body = body_plain(raw.decode("utf-8"))
+            md = raw.decode("utf-8")
+            body = body_plain(md)
         except (OSError, ValueError) as exc:
             return fail(f"body file unreadable: {type(exc).__name__}")
         bhash = hashlib.sha256(raw).hexdigest()
@@ -3227,9 +3254,13 @@ def posted(thread_id: str, since: str | None = None, body_file: str | os.PathLik
     if body is None:
         return {**out, "exit": 0}
     matched, near = [], []
+    keys = _mention_keys(md, names) if names else None
     for m, p in zip(rows, out["posts"]):
         key = _post_key(m.get("text") or "")
-        p["matches"] = key == body
+        if keys is None:
+            p["matches"] = key == body
+        else:
+            p["matches"] = _AT_WORD.sub(r"\1", key) in keys and all(_mention_present(key, n) for n in names)
         if p["matches"]:
             matched.append(p["message_id"])
         else:
@@ -4080,6 +4111,8 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--thread", required=True, help="Teams thread id (19:...@thread.v2)")
     a.add_argument("--since", help="only posts at or after this ISO time")
     a.add_argument("--body-file", help="a markdown body to match against the posts")
+    a.add_argument("--mention", action="append", default=[],
+                   help="a name the stager typed as a mention first (repeat, in order); a post matches only with it")
     a.add_argument("--json", action="store_true", help="accepted; the output is always JSON")
     a = sub.add_parser("arrived", help="read-only: did a sent draft arrive, read from the chat open on the Teams page "
                                        "over CDP (exit 0 arrived, 1 not found, 3 needs a person, 4 cannot tell)")
@@ -4322,7 +4355,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(r))
             return int(r["exit"])
         elif c == "posted":
-            r = posted(args.thread, args.since, args.body_file)
+            r = posted(args.thread, args.since, args.body_file, mentions=args.mention)
             if r.get("error"):
                 print(f"posted: {r['error']}", file=sys.stderr)
             print(json.dumps(r))

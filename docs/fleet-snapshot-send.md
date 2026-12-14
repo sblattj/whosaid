@@ -128,7 +128,7 @@ A read-only check from the Teams desktop app's offline cache. It opens no browse
 sends.
 
 ```
-whosaid drafts posted --thread THREAD_ID [--since ISO] [--body-file FILE] [--json]
+whosaid drafts posted --thread THREAD_ID [--since ISO] [--body-file FILE [--mention NAME ...]] [--json]
 ```
 
 It prints one JSON object: `{thread_id, since, self: {name}, posts: [...], match?, exit, error?}`.
@@ -145,8 +145,15 @@ for the compare. `match` is `{bodyHash, matched: [mid], count, near: [{message_i
 miss (ratio 0.85 or more) is listed and never counts. Mentions read `@Name` in the cache, so the body
 needs the same `@Name`.
 
+`--mention NAME` (repeat it, in the order the stager typed them, the same names as the stage file's
+`mentions`, #284) is for a post staged with picker mentions. The stager types each mention first and drops
+the body's `@Name` literal, so the post reads `@Name rest of the body`. With `--mention`, a post matches the
+body as written or that stager form, and only when every mention is in it (`@First Last`, or one pill per
+word, `@First @Last`); a post without the mention never matches. The output gains `mentions: [names]`.
+`--mention` needs `--body-file` (exit 2 without it). Without `--mention` nothing changes.
+
 Exit codes: without `--body-file`, 0. With it: 0 for exactly one match, 1 for none, 3 for two or more.
-2 for a usage error, a bad thread id, an unreadable body file or a missing cache.
+2 for a usage error (`--mention` without `--body-file` too), a bad thread id, an unreadable body file or a missing cache.
 
 ## Did it arrive? (`drafts arrived`)
 

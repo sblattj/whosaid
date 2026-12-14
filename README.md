@@ -573,8 +573,9 @@ whosaid drafts html                             # review page of every open draf
   `whosaid drafts stage-file FILE` (JSON `{id, destination, threadId, body_file, attachments, mentions}`;
   stages only) and sends with `whosaid drafts send ID --snapshot --approval-file RECEIPT`, which reads the
   outbox's snapshot receipt, checks the body and attachment hashes again before the press, and never
-  touches `~/.drafts`. `whosaid drafts posted --thread T [--since ISO] [--body-file F]` checks, read-only
-  from the Teams cache, whether your own post with that body is in the chat. The contract and the
+  touches `~/.drafts`. `whosaid drafts posted --thread T [--since ISO] [--body-file F [--mention NAME ...]]` checks, read-only
+  from the Teams cache, whether your own post with that body is in the chat (`--mention` for a post
+  staged with picker mentions, which the stager types first, #284). The contract and the
   output are in [docs/fleet-snapshot-send.md](docs/fleet-snapshot-send.md). `whosaid drafts arrived --thread T --since ISO --body-file F`
   (or `arrived ID`) answers the same question from the chat open on the Teams page, over read-only CDP:
   exit 0 arrived with the message id, 1 not found, 3 check the chat, 4 cannot tell (#280).
