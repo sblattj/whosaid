@@ -1936,7 +1936,7 @@ Add it to your MCP client config:
 
 ### Tool listing (`WHOSAID_TOOL_PROFILE`)
 
-whosaid registers 49 tools, and their full `tools/list` is about 83 KB (~21k tokens), which a host
+whosaid registers 50 tools, and their full `tools/list` is about 85 KB (~21k tokens), which a host
 that loads tools eagerly pays before doing anything. So by default (issue #222, the same gateway
 shape as cdp-toolkit 3.0) `tools/list` carries only 7: two meta-tools first, then the five tools
 most sessions reduce to.

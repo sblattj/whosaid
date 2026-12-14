@@ -108,6 +108,7 @@ def main() -> None:
         "whosaid_draft_sent_check",
         "whosaid_draft_audit",
         "whosaid_draft_arrived",
+        "whosaid_draft_delivered",
         "whosaid_draft_sweep",
         "whosaid_draft_stage",
         "whosaid_draft_send",
