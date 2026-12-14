@@ -6,6 +6,8 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.70.0] - 2026-12-13
+
 ### Added
 - `drafts posted --mention NAME` (repeat, in order, the stage file's `mentions`) settles a post staged with picker @mentions straight from the Teams cache (#284). The stager types each mention first and drops the body's `@Name`, so the post never matched the body before and only `drafts arrived` could confirm it, with the chat open. With `--mention`, a post matches the body as written or as the stager posts it, and only when every mention is in it (`@First Last`, or one pill per word); a post missing a mention never matches. The output gains `mentions`. `--mention` needs `--body-file`. Without it nothing changes.
 
