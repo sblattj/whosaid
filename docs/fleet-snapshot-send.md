@@ -141,7 +141,7 @@ turned into a space, whitespace runs collapsed, trimmed, case kept. A link reads
 
 With `--body-file`, the Markdown body gets the same treatment, as the stager's own renderer pastes it (a
 link becomes its label; `**bold**`, `*italic*`, code marks and list markers go; a literal `_` or `*`, as in
-`fleet_outbox.py` or `ls *.py`, stays, #286). The body exactly as written (a plain-text paste) also counts,
+`fleet_outbox.py` or `ls *.py`, stays, #286; an escaped `\*` or `\_` is that literal character, #290). The body exactly as written (a plain-text paste) also counts,
 and each post gains `matches: true|false`. The ` (url)` after a link label is ignored
 for the compare. `match` is `{bodyHash, matched: [mid], count, near: [{message_id, ratio}]}`. A near
 miss (ratio 0.85 or more) is listed and never counts. Mentions read `@Name` in the cache, so the body

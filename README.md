@@ -444,7 +444,7 @@ whosaid drafts html                             # review page of every open draf
 ```
 
 - **Text color.** `draft.md` takes `**bold**`, `*italic*`, `` `code` ``, fenced code, links, lists and
-  headings, plus Teams' text color and highlight as an inline span:
+  headings (a backslash before punctuation, as in `src/\*\*`, pastes that character literally, #290), plus Teams' text color and highlight as an inline span:
   `<span style="color:red">down</span>`, `<span style="background-color:marigold">ready</span>`, or both
   in one style. A value is a palette name (font: red, orange, yellow, neon, green, teal, blue, maroon;
   highlight: cranberry, pumpkin, marigold, forest, seafoam, lightteal, blue, lilac), a plain color name
