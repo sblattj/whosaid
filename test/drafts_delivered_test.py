@@ -191,6 +191,17 @@ class Delivered(Base):
         self.assertIn("no Teams cache", r["app"]["error"])
         f.read_only(self)
 
+    def test_a_browser_reader_that_breaks_is_an_unread_source(self):
+        """A missing websockets package (or any reader error) must not crash the verdict: unread, with the error."""
+        import drafts_delivered
+        boom = ModuleNotFoundError("No module named 'websockets'")
+        with patch.object(drafts_delivered.darr, "arrived", side_effect=boom):
+            r = self.delivered(raw_store(), wait=1)  # the cache was read and has no copy
+            self.assertEqual((r["verified"], r["reason"], r["exit"]), (False, "not_found", 3), r)
+            self.assertIn("websockets", r["browser"]["error"])
+            r = self.delivered(raw_store(), raw_store((NOTES, T0 + 5_000, ME, POSTED_HTML)), wait=3)
+            self.assertEqual((r["verified"], r["source"], r["exit"]), (True, "app", 0), r)  # the cache still confirms later
+
     def test_a_group_chat_works_the_same(self):
         r = self.delivered(raw_store((GROUP, T0 + 5_000, ME, POSTED_HTML), (NOTES, T0 - 500_000, ME, "<p>old</p>")),
                            thread=GROUP)  # a note-to-self is how the decoder knows who you are
@@ -221,6 +232,21 @@ class Cli(Base):
                          (3, False, "cannot_tell", None, None))
         for k in ("server_time", "thread_id", "since", "waited_seconds", "attempts", "app", "browser"):
             self.assertIn(k, r)
+
+    def test_no_websockets_package_is_still_a_verdict(self):
+        shadow = self.root / "shadow" / "websockets"
+        shadow.mkdir(parents=True)
+        (shadow / "__init__.py").write_text("raise ModuleNotFoundError(\"No module named 'websockets'\")\n")
+        f = self.fake(page(tid=NOTES, own=[(OWN_TEXT, T0 + 7_000)]))  # a live DevTools port, so the reader gets as far as the import
+        p = subprocess.run([sys.executable, DRAFTS_PY, "delivered", "--thread", NOTES, "--since", SINCE,
+                            "--body-file", str(self.body), "--wait", "0", "--cdp-port", str(f.port), "--json"],
+                           capture_output=True, text=True, timeout=60,
+                           env={**os.environ, "WHOSAID_TEAMS_CACHE": str(self.root / "nowhere"),
+                                "PYTHONPATH": str(shadow.parent)})
+        self.assertNotIn("Traceback", p.stderr)
+        r = json.loads([x for x in p.stdout.splitlines() if x.strip()][-1])
+        self.assertEqual((p.returncode, r["verified"], r["reason"]), (3, False, "cannot_tell"))
+        self.assertIn("websockets", r["browser"]["error"])
 
     def test_draft_id(self):
         did = drafts.new("Ann Example", "notes-test")["id"]
