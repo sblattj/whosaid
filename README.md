@@ -669,8 +669,8 @@ whosaid drafts html                             # review page of every open draf
   and never opens a tab; with no chat window it exits 1 "Teams app is up but no chat window found".
   In browser mode it takes the first Teams page, else opens one, as before.
 - **Diffing the Teams web and desktop compose boxes.** The stager drives both, and their compose
-  footers differ (the desktop app's collapsed compose names its controls `sendMessageCommands-*`,
-  Teams web `newMessageCommands-*`; the app adds a notice box). `whosaid teams compose-dom capture
+  footers differ (an older desktop app build named its collapsed compose controls `sendMessageCommands-*`,
+  Teams web `newMessageCommands-*`, which the app uses too since 2026-12; the app adds a notice box). `whosaid teams compose-dom capture
   [--port N] [--target T] [--out F]` reads one open compose footer, read-only: one page socket that
   sends only `Runtime.evaluate`, nothing typed, clicked or focused, and it never opens a chat (with
   none open it exits 1). Port: `--port`, else `WHOSAID_TEAMS_CDP_PORT`, else 9333 (the app); pass
@@ -681,10 +681,15 @@ whosaid drafts html                             # review page of every open draf
   `CHIP_REMOVE_SEL`, `MENTION_SEL`, `PREVIEW_REMOVE_SEL`) matches in it, computed in the page.
   `whosaid teams compose-dom diff WEB.json DESKTOP.json [--expect PAIR] [--json]` lists each
   selector that matches differently on the two sides and the `data-tid`s only one side has. It exits 1
-  when the editor, Attach or Send is not exactly one control on a side, or with `--expect expanded|collapsed`
-  when the diff moved from `test/fixtures/compose-dom-diff/baseline.json`. `test/compose_dom_diff_test.py`
+  when the editor, Attach or Send is not exactly one control on a side (a match that only wraps another,
+  like the toolbar labelled "Send" around the Send button, is not counted; #285), or with
+  `--expect expanded|collapsed|collapsed-live` when the diff moved from
+  `test/fixtures/compose-dom-diff/baseline.json`. A bare skeleton (an older probe with no matches) or a
+  capture from before 1.70.1 is matched in jsdom with today's selectors first (needs bun and the DOM
+  tests' jsdom; without them it exits 2). `test/compose_dom_diff_test.py`
   runs the same check offline on committed skeletons (Teams web from a peer box, the app from
-  `test/fixtures/teams-desktop-compose/footers.json`), so a selector edit or a new capture that changes
+  `test/fixtures/teams-desktop-compose/footers.json` and a live capture,
+  `test/fixtures/compose-dom-diff/desktop-live-collapsed.json`), so a selector edit or a new capture that changes
   either side fails with the selector that moved.
 - **The call's live transcript panel as a source (#242).** With live transcription on in a Teams
   call in the desktop app (started by `whosaid teams launch`), `whosaid teams transcript-live --jsonl`

@@ -14,7 +14,10 @@ nothing) plus what each stager selector matches in it, computed in the page with
 diff compares a Teams web capture with a desktop one, selector by selector (EDITOR_SEL, ATTACH_SEL,
 SEND_GUARD, CHIP_SEL...: the constants in drafts_stager.py, never copies). A selector that matches
 different controls on the two sides is listed; the editor, the Attach button and the Send button must
-match exactly one control on each side (parity), whatever their data-tid. --expect PAIR also compares the
+match exactly one control on each side (parity), whatever their data-tid; a match that only wraps another
+match (Teams' Send toolbar, aria-label "Send", around the Send button) is not counted. A bare skeleton (an
+older structure probe with no matches) or a capture from before whosaid 1.70.1 is matched in jsdom with
+today's selectors first (needs bun and the DOM tests' jsdom). --expect PAIR also compares the
 diff with that pair's expected diff in test/fixtures/compose-dom-diff/baseline.json, so a compose change
 on either side (or a selector edit) shows up as a difference from the baseline.
 Exit 0 = clean, 1 = parity problem or a difference from the baseline, 2 = bad usage, 6 = port or page down.
@@ -60,19 +63,22 @@ def selectors_hash(sels: dict[str, str]) -> str:
     return hashlib.sha256(json.dumps(sels, sort_keys=True).encode()).hexdigest()[:12]
 
 
-# What a selector matches, as signatures: the data-tid, else tag plus role. The root counts too.
+# What a selector matches, as signatures: the data-tid, else tag plus role. The root counts too. outer: the
+# matches that hold another match of the same selector (Teams wraps the Send button in a toolbar whose
+# aria-label is also "Send"); parity counts only the innermost controls.
 MATCH_FN = r"""((root,sels,suffix)=>{
 const tid=n=>{let t=n.getAttribute('data-tid');if(!t)return null;
   for(const p of suffix){if(t.startsWith(p)&&t!==p+'close')return p+'*';}
   return /^[A-Za-z0-9_-]{1,60}$/.test(t)?t:'?';};
 const sig=n=>{const t=tid(n);const r=n.getAttribute('role');
   return t||(n.localName+(r&&/^[a-z ]{1,40}$/.test(r)?'[role='+r+']':''));};
-const out={};
+const out={},outer={};
 for(const [k,s] of Object.entries(sels)){
   const m=[...(root.matches(s)?[root]:[]),...root.querySelectorAll(s)];
   out[k]=m.map(sig).sort();
+  outer[k]=m.filter(n=>m.some(o=>o!==n&&n.contains(o))).map(sig).sort();
 }
-return out;})"""
+return {matches:out,outer};})"""
 
 # The skeleton walk: whosaid's structure probe (#276/#278), plus the allowed aria-labels; empty flags omitted.
 WALK_FN = r"""((f,e,labelOk,suffix)=>{
@@ -108,7 +114,7 @@ def capture_js(sels: dict[str, str] | None = None) -> str:
             "if(!f)return {footer:false,editor:!!e};"
             f"return {{footer:true,footerTid:f.getAttribute('data-tid'),editorInFooter:!!(e&&f.contains(e)),"
             f"tree:{WALK_FN}(f,e,{json.dumps(label_ok)},{json.dumps(list(TID_SUFFIX))}),"
-            f"matches:{MATCH_FN}(f,{json.dumps(sels)},{json.dumps(list(TID_SUFFIX))})}};"
+            f"...{MATCH_FN}(f,{json.dumps(sels)},{json.dumps(list(TID_SUFFIX))})}};"
             "})()")
 
 
@@ -141,7 +147,8 @@ def to_html(n: dict) -> str:
 
 
 def match_in_dom_js(tree: dict, sels: dict[str, str] | None = None) -> str:
-    """For a DOM with no Teams: render the skeleton into the body and run the selectors on it."""
+    """For a DOM with no Teams: render the skeleton into the body and run the selectors on it.
+    The value is {"matches": {name: [signatures]}, "outer": {name: [signatures of matches holding another]}}."""
     return (f"(()=>{{document.body.innerHTML={json.dumps(to_html(tree))};"
             f"return {MATCH_FN}(document.body.firstElementChild,{json.dumps(sels or selectors())},"
             f"{json.dumps(list(TID_SUFFIX))});}})()")
@@ -157,8 +164,17 @@ def tids(n: dict, out: set | None = None) -> set:
     return out
 
 
+def innermost(cap: dict, k: str) -> list[str]:
+    """The matches of selector k that hold no other match of it: the controls themselves, not a wrapper."""
+    m = list(cap["matches"].get(k, []))
+    for o in cap.get("outer", {}).get(k, []):
+        m.remove(o)
+    return m
+
+
 def diff(web: dict, desktop: dict) -> dict:
-    """web and desktop: {"tree", "matches"}. Selectors that match differently, parity, data-tids on one side."""
+    """web and desktop: {"tree", "matches", "outer"}. Selectors that match differently, parity, data-tids on one side.
+    Parity counts the innermost matches: a wrapper around the one Send button (same aria-label) is not a second Send."""
     sel, parity = {}, []
     names = sorted(set(web["matches"]) | set(desktop["matches"]))
     for k in names:
@@ -166,7 +182,8 @@ def diff(web: dict, desktop: dict) -> dict:
         if a != b:
             sel[k] = {"web": a, "desktop": b}
         if k in SINGLE:
-            for side, m in (("web", a), ("desktop", b)):
+            for side, cap in (("web", web), ("desktop", desktop)):
+                m = innermost(cap, k)
                 if len(m) != 1:
                     parity.append(f"{k}: {len(m)} matches on {side} ({', '.join(m) or 'none'}), need 1")
     tw, td = tids(web["tree"]), tids(desktop["tree"])
@@ -191,6 +208,37 @@ def check(d: dict, expect: dict | None = None) -> list[str]:
         if a - b:
             out.append(f"gone data-tid {side.replace('_', ' ')}: {', '.join(sorted(a - b))}")
     return out
+
+
+# ---- skeletons with no matches: match them in jsdom ----------------------------------------------------------
+JSDOM_DIR = Path(os.environ.get("WHOSAID_TEST_JSDOM_DIR") or Path.home() / ".cache" / "whosaid-test-jsdom")
+BRIDGE = HERE.parent / "test" / "fixtures" / "stager-edit-dom" / "bridge.mjs"
+BLANK = HERE.parent / "test" / "fixtures" / "compose-dom-diff" / "blank.html"
+
+
+def rematch(trees: list[dict], sels: dict[str, str] | None = None, timeout: float = 60) -> list[dict]:
+    """Run today's selectors on skeletons in jsdom (bun plus the DOM tests' jsdom), one result per tree.
+    For a bare skeleton (an older structure probe) or a capture made before "outer" was recorded."""
+    import shutil
+    import subprocess
+    if not shutil.which("bun") or not (JSDOM_DIR / "node_modules" / "jsdom").is_dir() or not BRIDGE.is_file():
+        raise CaptureError("matching a skeleton needs bun and jsdom (the DOM tests' copy in "
+                           "$WHOSAID_TEST_JSDOM_DIR or ~/.cache/whosaid-test-jsdom); install them, or capture again", 2)
+    env = {**os.environ, "NODE_PATH": str(JSDOM_DIR / "node_modules")}
+    stdin = "".join(json.dumps({"eval": match_in_dom_js(t, sels)}) + "\n" for t in trees)
+    try:
+        r = subprocess.run(["bun", str(BRIDGE), str(BLANK)], input=stdin, capture_output=True, text=True,
+                           env=env, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise CaptureError(f"jsdom did not answer in {timeout:.0f}s", 2) from None
+    out = [json.loads(line) for line in r.stdout.splitlines() if line.strip()]
+    if len(out) != len(trees) or any("error" in o for o in out):
+        raise CaptureError(f"jsdom could not match the skeleton: {(r.stderr or str(out))[-300:]}", 2)
+    return [o["value"] for o in out]
+
+
+def has_labels(n: dict) -> bool:
+    return bool(n.get("al")) or any(has_labels(c) for c in n.get("c", []))
 
 
 def load_baseline(path: Path = BASELINE) -> dict:
@@ -248,7 +296,7 @@ def capture(port: int, target: str | None = None, cdp=read_only_cdp) -> dict:
             return {"side": "desktop" if engine == "Edg" else "web", "engine": engine,
                     "captured_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                     "selectors_hash": selectors_hash(sels), "editorInFooter": r.get("editorInFooter"),
-                    "tree": r["tree"], "matches": r["matches"]}
+                    "tree": r["tree"], "matches": r["matches"], "outer": r["outer"]}
     raise CaptureError(f"no open compose box in {seen} Teams page(s) on port {port}: open a chat first "
                        "(capture never clicks)", 1)
 
@@ -264,7 +312,7 @@ def resolve_port(arg) -> int:
     return n
 
 
-def format_report(d: dict, problems: list[str]) -> str:
+def format_report(d: dict, problems: list[str], expect: bool = False) -> str:
     lines = []
     for k, v in d["selectors"].items():
         lines.append(f"differs  {k}: web {', '.join(v['web']) or 'none'} | desktop {', '.join(v['desktop']) or 'none'}")
@@ -272,7 +320,7 @@ def format_report(d: dict, problems: list[str]) -> str:
         if d["tids"][side]:
             lines.append(f"only {side.split('_')[0]:8} {', '.join(d['tids'][side])}")
     lines += [f"PROBLEM  {p}" for p in problems]
-    lines.append("OK: no parity problem" + (", matches the baseline" if not problems else "") if not problems
+    lines.append("OK: no parity problem" + (", matches the baseline" if expect else "") if not problems
                  else f"FAIL: {len(problems)} problem(s)")
     return "\n".join(lines)
 
@@ -304,10 +352,21 @@ def main(argv=None) -> int:
         caps = []
         for f in (a.web, a.desktop):
             cap = json.loads(Path(f).read_text())
-            if "matches" not in cap:
-                raise CaptureError(f"{f} has no selector matches (a bare skeleton); compare it with "
-                                   "test/compose_dom_diff_test.py, or capture again", 2)
+            if not isinstance(cap, dict) or not isinstance(cap.get("tree"), dict):
+                raise CaptureError(f"{f} is not a compose capture (no tree)", 2)
             caps.append(cap)
+        # A bare skeleton (no matches) or a capture from before whosaid recorded "outer": match its skeleton in
+        # jsdom with today's selectors. A live capture's own matches are kept when it has both.
+        todo = [i for i, c in enumerate(caps) if "matches" not in c or "outer" not in c]
+        if todo:
+            for i, m in zip(todo, rematch([caps[i]["tree"] for i in todo])):
+                caps[i] = {**caps[i], **m, "selectors_hash": selectors_hash(selectors())}
+                f = (a.web, a.desktop)[i]
+                print(f"compose-dom: note: matched {f}'s skeleton in jsdom with today's selectors", file=sys.stderr)
+        for f, cap in zip((a.web, a.desktop), caps):
+            if not has_labels(cap["tree"]):
+                print(f"compose-dom: note: {f} carries no aria-labels (an older structure probe), so the "
+                      "selectors' aria-label arms cannot match on it", file=sys.stderr)
         if caps[0].get("selectors_hash") != caps[1].get("selectors_hash"):
             print("compose-dom: note: the two captures ran different stager selectors", file=sys.stderr)
         res = diff(*caps)
@@ -318,7 +377,7 @@ def main(argv=None) -> int:
                 raise CaptureError(f"no pair {a.expect!r} in {a.baseline} (have: {', '.join(pairs)})", 2)
             expect = pairs[a.expect]["expect"]
         problems = check(res, expect)
-        print(json.dumps({**res, "problems": problems}, indent=1) if a.json else format_report(res, problems))
+        print(json.dumps({**res, "problems": problems}, indent=1) if a.json else format_report(res, problems, expect is not None))
         return 1 if problems else 0
     except CaptureError as e:
         print(f"compose-dom: {e}", file=sys.stderr)

@@ -37,8 +37,14 @@ FIX = HERE / "fixtures" / "compose-dom-diff"
 BRIDGE = HERE / "fixtures" / "stager-edit-dom" / "bridge.mjs"
 DESKTOP = json.loads((HERE / "fixtures" / "teams-desktop-compose" / "footers.json").read_text())
 WEB = {k: json.loads((FIX / f"web-{k}.json").read_text())["tree"] for k in ("expanded", "collapsed")}
+# A live capture of the desktop app (whosaid 1.69.0, before "outer"): its Send button sits in a role=toolbar
+# whose aria-label is also "Send", so SEND_GUARD matches both (the 2-match parity report, Q907 part 4).
+LIVE = json.loads((FIX / "desktop-live-collapsed.json").read_text())
+DESKTOP_SRC = {k: f"teams-desktop-compose/footers.json#{k}" for k in DESKTOP}
+DESKTOP_SRC["live-collapsed"] = "compose-dom-diff/desktop-live-collapsed.json"
 # pair name -> (web skeleton, desktop skeleton)
-PAIRS = {"expanded": ("expanded", "draft-with-notice"), "collapsed": ("collapsed", "empty-with-notice")}
+PAIRS = {"expanded": ("expanded", "draft-with-notice"), "collapsed": ("collapsed", "empty-with-notice"),
+         "collapsed-live": ("collapsed", "live-collapsed")}
 
 
 def web(k):
@@ -46,7 +52,7 @@ def web(k):
 
 
 def desk(k):
-    return copy.deepcopy(DESKTOP[k]["tree"])
+    return copy.deepcopy(LIVE["tree"] if k == "live-collapsed" else DESKTOP[k]["tree"])
 
 
 def find(n, pred):
@@ -91,7 +97,7 @@ class ComposeDomDiff(unittest.TestCase):
         cls.dom.close()
 
     def side(self, tree, sels=None):
-        return {"tree": tree, "matches": self.dom.ev(cd.match_in_dom_js(tree, sels))}
+        return {"tree": tree, **self.dom.ev(cd.match_in_dom_js(tree, sels))}
 
     def pair_diff(self, name, sels=None, w=None, d=None):
         wk, dk = PAIRS[name]
@@ -101,7 +107,7 @@ class ComposeDomDiff(unittest.TestCase):
     def test_every_pair_matches_the_baseline(self):
         if os.environ.get("WHOSAID_WRITE_COMPOSE_BASELINE") == "1":
             out = {"note": "expected web vs desktop compose diff per pair; rewrite only after a reviewed change",
-                   "pairs": {n: {"web": f"compose-dom-diff/web-{w}.json", "desktop": f"teams-desktop-compose/footers.json#{d}",
+                   "pairs": {n: {"web": f"compose-dom-diff/web-{w}.json", "desktop": DESKTOP_SRC[d],
                                  "expect": {k: v for k, v in self.pair_diff(n).items() if k != "parity"}}
                              for n, (w, d) in PAIRS.items()}}
             (FIX / "baseline.json").write_text(json.dumps(out, indent=1) + "\n")
@@ -121,6 +127,26 @@ class ComposeDomDiff(unittest.TestCase):
                                                   "desktop": ["sendMessageCommands-send"]})
         self.assertNotIn("editor", d["selectors"])
         self.assertEqual(d["parity"], [])
+
+    # ---- the Send toolbar wrapper (live desktop capture, Q907 part 4) ----------------------------------------
+    def test_the_send_wrapper_is_not_a_second_send(self):
+        s = self.side(desk("live-collapsed"))
+        self.assertEqual(s["matches"]["send"], ["div[role=toolbar]", "newMessageCommands-send"])
+        self.assertEqual(s["outer"]["send"], ["div[role=toolbar]"])
+        self.assertEqual(cd.innermost(s, "send"), ["newMessageCommands-send"])
+        self.assertEqual(cd.diff(s, s)["parity"], [])
+
+    def test_the_skeleton_matches_like_the_live_page(self):
+        # jsdom on the capture's skeleton gives the matches the live page gave, so a rematch is faithful
+        self.assertEqual(self.side(desk("live-collapsed"))["matches"], LIVE["matches"])
+
+    def test_control_a_wrapper_around_two_sends_still_fails(self):
+        d = desk("live-collapsed")
+        box = find(d, lambda n: n.get("role") == "toolbar" and n.get("al") == "Send")
+        box["c"].append({"t": "button", "tid": "newMessageCommands-schedule-send", "al": "Send"})
+        parity = cd.diff(self.side(web("collapsed")), self.side(d))["parity"]
+        self.assertEqual(parity, ["send: 2 matches on desktop (newMessageCommands-schedule-send, "
+                                  "newMessageCommands-send), need 1"])
 
     # ---- control: one skeleton against itself ------------------------------------------------------------
     def test_control_a_skeleton_against_itself_has_no_diff(self):
@@ -175,7 +201,8 @@ class ComposeDomDiff(unittest.TestCase):
                 r = self.dom.ev(cd.capture_js())
                 self.assertTrue(r["footer"])
                 self.assertTrue(r["editorInFooter"])
-                self.assertEqual(r["matches"], self.side(tree)["matches"])
+                self.assertEqual({k: r[k] for k in ("matches", "outer")},
+                                 {k: v for k, v in self.side(tree).items() if k != "tree"})
                 self.assertEqual(cd.tids(r["tree"]), cd.tids(tree))
 
     def test_capture_drops_text_names_and_addresses(self):
@@ -198,7 +225,8 @@ class ComposeDomDiff(unittest.TestCase):
         self.assertNotIn('"c"', json.dumps(find(r["tree"], lambda n: n.get("editor"))))
 
     def test_committed_skeletons_carry_no_text_or_names(self):
-        for path in [*FIX.glob("web-*.json"), HERE / "fixtures" / "teams-desktop-compose" / "footers.json"]:
+        for path in [*FIX.glob("web-*.json"), FIX / "desktop-live-collapsed.json",
+                     HERE / "fixtures" / "teams-desktop-compose" / "footers.json"]:
             def walk(n):
                 for k, v in n.items():
                     if k == "c":
@@ -242,7 +270,7 @@ class CaptureReadOnly(unittest.TestCase):
         pages = [{"type": "page", "id": "A", "title": "x", "url": "https://teams.cloud.microsoft/v2/",
                   "webSocketDebuggerUrl": "ws://a"}]
         Cdp, http, sent = self.fake({"Browser": "Edg/143.0"}, pages, {"footer": True, "tree": {"t": "div"},
-                                                                       "matches": {}, "editorInFooter": True})
+                                                                       "matches": {}, "outer": {}, "editorInFooter": True})
         with patch.object(cd, "http_json", http):
             r = cd.capture(9, cdp=Cdp)
         self.assertEqual((r["side"], r["engine"]), ("desktop", "Edg"))
@@ -280,7 +308,7 @@ class DiffCli(unittest.TestCase):
     def cap(self, d, matches):
         p = Path(d) / f"{len(os.listdir(d))}.json"
         p.write_text(json.dumps({"tree": {"t": "div", "tid": "message-pane-footer"}, "matches": matches,
-                                 "selectors_hash": "x"}))
+                                 "outer": {}, "selectors_hash": "x"}))
         return str(p)
 
     def test_clean_pair_exits_0_and_a_missing_send_exits_1(self):
@@ -293,13 +321,46 @@ class DiffCli(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertIn("PROBLEM  send: 0 matches on desktop (none), need 1", out)
 
-    def test_a_bare_skeleton_is_refused(self):
+    @unittest.skipIf(WHY_NOT and not os.environ.get("WHOSAID_REQUIRE_DOM_TEST"), WHY_NOT or "")
+    def test_the_web_skeleton_diffs_against_the_live_desktop_capture(self):
+        # the pair inf's run refused (a bare skeleton) and then failed on send: now it runs and is clean
+        rc, out, err = self.run_cli("diff", str(FIX / "web-collapsed.json"), str(FIX / "desktop-live-collapsed.json"))
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("OK: no parity problem", out)
+        self.assertIn("differs  send: web newMessageCommands-send | desktop div[role=toolbar], newMessageCommands-send",
+                      out)
+        self.assertIn("web-collapsed.json's skeleton in jsdom", err)
+        self.assertIn("desktop-live-collapsed.json's skeleton in jsdom", err)
+        self.assertIn("web-collapsed.json carries no aria-labels", err)
+        rc, out, _ = self.run_cli("diff", str(FIX / "web-collapsed.json"), str(FIX / "desktop-live-collapsed.json"),
+                                  "--expect", "collapsed-live")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("matches the baseline", out)
+
+    @unittest.skipIf(WHY_NOT and not os.environ.get("WHOSAID_REQUIRE_DOM_TEST"), WHY_NOT or "")
+    def test_the_live_capture_against_itself_is_clean(self):
+        p = str(FIX / "desktop-live-collapsed.json")
+        rc, out, _ = self.run_cli("diff", p, p)
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("PROBLEM", out)
+        self.assertNotIn("baseline", out)  # no --expect, so no baseline claim
+
+    def test_a_bare_skeleton_without_jsdom_is_bad_usage(self):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "s.json"
             p.write_text(json.dumps({"tree": {"t": "div"}}))
+            with patch.object(cd, "JSDOM_DIR", Path(d) / "none"):
+                rc, _, err = self.run_cli("diff", str(p), str(p))
+        self.assertEqual(rc, 2)
+        self.assertIn("needs bun and jsdom", err)
+
+    def test_a_file_with_no_tree_is_bad_usage(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "s.json"
+            p.write_text(json.dumps({"matches": {}}))
             rc, _, err = self.run_cli("diff", str(p), str(p))
         self.assertEqual(rc, 2)
-        self.assertIn("no selector matches", err)
+        self.assertIn("not a compose capture", err)
 
     def test_unknown_expect_pair_is_bad_usage(self):
         one = {"editor": ["ckeditor"], "attach": ["a"], "send": ["s"]}

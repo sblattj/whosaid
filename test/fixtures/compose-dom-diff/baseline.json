@@ -93,6 +93,41 @@
      ]
     }
    }
+  },
+  "collapsed-live": {
+   "web": "compose-dom-diff/web-collapsed.json",
+   "desktop": "compose-dom-diff/desktop-live-collapsed.json",
+   "expect": {
+    "selectors": {
+     "chip": {
+      "web": [],
+      "desktop": [
+       "div[role=group]"
+      ]
+     },
+     "chip_remove": {
+      "web": [],
+      "desktop": [
+       "button"
+      ]
+     },
+     "send": {
+      "web": [
+       "newMessageCommands-send"
+      ],
+      "desktop": [
+       "div[role=toolbar]",
+       "newMessageCommands-send"
+      ]
+     }
+    },
+    "tids": {
+     "web_only": [],
+     "desktop_only": [
+      "file-well"
+     ]
+    }
+   }
   }
  }
 }
