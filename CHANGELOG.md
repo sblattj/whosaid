@@ -6,6 +6,8 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.70.1] - 2026-12-14
+
 ### Fixed
 - `teams compose-dom diff` no longer reports a second Send on the Teams desktop app (#285). A live capture showed the Send button inside a toolbar whose aria-label is also "Send", so `SEND_GUARD` matched both and parity said "send: 2 matches, need 1", even for a capture diffed against itself. A capture now records `outer` (matches that hold another match of the same selector), and parity counts only the innermost ones; two real Send buttons, even in one wrapper, still fail. This was never a wrong press: the stager uses `SEND_GUARD` only to refuse clicks, and the sender presses only when exactly one Send control carries the chat's thread id. `SEND_GUARD` is unchanged.
 - `teams compose-dom diff` accepts a bare skeleton (an older structure probe with no matches) and a capture from before `outer`: it matches the skeleton in jsdom with today's selectors (bun plus the DOM tests' jsdom; without them it exits 2) and notes a side that carries no aria-labels. A clean diff without `--expect` no longer says "matches the baseline".
