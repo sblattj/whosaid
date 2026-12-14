@@ -180,9 +180,12 @@ def delivered(draft_id: str | None = None, thread: str | None = None, since: str
             final = state
         if final is None and browser:
             for port in ports:
-                b = (darr.arrived(draft_id=x["id"], mid=want_mid, cdp_port=port) if x["id"] else
-                     darr.arrived(thread=x["thread"], since=x["since"], body_file=x["body_file"],
-                                  mentions=x["mentions"], mid=want_mid, cdp_port=port))
+                try:
+                    b = (darr.arrived(draft_id=x["id"], mid=want_mid, cdp_port=port) if x["id"] else
+                         darr.arrived(thread=x["thread"], since=x["since"], body_file=x["body_file"],
+                                      mentions=x["mentions"], mid=want_mid, cdp_port=port))
+                except Exception as e:  # a reader that breaks (e.g. no websockets package) is an unread source
+                    b = {"result": "cannot_tell", "exit": 4, "port": port, "error": f"{type(e).__name__}: {e}"}
                 bstate = _from_browser(b)
                 if out["browser"] is None or bstate != "unread":
                     out["browser"] = {k: b.get(k) for k in ("result", "exit", "app", "port", "pages", "match",

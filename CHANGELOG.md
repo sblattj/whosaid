@@ -6,6 +6,9 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Fixed
+- `drafts delivered` no longer crashes with a traceback when the browser reader breaks, for example when the `websockets` package is missing and a DevTools port is open (#288). That port counts as unread, its error is kept in `browser.error`, and the cache keeps polling, so the run still ends in one verdict (exit 0 or 3).
+
 ## [1.71.0] - 2026-12-14
 
 ### Added

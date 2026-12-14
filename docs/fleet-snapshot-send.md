@@ -240,8 +240,10 @@ Output (the last stdout line):
 - `reason`: null when verified, else `not_found` (a source read the chat and the post is not there),
   `several` (two or more copies), `no_id` (a match with no message id), `mid_mismatch`, `cannot_tell`
   (no cache and no open page could be read) or `usage`.
-- `app` and `browser`: the last `posted` and `arrived` result from each source, as evidence (`browser`
-  is null when the cache confirmed it first).
+- `app` and `browser`: the evidence from each source: the last `posted` result, and the most telling
+  `arrived` result across the ports (a match beats an unread port; `browser` is null when the cache
+  confirmed it first). A browser reader that breaks, for example with no `websockets` package, is an
+  unread port with its `error`, never a crash.
 
 | exit | means |
 |---|---|
