@@ -181,6 +181,10 @@ def compose(ar: dict, w: dict, lv: dict) -> dict:
         if lv.get("ok") and lv.get("active"):
             return {"state": "recording-live", "headline": "recording, live transcript on"}
         return {"state": "recording", "headline": "recording"}
+    check = ar.get("last_check") or {}
+    if check.get("kind") == "silent-right" and check.get("path") == (ar.get("last_saved") or {}).get("path"):
+        return {"state": "warn", "headline": "the last call recorded no call audio (right channel silent); "
+                                             "see `whosaid autorecord status`"}
     if ar.get("state") == "paused":
         return {"state": "paused", "headline": f"autorecord paused until {ar.get('paused_until')}"}
     state = w.get("state") or "idle"

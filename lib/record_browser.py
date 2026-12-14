@@ -54,6 +54,8 @@ import argparse
 import base64
 import itertools
 import json
+import math
+import re
 import os
 import shutil
 import signal
@@ -70,6 +72,14 @@ from urllib.parse import urlparse
 CHANNEL_TAG = "whosaid:channels=mic,app"
 
 EXIT_OK, EXIT_USAGE, EXIT_TAB_CLOSED, EXIT_NO_CDP, EXIT_EMPTY = 0, 2, 3, 6, 7
+
+# Silent-right check: a stereo capture of a call whose right channel (the call mix)
+# peaks at or below this is digital silence (an empty bus reads about -91 dB or
+# lower), so no call audio reached the recorder. Calls shorter than the minimum
+# are not judged. The file is always kept; the check only reports.
+SILENT_RIGHT_DB = -80.0
+SILENT_CHECK_MIN_SECONDS = 5.0
+SILENT_RIGHT_MARK = "CHECK FAILED silent-right"
 STOP_REASONS = ("call-ended", "max-seconds", "interrupted", "tab-closed")
 
 # Host suffix -> CSS for an element that only exists while in a call (the
@@ -232,6 +242,49 @@ def probe_duration(path: str) -> float | None:
         return float(out)
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
+
+
+MAX_VOLUME = re.compile(r"max_volume:\s*(-?[0-9.]+|-?[A-Za-z]+) dB")
+
+
+def channel_peak_db(path: str, channel: int) -> float | None:
+    """Peak level (dBFS) of one channel of `path` via ffmpeg volumedetect.
+
+    Digital silence comes back as negative infinity; None when ffmpeg fails."""
+    try:
+        r = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-i", path, "-af",
+                            f"pan=mono|c0=c{channel},volumedetect", "-f", "null", "-"],
+                           capture_output=True, text=True, timeout=300)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    m = MAX_VOLUME.search(r.stderr or "")
+    if not m:
+        return None
+    try:
+        return float(m.group(1))
+    except ValueError:
+        return None
+
+
+def silent_right_check(path: str, in_call: bool, duration: float | None,
+                       peak=channel_peak_db) -> tuple[str, float | None]:
+    """("pass" | "fail" | "skip", right peak dB) for a finalized stereo capture."""
+    if not in_call:
+        return "skip", None
+    if duration is not None and duration < SILENT_CHECK_MIN_SECONDS:
+        return "skip", None
+    db = peak(path, 1)
+    if db is None:
+        return "skip", None
+    return ("fail" if db <= SILENT_RIGHT_DB else "pass"), db
+
+
+def silent_right_line(path: str, db: float) -> str:
+    level = "digital silence" if math.isinf(db) else f"{db:.1f} dB peak"
+    return (f"{SILENT_RIGHT_MARK}: the right channel (call audio) of {os.path.abspath(path)} is "
+            f"{level} for the whole call; no call audio reached the recorder (meeting audio played "
+            "through Web Audio is not on any <audio>/<video> element). The file is kept; the left "
+            "channel (mic) is unaffected.")
 
 
 # ---------------------------------------------------------------- CDP
@@ -504,7 +557,8 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     return a
 
 
-def finalize(webm: str, out: str, no_mic: bool, elapsed: float, started: str | None = None) -> int:
+def finalize(webm: str, out: str, no_mic: bool, elapsed: float, started: str | None = None,
+             in_call: bool = False) -> int:
     """webm -> --out via a .part sibling. Returns the exit code for "no file"."""
     if not os.path.exists(webm) or os.path.getsize(webm) == 0:
         log("nothing captured; no file written")
@@ -524,6 +578,12 @@ def finalize(webm: str, out: str, no_mic: bool, elapsed: float, started: str | N
     os.replace(part, out)
     dur = probe_duration(out) or elapsed
     log(f"captured {dur:.0f}s -> {os.path.abspath(out)}")
+    if not no_mic:
+        verdict, db = silent_right_check(out, in_call, dur)
+        if verdict == "fail":
+            log(silent_right_line(out, db))
+        elif verdict == "pass":
+            log(f"check passed: right channel (call audio) peaks at {db:.1f} dB")
     return EXIT_OK
 
 
@@ -714,7 +774,8 @@ def main(argv: list[str] | None = None) -> int:
                 reason = "tab-closed"
         cdp.close()
         log(f"stopped: {reason}")
-        rc = finalize(webm, a.out, a.no_mic, time.monotonic() - start, started)
+        rc = finalize(webm, a.out, a.no_mic, time.monotonic() - start, started,
+                      in_call=bool(tracker.armed))
         if rc != EXIT_OK:
             return rc
         return EXIT_TAB_CLOSED if reason == "tab-closed" else EXIT_OK

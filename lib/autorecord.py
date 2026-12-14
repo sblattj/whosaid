@@ -61,7 +61,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from watch import CERTIFICATE_ENV, OFFLINE_ENV, parse_env_pairs  # noqa: E402  (shared with the watch agent)
 
+# One LaunchAgent per mode, so `install --app` and `install --browser` can live side by
+# side. The browser agent keeps the original label (existing installs do not move); an
+# app-mode agent that an older whosaid wrote under it is migrated by `install --app`.
 LABEL = "com.whosaid.autorecord"
+APP_LABEL = "com.whosaid.autorecord.app"
+LABELS = (LABEL, APP_LABEL)
 LAUNCH_AGENTS = Path.home() / "Library" / "LaunchAgents"
 APP_NAME = "Whosaid Call Recorder"
 APP_BUNDLE_ID = "com.whosaid.call-recorder"
@@ -81,6 +86,9 @@ CONTROL_POLL = 0.5
 CAPTURE_STARTED = re.compile(r"opened the mic; starting the capture|\brecording( \(|$)| peak ")
 # ...and the line that means it is over and the file is being written (no more SIGINT).
 CAPTURE_ENDED = re.compile(r"capture ended; saving the recording|keeping the audio recorded so far")
+# record_browser.py's silent-right check failed on the file it just saved (the call
+# audio never reached the right channel). The file is still saved; status reports it.
+SILENT_RIGHT = re.compile(r"CHECK FAILED silent-right")
 DEFAULT_INTO = Path.home() / "Recordings"
 SCREEN_PANE_URL = "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
 AGENT_PATH = ":".join([
@@ -106,8 +114,12 @@ def app_dir() -> Path:
     return Path(os.environ.get("WHOSAID_AUTORECORD_APP_DIR") or Path.home() / "Applications") / f"{APP_NAME}.app"
 
 
-def plist_path() -> Path:
-    return LAUNCH_AGENTS / f"{LABEL}.plist"
+def label_for(app_mode: bool) -> str:
+    return APP_LABEL if app_mode else LABEL
+
+
+def plist_path(label: str = LABEL) -> Path:
+    return LAUNCH_AGENTS / f"{label}.plist"
 
 
 def default_whosaid() -> str:
@@ -192,7 +204,7 @@ class State:
         self.data = {"version": 1, "pid": os.getpid(), "controls": True,
                      "mode": "app" if a.app else "browser", "app": a.app, "label": a.label,
                      "into": str(into), "state": "waiting", "since": iso(), "child_pid": None,
-                     "paused_until": None, "last_saved": None, "last_error": None,
+                     "paused_until": None, "last_saved": None, "last_error": None, "last_check": None,
                      "live": bool(getattr(a, "live", False)), "live_pid": None,
                      "live_state": None, "live_exit": None, "live_restarts": 0}
 
@@ -421,7 +433,7 @@ def cmd_run(a: argparse.Namespace) -> int:
         child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                  stderr=subprocess.PIPE, text=True, start_new_session=True)
         with sig_lock:
-            state.update(child=child, phase="waiting", signalled=False)
+            state.update(child=child, phase="waiting", signalled=False, silent_right=False)
         if state["stop"]:  # a stop that landed before the child was known: it would wait on alone
             interrupt_child()
         st.set(state="waiting", child_pid=child.pid, paused_until=None)
@@ -431,6 +443,8 @@ def cmd_run(a: argparse.Namespace) -> int:
                 text = line.rstrip()
                 began = False
                 with sig_lock:  # a late line from a finished child changes nothing
+                    if state["child"] is mine and SILENT_RIGHT.search(text):
+                        state["silent_right"] = True
                     if state["child"] is mine and state["phase"] != "saving":
                         if CAPTURE_ENDED.search(text):
                             state["phase"] = "saving"
@@ -457,7 +471,9 @@ def cmd_run(a: argparse.Namespace) -> int:
         if kind == "saved":
             tee.line(f"autorecord: saved {saved}")
             backoff, permission_logged = BACKOFF_START, False
-            st.set(state="waiting", child_pid=None, last_saved={"path": saved, "at": iso()})
+            check = ({"kind": "silent-right", "path": saved, "at": iso()}
+                     if state.get("silent_right") else None)
+            st.set(state="waiting", child_pid=None, last_saved={"path": saved, "at": iso()}, last_check=check)
         elif kind in ("permission", "failed"):
             st.set(state="error", child_pid=None, last_error={"rc": rc, "kind": kind, "at": iso()})
         else:
@@ -579,13 +595,29 @@ def agent_env(a: argparse.Namespace, preserved: dict | None = None) -> dict[str,
     return env
 
 
-def installed_env() -> dict:
-    """EnvironmentVariables of the installed plist ({} when absent or unreadable)."""
+def read_plist(label: str) -> dict | None:
+    """The installed plist for `label` (None when absent or unreadable)."""
     try:
-        with open(plist_path(), "rb") as fh:
-            env = plistlib.load(fh).get("EnvironmentVariables")
+        with open(plist_path(label), "rb") as fh:
+            data = plistlib.load(fh)
     except (OSError, plistlib.InvalidFileException, ValueError):
-        return {}
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def plist_is_app_mode(data: dict | None) -> bool:
+    """An app-mode job opens the launcher app (`/usr/bin/open ... --args`)."""
+    return bool(data) and launcher_args(list(data.get("ProgramArguments") or [])) is not None
+
+
+def legacy_app_install() -> bool:
+    """An app-mode agent an older whosaid wrote under the browser label."""
+    return plist_is_app_mode(read_plist(LABEL))
+
+
+def installed_env(label: str = LABEL) -> dict:
+    """EnvironmentVariables of the installed plist ({} when absent or unreadable)."""
+    env = (read_plist(label) or {}).get("EnvironmentVariables")
     return env if isinstance(env, dict) else {}
 
 
@@ -601,7 +633,7 @@ def build_plist(a: argparse.Namespace, app: Path | None, preserved_env: dict | N
         program = [a.whosaid, *run_args(a)]
         keep_alive = {"SuccessfulExit": False}
     return {
-        "Label": LABEL,
+        "Label": label_for(bool(a.app)),
         "ProgramArguments": program,
         "EnvironmentVariables": agent_env(a, preserved_env),
         "RunAtLoad": True,
@@ -657,29 +689,34 @@ def stale_launchers(program: list[str], launchers: list[dict]) -> list[dict]:
     return [l for l in launchers if not l["command"].endswith(tail)]
 
 
-def installed_program() -> list[str]:
-    try:
-        with open(plist_path(), "rb") as fh:
-            return list(plistlib.load(fh).get("ProgramArguments") or [])
-    except (OSError, plistlib.InvalidFileException, ValueError):
-        return []
+def installed_program(label: str = APP_LABEL) -> list[str]:
+    return list((read_plist(label) or {}).get("ProgramArguments") or [])
 
 
-def stop_running(wait: float = 15.0, sleep=time.sleep) -> None:
+def stop_running(label: str = LABEL, wait: float = 15.0, sleep=time.sleep, kill_launcher: bool | None = None) -> None:
     """Stop an installed autorecord (job, launcher app). A call in progress is saved.
 
     bootout returns before launchd has finished removing the job; a bootstrap in
     that window fails with "Bootstrap failed: 5: Input/output error". So wait,
     up to `wait` seconds, until `launchctl print` no longer finds the service.
     The launcher outlives its job (LaunchServices started it), and a new job
-    cannot start while it runs, so wait for it to exit too."""
-    launchctl("bootout", f"{domain()}/{LABEL}")
-    subprocess.run(["pkill", "-TERM", "-f", LAUNCHER_MARK], capture_output=True)
+    cannot start while it runs, so wait for it to exit too.
+
+    Only `label` is stopped. The launcher belongs to the app-mode job, so it is
+    killed only when `label` is (or, for an older install, holds) that job:
+    reinstalling the browser agent never ends a call the app agent records."""
+    if kill_launcher is None:
+        kill_launcher = label == APP_LABEL or plist_is_app_mode(read_plist(label))
+    launchctl("bootout", f"{domain()}/{label}")
+    if kill_launcher:
+        subprocess.run(["pkill", "-TERM", "-f", LAUNCHER_MARK], capture_output=True)
     deadline = time.monotonic() + wait
-    while launchctl("print", f"{domain()}/{LABEL}").returncode == 0 and time.monotonic() < deadline:
+    while launchctl("print", f"{domain()}/{label}").returncode == 0 and time.monotonic() < deadline:
         sleep(0.25)
-    while running_launchers() and time.monotonic() < deadline:
+    while kill_launcher and running_launchers() and time.monotonic() < deadline:
         sleep(0.25)
+    if not kill_launcher:
+        return
     left = running_launchers()
     if left:
         log(f"autorecord: launcher still running after {wait:g}s (pid {', '.join(str(l['pid']) for l in left)}); "
@@ -694,28 +731,50 @@ def cmd_install(a: argparse.Namespace) -> int:
     a.whosaid = str(Path(a.whosaid).expanduser().resolve())
     app = None
     rebuilt = False
+    label = label_for(bool(a.app))
+    other = APP_LABEL if label == LABEL else LABEL
+    # An app-mode agent from an older whosaid sits under the browser label: install --app
+    # moves it (its env carries over); install --browser would otherwise replace it.
+    legacy = legacy_app_install()
+    other_cfg = installed_config(other) if not (legacy and other == LABEL) else None
+    if other_cfg and Path(other_cfg["into"]).expanduser().resolve() == into.resolve():
+        log(f"autorecord install: the {other_cfg['mode']} agent ({other}) already records into {into}; "
+            "two agents on one folder fight over its lock. Pick another --into, or "
+            f"`whosaid autorecord uninstall --{other_cfg['mode']}` first.")
+        return 2
     if a.app:
         app, rebuilt = ensure_launcher_app(a.dry_run)
-    data = build_plist(a, app, installed_env())
+    prior_env = installed_env(label) or (installed_env(LABEL) if a.app and legacy else {})
+    data = build_plist(a, app, prior_env)
     if a.dry_run:
         log("== DRY RUN: nothing written, nothing loaded ==")
         log(f"mode      -> {'app ' + a.app if a.app else 'browser, CDP port ' + str(a.cdp_port)}")
         log(f"records   -> {into}")
         if app:
             log(f"launcher  -> {app} ({'would build' if rebuilt else 'up to date'})")
+        log(f"label     -> {label}")
+        if legacy:
+            log(f"migrates  -> the older app-mode agent under {LABEL}"
+                + (" (moved to " + APP_LABEL + ")" if a.app else " (replaced)"))
         log(f"runs      -> {' '.join(data['ProgramArguments'])}")
         sys.stdout.write(plistlib.dumps(data).decode())
         return 0
     into.mkdir(parents=True, exist_ok=True)
-    stop_running()
+    if a.app and legacy:
+        stop_running(LABEL)  # the older app job and its launcher
+        plist_path(LABEL).unlink(missing_ok=True)
+        log(f"moved the older app-mode agent from {LABEL} to {APP_LABEL}")
+    elif legacy:
+        log(f"replacing the older app-mode agent under {LABEL}; re-run `install --app ...` to keep both")
+    stop_running(label)
     LAUNCH_AGENTS.mkdir(parents=True, exist_ok=True)
-    with open(plist_path(), "wb") as fh:
+    with open(plist_path(label), "wb") as fh:
         plistlib.dump(data, fh)
-    boot = launchctl("bootstrap", domain(), str(plist_path()))
+    boot = launchctl("bootstrap", domain(), str(plist_path(label)))
     if boot.returncode != 0:
         log(f"autorecord install: launchctl bootstrap failed ({boot.stderr.strip() or boot.returncode})")
         return 1
-    log(f"installed {LABEL}: records every call into {into}; starts at login.")
+    log(f"installed {label}: records every call into {into}; starts at login.")
     if a.app:
         log(f"launcher app: {app}" + (" (built; macOS will ask for permission again)" if rebuilt else ""))
         print(f"""
@@ -828,13 +887,20 @@ def cmd_setup(a: argparse.Namespace) -> int:
 
 
 def cmd_uninstall(a: argparse.Namespace) -> int:
-    existed = plist_path().exists()
-    stop_running()
-    if existed:
-        plist_path().unlink()
-        log(f"removed {plist_path()}")
-    else:
-        log(f"autorecord is not installed ({plist_path()} missing)")
+    """Remove the --app or --browser agent; with neither, every installed one."""
+    want = {"app": a.app_mode, "browser": a.browser_mode}
+    labels = [l for l in LABELS if not any(want.values())
+              or want[(installed_config(l) or {}).get("mode") or ("app" if l == APP_LABEL else "browser")]]
+    removed = 0
+    for label in labels:
+        if not plist_path(label).exists():
+            continue
+        stop_running(label)
+        plist_path(label).unlink()
+        removed += 1
+        log(f"removed {plist_path(label)}")
+    if not removed:
+        log("autorecord is not installed (" + ", ".join(str(plist_path(l)) for l in labels) + " missing)")
     if a.purge and app_dir().exists():
         shutil.rmtree(app_dir())
         log(f"removed {app_dir()} (its recording permission entry can be removed in System Settings)")
@@ -848,15 +914,21 @@ def state_from_log(lines: list[str]) -> dict:
     """Best-effort state for a loop that writes no state file (an older install):
     the last saved file, the last failed exit, and whether a capture is open."""
     out = {"state": "waiting", "since": None, "last_saved": None, "last_error": None,
-           "live_state": None, "live_exit": None}
+           "live_state": None, "live_exit": None, "last_check": None}
+    silent = False  # a silent-right line since the last save
     for line in lines:
         m = LOG_STATE_LINE.match(line)
         if not m:
             continue
         at = iso(time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")))
         msg = m.group(2)
-        if msg.startswith("autorecord: saved "):
-            out.update(state="waiting", since=at, last_saved={"path": msg[len("autorecord: saved "):], "at": at})
+        if SILENT_RIGHT.search(msg):
+            silent = True
+        elif msg.startswith("autorecord: saved "):
+            path = msg[len("autorecord: saved "):]
+            out.update(state="waiting", since=at, last_saved={"path": path, "at": at},
+                       last_check={"kind": "silent-right", "path": path, "at": at} if silent else None)
+            silent = False
         elif (lm := re.match(r"autorecord: live transcript failed \(exit (-?\d+)\)", msg)):
             out.update(live_state="failed", live_exit=int(lm.group(1)))
         elif msg.startswith(("autorecord: live transcript started", "autorecord: live transcript restarted")):
@@ -909,16 +981,13 @@ def age_seconds(stamp: object) -> float:
         return float("inf")
 
 
-def installed_config() -> dict | None:
-    if not plist_path().exists():
-        return None
-    try:
-        with open(plist_path(), "rb") as fh:
-            data = plistlib.load(fh)
-    except (OSError, plistlib.InvalidFileException, ValueError):
+def installed_config(label: str = LABEL) -> dict | None:
+    data = read_plist(label)
+    if data is None:
         return None
     args = list(data.get("ProgramArguments") or [])
-    return {"into": args[args.index("--into") + 1] if "--into" in args else str(DEFAULT_INTO),
+    return {"agent": label,
+            "into": args[args.index("--into") + 1] if "--into" in args else str(DEFAULT_INTO),
             "mode": "app" if "--app" in args else "browser",
             "app": args[args.index("--app") + 1] if "--app" in args else None,
             "label": args[args.index("--label") + 1] if "--label" in args else None,
@@ -926,13 +995,31 @@ def installed_config() -> dict | None:
             "mic_always": "--mic-always" in args}
 
 
+def installed_configs() -> list[dict]:
+    """Every installed agent (browser label first)."""
+    return [c for c in (installed_config(l) for l in LABELS) if c]
+
+
+def pick_config(into_arg: str | None = None) -> dict | None:
+    """The agent recording into --into; with no --into, the first installed."""
+    cfgs = installed_configs()
+    if into_arg:
+        want = Path(into_arg).expanduser().resolve()
+        return next((c for c in cfgs if Path(c["into"]).expanduser().resolve() == want), None)
+    return cfgs[0] if cfgs else None
+
+
 def status(into_arg: str | None = None) -> dict:
-    """Everything the app and `status --json` show. Read-only."""
-    cfg = installed_config()
+    """Everything the app and `status --json` show. Read-only.
+
+    With both agents installed, the top-level fields describe the one recording
+    into --into (default: the browser agent); `agents` lists every installed one."""
+    cfgs = installed_configs()
+    cfg = pick_config(into_arg)
     into = Path(into_arg or (cfg or {}).get("into") or DEFAULT_INTO).expanduser()
     loaded = None
     if cfg is not None and sys.platform == "darwin":
-        loaded = launchctl("print", f"{domain()}/{LABEL}").returncode == 0
+        loaded = launchctl("print", f"{domain()}/{cfg['agent']}").returncode == 0
     data = read_json(into / STATE_NAME)
     owner_alive = bool(data) and data.get("state") != "stopped" and pid_alive(data.get("pid"))
     if owner_alive and age_seconds(data.get("updated")) > STALE_STATE_SECONDS:
@@ -941,7 +1028,7 @@ def status(into_arg: str | None = None) -> dict:
     running = owner_alive or (into.is_dir() and (into / LOCK_NAME).exists() and lock_held(into))
     live_file = owner_alive
     if live_file:
-        src = {k: data.get(k) for k in ("state", "since", "last_saved", "last_error", "paused_until",
+        src = {k: data.get(k) for k in ("state", "since", "last_saved", "last_error", "last_check", "paused_until",
                                         "live_state", "live_exit", "live_restarts")}
     else:
         logf = into / LOG_NAME
@@ -963,13 +1050,15 @@ def status(into_arg: str | None = None) -> dict:
         except ValueError:
             pass
     stale = []
-    if cfg is not None and sys.platform == "darwin":
-        stale = stale_launchers(installed_program(), running_launchers())
+    app_cfg = next((c for c in cfgs if c["mode"] == "app"), None)
+    if app_cfg is not None and sys.platform == "darwin":
+        stale = stale_launchers(installed_program(app_cfg["agent"]), running_launchers())
     return {"installed": cfg is not None, "loaded": loaded, "running": running, "stale_launchers": stale,
             "controls": live_file, "mode": (cfg or data or {}).get("mode"), "app": (cfg or data or {}).get("app"),
             "live": bool((cfg or data or {}).get("live")), "label": (cfg or data or {}).get("label"),
             "into": str(into), **src, "paused_until": iso(until) if until else src.get("paused_until"),
-            "elapsed": elapsed, "source": "state-file" if live_file else "log"}
+            "elapsed": elapsed, "source": "state-file" if live_file else "log",
+            "agent": (cfg or {}).get("agent"), "agents": cfgs}
 
 
 NO_CONTROLS = ("the running autorecord predates pause/stop-now (no live {name}); "
@@ -1024,19 +1113,31 @@ def cmd_status(a: argparse.Namespace) -> int:
     if a.json:
         print(json.dumps(status(a.into), indent=1))
         return 0
-    cfg = installed_config()
-    if not cfg:
+    cfgs = installed_configs()
+    cfg = pick_config(a.into)
+    if not cfgs:
         print("autorecord: not installed")
         return 1
+    if cfg is None:
+        print(f"autorecord: no installed agent records into {a.into}")
+    def mode_of(c: dict) -> str:
+        return f"app {c['app']}" if c["mode"] == "app" else "browser"
+    for other in cfgs:
+        if cfg is None or other["agent"] != cfg["agent"]:
+            print(f"autorecord: also installed ({mode_of(other)}, {other['agent']}) -> {other['into']}")
+    if cfg is None:
+        return 1
     into = Path(a.into or cfg["into"]).expanduser()
-    mode = f"app {cfg['app']}" if cfg["mode"] == "app" else "browser"
     running = bool(status(str(into))["running"])
-    print(f"autorecord: installed ({mode}) -> {into}; {'running' if running else 'NOT running'}")
+    print(f"autorecord: installed ({mode_of(cfg)}, {cfg['agent']}) -> {into}; {'running' if running else 'NOT running'}")
     logf = into / LOG_NAME
     if logf.exists():
         lines = logf.read_text(errors="replace").splitlines()[-a.lines:]
         print("\n".join(lines))
     ls = status(str(into))
+    if (ls.get("last_check") or {}).get("kind") == "silent-right":
+        print(f"autorecord: CHECK FAILED: the right channel (call audio) of {ls['last_check'].get('path')} is "
+              "silent; no call audio reached the recorder")
     if ls.get("live_state") in ("failed", "restarting"):
         print(f"autorecord: live transcript {ls['live_state']} (exit {ls.get('live_exit')}), see {into / LIVE_LOG}")
     for l in ls.get("stale_launchers") or []:
@@ -1088,6 +1189,9 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     i.add_argument("--no-open", action="store_true")
     i.add_argument("--dry-run", action="store_true")
     u = sub.add_parser("uninstall")
+    um = u.add_mutually_exclusive_group()
+    um.add_argument("--app", dest="app_mode", action="store_true", help="remove only the app-mode agent")
+    um.add_argument("--browser", dest="browser_mode", action="store_true", help="remove only the browser agent")
     u.add_argument("--purge", action="store_true")
     st = sub.add_parser("setup")
     add_mode_args(st)
