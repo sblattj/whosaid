@@ -6,6 +6,12 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.71.2] - 2026-12-14
+
+### Fixed
+- `drafts arrived` no longer crashes with `ModuleNotFoundError: No module named 'websockets'` on a PyPI install (#289). `websockets>=12` is now a runtime dependency (it was only in the `test` group). From the git install, which runs `lib/drafts.py` on plain `python3`, `drafts arrived` and `drafts delivered` re-run themselves under `uv run --with websockets` when the interpreter lacks it, the way `drafts stage` and `drafts send` already run their CDP child (`delivered --no-browser` never does). Without uv the answer is exit 4 naming the package, never a traceback, and a DevTools socket that refuses after `/json/version` is also exit 4 (`cannot_tell`). A new `runtime_deps_test` fails when any third-party import in `lib/` (lazy and guarded ones included) has no declared dependency, extra or listed reason.
+- A markdown-escaped character in a draft now posts as that character (#290). `- src/\*\*` pasted as `src/\\` (the second backslash in italics), because the stager's renderer had no backslash escapes and paired the two stars. A backslash before ASCII punctuation (`\*`, `\_`, `` \` ``, `\[`, `\<`, `\\`) now makes it literal and goes away, as CommonMark reads it and as the app's draft preview already showed it; inside code spans and fences backslashes stay as typed, and before anything else (`C:\Users`) the backslash stays. `drafts posted`, `arrived` and `delivered` expect the same text, since their body text comes from the renderer (#286).
+
 ## [1.71.1] - 2026-12-14
 
 ### Fixed
