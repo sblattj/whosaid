@@ -529,10 +529,16 @@ def _inline(text: str, colors: bool = True) -> str:
     spans: list[str] = []
 
     def stash(m: re.Match) -> str:
-        spans.append("<code>" + htmllib.escape(m.group(1), quote=False) + "</code>")
+        if m.group(1) is not None:  # \* \_ \` ...: that character, literal, backslash gone (#290)
+            spans.append(htmllib.escape(m.group(1), quote=False))
+        else:
+            spans.append("<code>" + htmllib.escape(m.group(2), quote=False) + "</code>")
         return f"\x00{len(spans) - 1}\x00"
 
-    text = re.sub(r"`([^`]+)`", stash, text)
+    # One left-to-right pass, as CommonMark reads it: a backslash before ASCII punctuation escapes it (so \`
+    # opens no code span), and inside a code span backslashes stay as typed. A backslash before anything else
+    # (C:\Users) stays.
+    text = re.sub(r"\\([!-/:-@\[-`{-~])|`([^`]+)`", stash, text)
 
     # Palette spans (#283): only a span whose style is one Teams palette color and/or highlight, unnested.
     # Its tags become tokens so the text inside still gets escaping, links and emphasis; with any other span
