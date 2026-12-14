@@ -933,6 +933,83 @@ ap(sendBox,'<div>Send</div>');
 ap(inner,HINT);
 """
 
+# A Tabster focus dummy exactly as Fluent's focus library builds one (microsoft/tabster src/DummyInput.ts,
+# DummyInput constructor): an empty <i> with tabindex, role=none, data-tabster-dummy, aria-hidden and a 1px fixed,
+# near-transparent style. Tabster moves these next to the focused region, so with a page attached one can sit in
+# the gutter (#287: "content outside the editor (tag i, role none, in chat-pane-gutter-box)").
+TABSTER_DUMMY = (r"const dummy=()=>{const i=document.createElement('i');i.tabIndex=0;i.setAttribute('role','none');"
+                 r"i.setAttribute('data-tabster-dummy','');i.setAttribute('aria-hidden','true');const s=i.style;"
+                 r"s.position='fixed';s.width=s.height='1px';s.opacity='0.001';s.zIndex='-1';"
+                 r"s.setProperty('content-visibility','hidden');s.top='0px';s.left='0px';return i;};"
+                 r"const gutter=document.querySelector('[data-tid=chat-pane-gutter-box]');")
+
+
+class TabsterDummyInFooterAgainstFixtureDom(LiveTeamsFooterAgainstFixtureDom):
+    """#287 (page drafts): Teams' focus library puts empty <i> focus dummies in the compose footer. Only that exact
+    shape passes; an <i> with anything more (text, a child, a class, a picture, another role or attribute) refuses."""
+
+    def test_a_tabster_dummy_in_the_gutter_passes(self):
+        self.edit_fixture(TABSTER_DUMMY + "gutter.prepend(dummy());gutter.append(dummy())")
+        r = self.send(dry_run=True)
+        self.assertEqual(r.get("result"), "dry-run", r)
+        self.assertEqual(self.inputs(), [])
+
+    def test_a_tabster_dummy_in_the_gutter_sends(self):
+        self.edit_fixture(TABSTER_DUMMY + "gutter.prepend(dummy())")
+        self.assert_confirmed_send()
+
+    def test_tabster_dummies_beside_toolbars_and_send_pass(self):
+        self.edit_fixture(TABSTER_DUMMY + "document.querySelector('[data-tid=simplified-formatting-toolbar]')"
+                          ".prepend(dummy());const b=document.querySelector('[data-tid=simplified-compose-bottom-toolbar]');"
+                          "b.prepend(dummy());b.append(dummy());const v=dummy();v.tabIndex=-1;"
+                          "document.querySelector('[data-tid=chat-pane-compose-message-footer]').append(v)")
+        r = self.send(dry_run=True)
+        self.assertEqual(r.get("result"), "dry-run", r)
+
+    def test_dummy_look_alikes_still_refuse(self):
+        why = "content outside the editor (tag i"
+        cases = {
+            "text": "d.textContent='Fixture leftover text'",
+            "blank text": "d.textContent=' '",
+            "a child": "d.append(document.createElement('span'))",
+            "a class": "d.className='fixture-icon'",
+            "a picture": "d.style.backgroundImage='url(\"https://example.com/i.png\")'",
+            "generated text": "d.setAttribute('data-fixture-before','\"Fixture\"')",
+            "no dummy marker": "d.removeAttribute('data-tabster-dummy')",
+            "not aria-hidden": "d.removeAttribute('aria-hidden')",
+            "aria-hidden false": "d.setAttribute('aria-hidden','false')",
+            "no role": "d.removeAttribute('role')",
+            "another role": "d.setAttribute('role','img')",
+            "another attribute": "d.setAttribute('data-tid','fixture-card')",
+            "a title": "d.setAttribute('title','Fixture')",
+            "an aria label": "d.setAttribute('aria-label','Fixture')",
+            "editable": "d.setAttribute('contenteditable','true')",
+            "visible": "d.style.opacity='1'",
+        }
+        for name, edit in cases.items():
+            with self.subTest(name):
+                fresh = TabsterDummyInFooterAgainstFixtureDom("run")
+                fresh.setUp()
+                try:
+                    fresh.edit_fixture(TABSTER_DUMMY + "const d=dummy();gutter.prepend(d);" + edit)
+                    r = fresh.send(dry_run=True)
+                    self.assertEqual((r["exit"], r["sent"]), (1, False), r)
+                    self.assertIn(why, r["error"])
+                    self.assertNotIn("Fixture", r["error"])
+                    self.assertEqual(fresh.inputs(), [])
+                finally:
+                    fresh.tearDown()
+
+    def test_a_bare_empty_i_still_refuses(self):
+        self.refuses("const g=document.querySelector('[data-tid=chat-pane-gutter-box]');"
+                     "g.prepend(document.createElement('i'))", "content outside the editor (tag i, role none")
+
+    def test_a_tabster_dummy_inside_the_editor_still_refuses(self):
+        self.edit_fixture(TABSTER_DUMMY + "ed.querySelector('p').append(dummy())")
+        r = self.send(dry_run=True)
+        self.assertEqual((r["exit"], r["sent"]), (1, False), r)
+        self.assertEqual(self.inputs(), [])
+
 
 class IconWrappedFooterAgainstFixtureDom(FixtureSendCase):
     """Teams' current compose footer, both layouts: wrapped icons and the hint block are chrome, not draft."""
