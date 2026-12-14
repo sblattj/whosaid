@@ -112,6 +112,23 @@ JS_COMPOSE_STATE = (
     + r"""
     const nodes=[...e.querySelectorAll('*')], ments=nodes.filter(n=>n.matches(ms));
     const neutral=new Set(['p','div','span','br','a']), markup=[], unexpected=[];
+    // A picked @mention as Teams' compose editor holds it (#287, read-only probe of a live compose box, 2026-12):
+    // <readonly class="skipProofing" itemtype="http://schema.skype.com/Mention" spellcheck="false"> holding one
+    // <mention aria-label mri type> per word of the name, each plain text. Only that shape: any other attribute,
+    // class, style, element or text in either refuses as before. Its name is its words joined by a space.
+    const mentionType='http://schema.skype.com/Mention';
+    const hasOnly=(n,names)=>[...n.attributes].every(a=>names.includes(a.name));
+    const invisibleText=c=>c.nodeType===Node.TEXT_NODE && !c.textContent.replace(/[\s​⁠﻿]/g,'');
+    const pillWord=m=>m.localName==='mention' && m.namespaceURI==='http://www.w3.org/1999/xhtml' &&
+      hasOnly(m,['aria-label','mri','type']) && m.children.length===0 && !m.shadowRoot &&
+      [...m.childNodes].every(c=>c.nodeType===Node.TEXT_NODE) && !!m.textContent.replace(/[\s\u200b\u2060\ufeff]/g,'');
+    const teamsMention=r=>r.localName==='readonly' && r.namespaceURI==='http://www.w3.org/1999/xhtml' &&
+      hasOnly(r,['class','itemtype','spellcheck']) && r.getAttribute('itemtype')===mentionType &&
+      [...r.classList].every(name=>name==='skipProofing') && [null,'false'].includes(r.getAttribute('spellcheck')) &&
+      !r.shadowRoot && !(r.parentElement && r.parentElement.closest(ms)) && r.children.length>0 &&
+      [...r.childNodes].every(c=>invisibleText(c) || (c.nodeType===Node.ELEMENT_NODE && pillWord(c)));
+    const teamsPill=n=>n.localName==='mention' && !!n.parentElement && teamsMention(n.parentElement) && pillWord(n);
+    const mentionText=n=>teamsMention(n) ? [...n.children].map(m=>m.textContent).join(' ') : n.innerText;
     // The editor's own classes, each only on its tag. CKEditor's ck-link_selected and ck-code_selected mark the link
     // or inline code holding the caret (a draft that ends in one is staged that way); Teams desktop puts
     // skipProofing on every inline code span (read from a live compose box, 2026-12). Code gets them only outside
@@ -303,6 +320,20 @@ JS_COMPOSE_STATE = (
       }
       return outside(n);
     };
+    // A focus dummy from Fluent's focus library, Tabster (#287): it builds an empty <i> with tabindex, role=none,
+    // data-tabster-dummy, aria-hidden=true and a 1px, near-transparent inline style (microsoft/tabster
+    // src/DummyInput.ts), and moves it next to the focused region, so with a page attached one lands in the gutter.
+    // Only that exact shape, empty and outside the editor, is chrome; any other attribute, a class, a child, text,
+    // a picture or generated content still refuses.
+    const dummyAttrs=new Set(['tabindex','role','data-tabster-dummy','aria-hidden','style']);
+    const tabsterDummy = n => {
+      if (n.localName!=='i' || n.namespaceURI!==htmlNamespace || n.childNodes.length>0 || !!n.shadowRoot ||
+          [...n.attributes].some(a=>!dummyAttrs.has(a.name)) || !n.hasAttribute('data-tabster-dummy') ||
+          n.getAttribute('role')!=='none' || n.getAttribute('aria-hidden')!=='true' ||
+          !/^-?[01]$/.test(n.getAttribute('tabindex')||'') || extra(n)) return false;
+      const css=getComputedStyle(n), opacity=parseFloat(css.opacity);
+      return opacity>=0 && opacity<=0.01 && css.width==='1px' && css.height==='1px';
+    };
     // Inspect layout containers even beside the compose root. A toolbar can also hold draft content.
     const outside = n => {
       if (n === e || blank(n)) return null;
@@ -315,6 +346,7 @@ JS_COMPOSE_STATE = (
       }
       if (n.nodeType !== Node.ELEMENT_NODE) return n.parentElement;
       if (n.namespaceURI!==htmlNamespace) return n;
+      if (tabsterDummy(n)) return null;
       if (editorHelper(n) || viewportStyle(n)) return null;
       if (gutterPicture(n) || hintBlock(n)) return null;
       if (noticeBox(n)) return unexpectedChild(n,noticeItem);
@@ -372,7 +404,8 @@ JS_COMPOSE_STATE = (
       if(n===e)continue;
       const codeLanguage=tag==='code' && n.parentElement.localName==='pre' &&
         n.classList.length===1 && /^language-.+$/.test(n.classList[0]);
-      if(!codeLanguage && !pspan && [...n.classList].some(name=>!editorClass(n,name) && !(n===mention && name==='mention'))){
+      if(!codeLanguage && !pspan && !teamsMention(n) &&
+         [...n.classList].some(name=>!editorClass(n,name) && !(n===mention && name==='mention'))){
         unexpected.push('class on '+tag);
       }
       if(!mention && !pspan && neutral.has(tag) && tag!=='a'){
@@ -382,7 +415,7 @@ JS_COMPOSE_STATE = (
           unexpected.push('styled '+tag);
         }
       }
-      if(!neutral.has(tag)&&!Object.hasOwn(tags,tag)){
+      if(!neutral.has(tag)&&!Object.hasOwn(tags,tag)&&!teamsMention(n)&&!teamsPill(n)){
         unexpected.push(tag);
       }else if(Object.hasOwn(tags,tag)&&!n.closest(ms)){
         markup.push([tags[tag],n.textContent]);
@@ -396,7 +429,7 @@ JS_COMPOSE_STATE = (
       (!neutral.has(n.localName) && !Object.hasOwn(tags,n.localName)));
     const colors=colorRuns(e,ms);
     return {text:e.innerText,rawText:e.textContent,links:nodes.filter(a=>a.matches('a[href]')&&!a.closest(ms))
-      .map(a=>a.getAttribute('href')),mentions:ments.map(n=>n.innerText),markup,colors,unexpected,leftover};
+      .map(a=>a.getAttribute('href')),mentions:ments.map(mentionText),markup,colors,unexpected,leftover};
     """)
 # Your messages with Teams' message id: the body carries an element id content-<n>, n the post time in
 # epoch ms (the id the desktop cache stores as message_id). mid is n only when exactly one content-<n> in
