@@ -3163,14 +3163,17 @@ def readback_norm(text: str) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
-def body_plain(markdown: str) -> str:
+def body_plain(markdown: str, keep_urls: bool = False) -> str:
     """A markdown body as the cache shows it once the stager posts it: the text of drafts_stager.md_to_html (the HTML
-    the stager pastes), then readback_norm. So only what the stager renders as markup loses its marks (**bold**,
-    *italic*, `code`, a link's label, a palette color span, list and heading markers); a literal _ or * stays
-    (fleet_outbox.py, ls *.py, #286). Case is kept. (The cache renders a link as "label (url)"; posted() drops
-    that " (url)" from the post side before comparing.)"""
+    the stager pastes), then readback_norm; keep_urls writes each link as the cache does, "label (url)" (#288). So
+    only what the stager renders as markup loses its marks (**bold**, *italic*, `code`, a link's label, a palette
+    color span, list and heading markers); a literal _ or * stays
+    (fleet_outbox.py, ls *.py, #286). Case is kept. (The cache renders a link as "label (url)"; posted() compares
+    both sides with that " (url)" split off by _link_split and the urls checked apart, #288.)"""
     import drafts_stager
     h = re.sub(r"<br\s*/?>|</(?:p|li|h\d|pre)>", "\n", drafts_stager.md_to_html(markdown or ""))
+    if keep_urls:  # each link the stager pastes, as the cache shows it: "label (url)" (#288)
+        h = re.sub(r'<a\s[^>]*?href="(https?://[^"]*)"[^>]*>(.*?)</a>', r"\2 (\1)", h, flags=re.S)
     return readback_norm(htmllib.unescape(re.sub(r"<[^>]+>", "", h)))
 
 
@@ -3180,9 +3183,36 @@ def body_forms(markdown: str) -> set[str]:
     return {k for k in (body_plain(markdown), readback_norm(markdown or "")) if k}
 
 
+_CACHE_LINK = re.compile(r" \(<?(https?://[^\s)>]*)>?\)")
+
+
+def _link_split(text: str) -> tuple[str, dict[int, str]]:
+    """Text as the cache shows it, split into the text with each " (url)" after a link label dropped, and those
+    urls by where they sat in that text. So [label](url), "label (url)" and label alone share one text (#288)."""
+    parts, urls, at = [], {}, 0
+    for x in _CACHE_LINK.finditer(text):
+        parts.append(text[at:x.start()])
+        urls[sum(map(len, parts))] = x.group(1).rstrip("/")
+        at = x.end()
+    parts.append(text[at:])
+    return "".join(parts), urls
+
+
+def _same_links(a: dict[int, str], b: dict[int, str]) -> bool:
+    """Links both sides spell out are the same url; a label without its url on one side is no conflict."""
+    return all(a[i] == b[i] for i in a.keys() & b.keys())
+
+
 def _post_key(text: str) -> str:
     """A cached post's text for matching: readback_norm, minus the " (url)" the cache adds after a link label."""
-    return re.sub(r" \(<?https?://[^\s)]*>?\)", "", readback_norm(text))
+    return _link_split(readback_norm(text))[0]
+
+
+def _body_links(markdown: str) -> list[tuple[str, dict[int, str]]]:
+    """The (text, urls) a faithful post of this body has: as the stager pastes it with each link the way the cache
+    shows ("label (url)") so a url the body names is kept for the comparison, plus the markdown as written."""
+    forms = {body_plain(markdown, keep_urls=True), readback_norm(markdown or "")}
+    return [_link_split(f) for f in forms if f]
 
 
 def _iso_z(ms: int) -> str:
@@ -3202,9 +3232,9 @@ def _mention_keys(markdown: str, names: list[str]) -> set[str]:
     """The forms a body sent with these mentions can take, @ dropped from word starts: as written, and as the
     stager posts it (each mention typed first, then the body without its @Name literals)."""
     import drafts_stager
-    plain = body_plain(drafts_stager.strip_mention_literals(markdown, names))
-    return {k for k in (_AT_WORD.sub(r"\1", body_plain(markdown)), _AT_WORD.sub(r"\1", " ".join(names) + " " + plain))
-            if k}
+    plain = body_plain(drafts_stager.strip_mention_literals(markdown, names), keep_urls=True)  # urls kept, #288
+    return {k for k in (_AT_WORD.sub(r"\1", body_plain(markdown, keep_urls=True)),
+                        _AT_WORD.sub(r"\1", " ".join(names) + " " + plain)) if k}
 
 
 def posted(thread_id: str, since: str | None = None, body_file: str | os.PathLike | None = None,
@@ -3269,14 +3299,17 @@ def posted(thread_id: str, since: str | None = None, body_file: str | os.PathLik
     if body is None:
         return {**out, "exit": 0}
     matched, near = [], []
-    keys = _mention_keys(md, names) if names else None
-    forms = body_forms(md)
+    keys = [_link_split(k) for k in _mention_keys(md, names)] if names else None
+    forms = _body_links(md)
+    body = _link_split(body)[0]
     for m, p in zip(rows, out["posts"]):
-        key = _post_key(m.get("text") or "")
+        key, links = _link_split(readback_norm(m.get("text") or ""))
         if keys is None:
-            p["matches"] = key in forms
+            p["matches"] = any(key == f and _same_links(links, u) for f, u in forms)
         else:
-            p["matches"] = _AT_WORD.sub(r"\1", key) in keys and all(_mention_present(key, n) for n in names)
+            bare, bare_links = _link_split(_AT_WORD.sub(r"\1", readback_norm(m.get("text") or "")))
+            p["matches"] = (any(bare == k and _same_links(bare_links, u) for k, u in keys)
+                            and all(_mention_present(key, n) for n in names))
         if p["matches"]:
             matched.append(p["message_id"])
         else:

@@ -6,6 +6,9 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Fixed
+- `drafts posted` and `drafts delivered` now match a body that keeps a link in the cache's `label (url)` form, as a body copied from a post's `text` does (#288, found on a live read-back that returned `not_found`). `[label](url)`, `label (url)` and the label alone are one post. Where both sides spell out a link's url they must agree, which is stricter than before: a Markdown link to another url no longer matches a post whose label is the same.
+
 ## [1.71.2] - 2026-12-14
 
 ### Fixed

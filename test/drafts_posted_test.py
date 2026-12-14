@@ -228,6 +228,21 @@ class LinkFormsTest(PostedBase):
             with self.subTest(body=body):
                 self.assertEqual(self.match(body), (1, []))
 
+    def test_a_link_in_code_or_escaped_stays_literal_text(self):
+        html = r"<p>run <code>[a](https://example.test/1)</code> and [b](https://example.test/2) now</p>"
+        self.assertEqual(self.match("run `[a](https://example.test/1)` and \\[b](https://example.test/2) now\n", html),
+                         (0, [str(T0 + 20)]))
+
+    def test_with_a_mention_the_url_still_has_to_agree(self):
+        html = "<p>" + pill("Bob Builder") + ' ping about <a href="https://example.test/plan">the plan</a></p>'
+        for body, want in (("ping @Bob Builder about the plan (https://example.test/plan)\n", 0),
+                           ("ping @Bob Builder about [the plan](https://example.test/other)\n", 1)):
+            with self.subTest(body=body):
+                self.body.write_text(body, encoding="utf-8")
+                r = drafts.posted(OTHER, body_file=self.body, mentions=["Bob Builder"],
+                                  data=make_data([(OTHER, T0 + 20, ME, html)]))
+                self.assertEqual(r["exit"], want, r)
+
 
 class PostedCliTest(PostedBase):
     def run_main(self, *argv, data=None, err=None):
