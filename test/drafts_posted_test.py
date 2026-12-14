@@ -194,6 +194,41 @@ class PostedMentionTest(PostedBase):
         self.assertIn("--body-file", r["error"])
 
 
+class LinkFormsTest(PostedBase):
+    """The cache shows a link as "label (url)" (#288, found on a live read-back): a body that keeps that form, the
+    markdown [label](url) and the label alone are one post; a different url, label or text is still not it."""
+    HTML = '<p>see <a href="https://example.test/d">the doc</a> and <a href="https://example.test/e">the log</a> now</p>'
+
+    def match(self, body, html=None):
+        self.body.write_text(body, encoding="utf-8")
+        r = drafts.posted(OTHER, body_file=self.body, data=make_data([(OTHER, T0 + 20, ME, html or self.HTML)]))
+        return r["exit"], r["match"]["matched"]
+
+    def test_every_link_form_of_the_body_matches(self):
+        for body in ("see [the doc](https://example.test/d) and [the log](https://example.test/e) now\n",
+                     "see the doc (https://example.test/d) and the log (https://example.test/e) now\n",
+                     "see the doc and the log now\n",
+                     "see [the doc](https://example.test/d) and the log (https://example.test/e) now\n",
+                     "see the doc (<https://example.test/d>) and the log (https://example.test/e) now\n"):
+            with self.subTest(body=body):
+                self.assertEqual(self.match(body), (0, [str(T0 + 20)]))
+
+    def test_a_post_with_the_label_alone_matches_a_body_with_the_url(self):
+        self.assertEqual(self.match("see the doc (https://example.test/d) now\n", "<p>see the doc now</p>"),
+                         (0, [str(T0 + 20)]))
+
+    def test_look_alikes_still_refuse(self):
+        for body in ("see the doc (https://example.test/x) and the log (https://example.test/e) now\n",
+                     "see [the doc](https://example.test/x) and [the log](https://example.test/e) now\n",
+                     "see the doc (https://example.test/e) and the log (https://example.test/d) now\n",
+                     "see the docs (https://example.test/d) and the log (https://example.test/e) now\n",
+                     "see the doc (https://example.test/d) and the log (https://example.test/e) now!\n",
+                     "see the doc https://example.test/d and the log https://example.test/e now\n",
+                     "see the doc and the log (https://example.test/x) now\n"):
+            with self.subTest(body=body):
+                self.assertEqual(self.match(body), (1, []))
+
+
 class PostedCliTest(PostedBase):
     def run_main(self, *argv, data=None, err=None):
         out, e = io.StringIO(), io.StringIO()

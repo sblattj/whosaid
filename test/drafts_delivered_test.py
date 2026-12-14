@@ -142,6 +142,16 @@ class Delivered(Base):
         self.assertEqual(r["server_time"], drafts._iso_z(T0 + 5_123))  # server arrival, not the client clock
         self.assertIsNone(r["browser"])
 
+    def test_a_body_in_the_caches_link_form_confirms(self):
+        self.body.write_text("the two records are in, see the doc (https://example.com/d).\n", encoding="utf-8")
+        r = self.delivered(raw_store((NOTES, T0 + 5_000, ME, POSTED_HTML)), browser=False)
+        self.assertEqual((r["verified"], r["source"], r["message_id"], r["exit"]), (True, "app", str(T0 + 5_000), 0), r)
+
+    def test_a_body_with_another_url_is_not_found(self):
+        self.body.write_text("the two records are in, see the doc (https://example.com/other).\n", encoding="utf-8")
+        r = self.delivered(raw_store((NOTES, T0 + 5_000, ME, POSTED_HTML)), browser=False, wait=0)
+        self.assertEqual((r["verified"], r["reason"], r["exit"]), (False, "not_found", 3), r)
+
     def test_waits_for_the_cache_to_catch_up(self):
         r = self.delivered(raw_store(), raw_store(), raw_store((NOTES, T0 + 5_000, ME, POSTED_HTML)), browser=False)
         self.assertTrue(r["verified"], r)
