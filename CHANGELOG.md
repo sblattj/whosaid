@@ -6,6 +6,8 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.71.0] - 2026-12-14
+
 ### Added
 - `drafts delivered` (and the MCP tool `whosaid_draft_delivered`) confirms a send landed (#288). It polls until `--wait` (default 60 s): the Teams app's offline cache first, then the chat as rendered on an already open Teams page over the read-only CDP reader of `drafts arrived` (the app's DevTools port, then the browser's). It returns one JSON verdict: `verified`, `message_id`, `server_time` (the server's arrival time, never the client clock), `source` (`app` or `browser`), or a `reason` (`not_found`, `several`, `no_id`, `mid_mismatch`, `cannot_tell`, `usage`). Exit 0 verified, 3 unconfirmed, 2 usage. Read-only end to end.
 
