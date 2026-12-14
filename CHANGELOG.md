@@ -6,6 +6,8 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.70.3] - 2026-12-14
+
 ### Fixed
 - `drafts send` no longer refuses a staged draft with a page attached over `content outside the editor (tag i, role none, in chat-pane-gutter-box)` (#287). The `<i>` is a focus dummy from Fluent's focus library (Tabster): an empty `<i>` with `tabindex`, `role=none`, `data-tabster-dummy`, `aria-hidden=true` and a 1px, near-transparent inline style, which Tabster moves next to the focused region, so with an attachment chip one lands in the gutter. Only that exact shape passes, anywhere in the compose footer outside the editor. An `<i>` with any other attribute, a class, a child, text, a picture, generated content, another role or full opacity still refuses, and so does a dummy inside the editor.
 - `drafts send` no longer refuses a staged draft with @mentions over `class on readonly, readonly, mention, mention` (#287). Teams' compose editor holds a picked mention as `<readonly class="skipProofing" itemtype="http://schema.skype.com/Mention" spellcheck="false">` with one plain-text `<mention aria-label mri type>` per word of the name. Only that shape passes, and its name is its words joined by a space, so it still has to match the approved mentions. A `readonly` with another class, attribute, style, text or element, a `readonly` that is not a mention, and a `<mention>` outside one, with a class, a style or an element inside, still refuse.
