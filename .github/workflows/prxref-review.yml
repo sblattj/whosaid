@@ -6,6 +6,9 @@ name: prxref review
 # token; a fork PR gets neither and prxref exits 0 without a review. This
 # workflow never checks out or executes the pull request's code: prxref
 # fetches the diff over the GitHub API from the PR URL alone, from PyPI.
+# It runs on a self-hosted runner on the owner's Mac (label prxref-codex),
+# where prxref reviews with the Codex CLI on the owner's ChatGPT login, and
+# only for pull requests sblattj opened; fork PRs also need approval first.
 on:
   pull_request:
     types: [opened, synchronize, reopened]
@@ -17,7 +20,8 @@ permissions:
 jobs:
   review:
     name: prxref review
-    runs-on: ubuntu-latest
+    if: github.event.pull_request.user.login == 'sblattj'
+    runs-on: [self-hosted, prxref-codex]
     timeout-minutes: 45
     # prxref is non-blocking by design (exits 0 on all network/LLM/forge errors),
     # but continue-on-error provides belt-and-braces protection for CI continuity.
@@ -32,12 +36,10 @@ jobs:
       - name: Run prxref review
         env:
           PRXREF_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PRXREF_LLM_BACKEND: http
-          PRXREF_LLM_BASE_URL: ${{ vars.PRXREF_LLM_BASE_URL }}
-          PRXREF_LLM_API_KEY: ${{ secrets.PRXREF_LLM_API_KEY }}
-          # Opus 5.5 on OpenRouter unless the repository variable overrides it.
-          PRXREF_LLM_MODELS: ${{ vars.PRXREF_LLM_MODELS || 'anthropic/claude-opus-5.5' }}
-          PRXREF_LLM_REASONING_EFFORT: ${{ vars.PRXREF_LLM_REASONING_EFFORT }}
+          # Codex 6.2 Sol through the Codex CLI on the runner's ChatGPT login.
+          PRXREF_LLM_BACKEND: codex-cli
+          PRXREF_LLM_MODELS: gpt-6.2-sol
+          PRXREF_LLM_REASONING_EFFORT: ${{ vars.PRXREF_LLM_REASONING_EFFORT || 'medium' }}
           # Per-WORKER-CHUNK completion budget, not a per-run one. Needs the
           # literal fallback because an unset repository variable renders as
           # the empty string and prxref falls back to 4096, which truncates
