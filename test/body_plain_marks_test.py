@@ -95,8 +95,9 @@ class Posted(unittest.TestCase):
         self.assertEqual((r["exit"], r["match"]["matched"]), (1, []), r)
 
     def test_control_another_authors_post_never_counts(self):
-        r = self.posted(GLOB, (T0 + 1, BOB, ds.md_to_html(GLOB)))
-        self.assertEqual(r["exit"], 1, r)
+        r = self.posted(GLOB, (T0, ME, "<p>an older note</p>"), (T0 + 1, BOB, ds.md_to_html(GLOB)))
+        self.assertEqual(r["self"]["name"], "Ann Example", r)
+        self.assertEqual((r["exit"], r["match"]["matched"]), (1, []), r)
 
     def test_mention_post_with_underscore_matches(self):
         md = "@Bob Builder please check fleet_outbox.py and ls *.py"

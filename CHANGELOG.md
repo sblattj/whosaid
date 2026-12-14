@@ -6,6 +6,13 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Fixed
+- `drafts posted` and `drafts arrived` now match a post whose text has a literal `_` or `*`, such as `fleet_outbox.py` or `ls *.py` (#286). `body_plain` stripped every `*`, `_` and backtick from the draft, but the post side kept them, so `fleetoutbox.py` never equaled `fleet_outbox.py`. It also let a post with those marks missing pass as the draft.
+  - `body_plain` is now the text of the stager's own `md_to_html`, so it can't drift from what the stager pastes. Only real markup loses its marks: `**bold**`, a flanked `*italic*`, `` `code` ``, link labels, palette color spans, and list and heading markers.
+  - A `>` at the start of a line and `_x_` stay as written, because the stager has no quote or underscore emphasis and posts them literally.
+  - Both verbs also accept the draft exactly as written, for a plain-text paste.
+  - `same_message` (mark-sent, the sender, chat history) is unchanged: it drops the same marks from both sides.
+
 ## [1.70.1] - 2026-12-14
 
 ### Fixed

@@ -3160,14 +3160,20 @@ def readback_norm(text: str) -> str:
 
 
 def body_plain(markdown: str) -> str:
-    """A markdown body as the cache shows it once posted: [label](url) becomes label, a color span its text, the markers * _ `
-    and leading list, heading and quote markers go, case is kept, then readback_norm. (The cache renders a
-    link as "label (url)"; posted() drops that " (url)" from the post side before comparing.)"""
-    s = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", markdown or "")
-    s = re.sub(r"</?span\b[^>]*>", "", s, flags=re.I)  # a color span (#283) posts as its text
-    s = re.sub(r"^[ \t]*(?:[-+*]|\d+\.|#{1,6}|>)[ \t]+", "", s, flags=re.M)
-    s = re.sub(r"[*_`]", "", s)
-    return readback_norm(s)
+    """A markdown body as the cache shows it once the stager posts it: the text of drafts_stager.md_to_html (the HTML
+    the stager pastes), then readback_norm. So only what the stager renders as markup loses its marks (**bold**,
+    *italic*, `code`, a link's label, a palette color span, list and heading markers); a literal _ or * stays
+    (fleet_outbox.py, ls *.py, #286). Case is kept. (The cache renders a link as "label (url)"; posted() drops
+    that " (url)" from the post side before comparing.)"""
+    import drafts_stager
+    h = re.sub(r"<br\s*/?>|</(?:p|li|h\d|pre)>", "\n", drafts_stager.md_to_html(markdown or ""))
+    return readback_norm(htmllib.unescape(re.sub(r"<[^>]+>", "", h)))
+
+
+def body_forms(markdown: str) -> set[str]:
+    """The texts a faithful post of this body has: as the stager pastes it (body_plain), and as written (a
+    plain-text paste of the markdown, marks and all)."""
+    return {k for k in (body_plain(markdown), readback_norm(markdown or "")) if k}
 
 
 def _post_key(text: str) -> str:
@@ -3255,10 +3261,11 @@ def posted(thread_id: str, since: str | None = None, body_file: str | os.PathLik
         return {**out, "exit": 0}
     matched, near = [], []
     keys = _mention_keys(md, names) if names else None
+    forms = body_forms(md)
     for m, p in zip(rows, out["posts"]):
         key = _post_key(m.get("text") or "")
         if keys is None:
-            p["matches"] = key == body
+            p["matches"] = key in forms
         else:
             p["matches"] = _AT_WORD.sub(r"\1", key) in keys and all(_mention_present(key, n) for n in names)
         if p["matches"]:

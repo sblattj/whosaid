@@ -55,7 +55,7 @@ class PostedTest(PostedBase):
         self.assertEqual(drafts.readback_norm(" a⁠b​‌‍﻿ c \n\t d "), "ab c d")
         self.assertEqual(drafts.readback_norm("Keep, CASE."), "Keep, CASE.")
         self.assertEqual(drafts.body_plain("# Head\n> quoted *it* `x` _y_\n1. one\n[a](http://x.test/1) b"),
-                         "Head quoted it x y one a b")
+                         "Head > quoted it x _y_ one a b")  # the stager has no quote or _ emphasis (#286)
         self.assertEqual(drafts.body_plain('the <span style="color:red">staging</SPAN> hosts'), "the staging hosts")
 
     def test_own_post_matches_despite_word_joiner_and_nbsp(self):

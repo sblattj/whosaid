@@ -122,8 +122,9 @@ def key(text: str) -> str:
 
 
 def body_keys(markdown: str, mentions: list[str]) -> set[str]:
-    """Every form the body may take once rendered: as written, and with the mentions the stager types first."""
-    out = {key(drafts.body_plain(markdown))}
+    """Every form the body may take once rendered: as the stager pastes it, as written (a plain-text paste, #286),
+    and with the mentions the stager types first."""
+    out = {key(f) for f in drafts.body_forms(markdown)}
     names = [" ".join(n.split()) for n in mentions if n.strip()]
     if names:
         plain = key(drafts.body_plain(ds.strip_mention_literals(markdown, names)))
