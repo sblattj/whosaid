@@ -78,6 +78,35 @@ class MdToHtml(unittest.TestCase):
         h = ds.md_to_html("snake_case_name and 2 * 3 * 4")
         self.assertNotIn("<i>", h)
 
+    def test_backslash_escapes_are_literal_characters(self):
+        """#290: a markdown-escaped \\* posts as a literal *, the backslash gone (CommonMark escapes)."""
+        cases = {
+            r"- src/\*\*": "<ul><li>src/**</li></ul>",
+            r"a \_b\_ c": "<p>a _b_ c</p>",
+            r"\*not italic\*": "<p>*not italic*</p>",
+            r"\*\*not bold\*\*": "<p>**not bold**</p>",
+            r"\`not code\`": "<p>`not code`</p>",
+            r"\[x\](https://example.com)": "<p>[x](https://example.com)</p>",
+            r"\<b\> \& \#": "<p>&lt;b&gt; &amp; #</p>",
+            r"one \\ two": "<p>one \\ two</p>",
+            r"\\*kept italic*": "<p>\\<i>kept italic</i></p>",
+        }
+        for md, want in cases.items():
+            self.assertEqual(ds.md_to_html(md), want, md)
+
+    def test_backslash_before_other_characters_stays(self):
+        self.assertEqual(ds.md_to_html(r"C:\Users\me and \n and \é"), r"<p>C:\Users\me and \n and \é</p>")
+        self.assertEqual(ds.md_to_html("trailing \\"), "<p>trailing \\</p>")
+
+    def test_backslashes_inside_code_stay_as_typed(self):
+        self.assertEqual(ds.md_to_html(r"run `ls src/\*\*` now"), r"<p>run <code>ls src/\*\*</code> now</p>")
+        self.assertEqual(ds.md_to_html("```\nsrc/\\*\\*\n```"), "<pre><code>src/\\*\\*</code></pre>")
+        self.assertEqual(ds.md_to_html(r"`a\` and \*"), r"<p><code>a\</code> and *</p>")
+
+    def test_body_plain_of_an_escaped_body_matches_the_post(self):
+        """#290 with #286: drafts posted/arrived expect the text the stager pastes, so src/\\*\\* means src/**."""
+        self.assertEqual(drafts.body_plain("- src/\\*\\* and fleet\\_outbox.py"), "src/** and fleet_outbox.py")
+
     def test_teams_tab_regex_is_anchored_to_the_host(self):
         for u in ("https://teams.cloud.microsoft/v2/", "https://teams.microsoft.com/_#/conversations",
                   "https://TEAMS.microsoft.com/"):
