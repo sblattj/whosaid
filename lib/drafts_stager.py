@@ -884,9 +884,14 @@ JS_MENU = """return (async()=>{await new Promise(r=>setTimeout(r,1200));const m=
 if(!m)return null;const r=m.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()"""
 JS_CARET = """const e=ED();e.focus();const r=document.createRange();r.selectNodeContents(e);r.collapse(false);
 const x=getSelection();x.removeAllRanges();x.addRange(r);return null"""
-JS_FINAL = "const e=ED();return {len:e.innerText.trim().length,links:e.querySelectorAll('a').length}"
+# The compose box's length, counted the way _RUN_BLANK sees blank (#295): invisible characters the editor leaves
+# behind (U+200B/200C/200D/2060/FEFF; JS trim() keeps all but FEFF) are dropped, then the text is trimmed. Every
+# JS_LEN reader compares it with 0 or with another JS_LEN read (insert_mentions adds a typed query's length, and
+# a query holds none of them), so both sides always count the same way.
+_VISIBLE_LEN = "(t=>(t||'').replace(/[\\u200b\\u200c\\u200d\\u2060\\ufeff]/g,'').trim().length)"
+JS_FINAL = "const e=ED();return {len:" + _VISIBLE_LEN + "(e.innerText),links:e.querySelectorAll('a').length}"
 JS_COLOR_RUNS = JS_PALETTE + f"return colorRuns(ED(),{json.dumps(MENTION_SEL)})"
-JS_LEN = "return (ED()?.innerText||'').trim().length"
+JS_LEN = "return " + _VISIBLE_LEN + "(ED()?.innerText)"
 _XY = "const xy=e=>{const r=e.getBoundingClientRect();return r.width?{x:r.x+r.width/2,y:r.y+r.height/2}:null};"
 _OPTS = ("const o=[...document.querySelectorAll(" + json.dumps(SUGGEST_SEL) + ")];"
          "const nm=t=>(t||'').replace(/\\s+/g,' ').trim();"
@@ -1548,6 +1553,12 @@ async def new_chat(c: CDP, name: str, group_name: str | None = None) -> tuple[st
         if not box:
             raise StagerError("no To field in the new chat")
         before = await read_to(c)
+        if i == 0 and to_count(before) and to_holds_exactly(before, people):
+            # #296: an earlier run of this stage stopped after its picks and left New message open with exactly
+            # these people in To. Picking again would add them twice; the field is already what this run wants.
+            log(f"to: already holds exactly {', '.join(people)} from an earlier run; continuing (To field: "
+                f"{to_desc(before)})")
+            break
         if i == 0 and to_count(before):  # picks would add to someone else's list (a retry onto an earlier run's)
             raise StagerError(f"the To field already holds {to_desc(before)} from an earlier run; close that new "
                               "message in Teams (or remove those people) and stage again")
@@ -1590,6 +1601,18 @@ def to_count(f: dict) -> int:
     if f.get("count") is not None:
         return f["count"]
     return max(len(f.get("chips") or []), len(f.get("names") or []))
+
+
+def to_holds_exactly(f: dict, people: list[str]) -> bool:
+    """The To field holds exactly PEOPLE (#296): as many people as named, and every name the field lists (its
+    chips, else its label's names) is one of PEOPLE, each once, nobody missing. A collapsed "Selected N users"
+    count with no names to check is never enough."""
+    nm = lambda t: " ".join((t or "").split()).casefold()  # noqa: E731
+    want = sorted(nm(p) for p in people)
+    for shown in (f.get("chips") or [], f.get("names") or []):
+        if shown and to_count(f) == len(people) and sorted(nm(s) for s in shown) == want:
+            return True
+    return False
 
 
 def to_desc(f: dict) -> str:
