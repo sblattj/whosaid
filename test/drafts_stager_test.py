@@ -1622,6 +1622,26 @@ class EndToEnd(unittest.TestCase):
         self.assertNotIn("paste", f.ops)
         f.never_sent(self)
 
+    def test_new_chat_group_rerun_keeps_the_group_name_it_already_typed(self):  # #296: never typed twice
+        f = self.earlier_new_chat(["Alice Adams", "Bob Brown"], rail=["Zed"], people=["Alice Adams", "Bob Brown"])
+        f.group_name_open, f.group_name = True, "Launch crew"
+        r = self.run_stager(f, "--group-name", "Launch crew", chat="Alice Adams, Bob Brown")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(f.group_name, "Launch crew")
+        self.assertNotIn("people_find", f.ops)
+        self.assertTrue(f.compose.startswith("Hi **Ann**"))
+        f.never_sent(self)
+
+    def test_new_chat_group_rerun_refuses_another_group_name(self):  # #296
+        f = self.earlier_new_chat(["Alice Adams", "Bob Brown"], rail=["Zed"], people=["Alice Adams", "Bob Brown"])
+        f.group_name_open, f.group_name = True, "Other crew"
+        r = self.run_stager(f, "--group-name", "Launch crew", chat="Alice Adams, Bob Brown")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("Group name box already holds", r.stderr)
+        self.assertEqual(f.group_name, "Other crew")
+        self.assertNotIn("paste", f.ops)
+        f.never_sent(self)
+
     def test_new_chat(self):
         f = self.fake(people=["Ann Leeson", "Ann Lee"])
         r = self.run_stager(f, "--new-chat")
@@ -2608,6 +2628,40 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(f.compose, "precious")
 
 
+class ToHoldsExactly(unittest.TestCase):
+    """#296: the To field an earlier --new-chat run left is reused only when it holds exactly these people."""
+
+    def f(self, chips=(), aria="", count=None):
+        names = [n.strip() for n in re.sub(r"^To:\s*", "", aria).split(",") if n.strip()]
+        return {"aria": aria, "text": "", "chips": list(chips), "names": names, "count": count}
+
+    def test_exact_person_from_chips_and_label(self):
+        self.assertTrue(ds.to_holds_exactly(self.f(["Ann Lee"], "To: Ann Lee"), ["Ann Lee"]))
+        self.assertTrue(ds.to_holds_exactly(self.f(["ann  lee"]), ["Ann Lee"]))
+
+    def test_two_people_any_order(self):
+        self.assertTrue(ds.to_holds_exactly(self.f(["Bob Ray", "Ann Lee"], "To: Ann Lee, Bob Ray"), ["Ann Lee", "Bob Ray"]))
+
+    def test_a_first_name_draft_matches_the_full_name_it_picked(self):
+        self.assertTrue(ds.to_holds_exactly(self.f(["Ann Lee"]), ["Ann"]))
+        self.assertFalse(ds.to_holds_exactly(self.f(["Annie Lee"]), ["Ann"]))
+
+    def test_someone_else_extra_or_missing_people_refuse(self):
+        self.assertFalse(ds.to_holds_exactly(self.f(["Zed Zee"]), ["Ann Lee"]))
+        self.assertFalse(ds.to_holds_exactly(self.f(["Ann Lee", "Zed Zee"]), ["Ann Lee"]))
+        self.assertFalse(ds.to_holds_exactly(self.f(["Ann Lee"]), ["Ann Lee", "Bob Ray"]))
+        self.assertFalse(ds.to_holds_exactly(self.f(["Ann Lee", "Ann Lee"]), ["Ann Lee", "Bob Ray"]))
+
+    def test_chips_and_label_must_agree(self):
+        self.assertFalse(ds.to_holds_exactly(self.f(["Ann Lee"], "To: Zed Zee"), ["Ann Lee"]))
+        self.assertFalse(ds.to_holds_exactly(self.f(["Zed Zee"], "To: Ann Lee"), ["Ann Lee"]))
+
+    def test_a_collapsed_count_with_no_names_is_never_enough(self):
+        self.assertFalse(ds.to_holds_exactly(self.f(count=1), ["Ann Lee"]))
+        self.assertFalse(ds.to_holds_exactly(self.f(["Ann Lee"], count=2), ["Ann Lee"]))
+        self.assertFalse(ds.to_holds_exactly(self.f(), ["Ann Lee"]))
+
+
 class ComposeLenJs(unittest.TestCase):
     """#295: JS_LEN and JS_FINAL, the real JavaScript, run under bun against a stub editor."""
 
@@ -2617,6 +2671,9 @@ class ComposeLenJs(unittest.TestCase):
     def run_js(self, js: str, texts: list[str]) -> list:
         import shutil
         if not shutil.which("bun"):
+            if os.environ.get("WHOSAID_REQUIRE_DOM_TEST") == "1":
+                self.fail("bun is not installed (WHOSAID_REQUIRE_DOM_TEST=1)")
+            print("SKIP ComposeLenJs: bun is not installed", file=sys.stderr)
             self.skipTest("bun is not installed")
         prog = ("const texts=" + json.dumps(texts) + ";const out=[];for(const t of texts){"
                 "const ED=()=>({innerText:t,querySelectorAll:()=>[]});out.push((function(){" + js + "})());}"

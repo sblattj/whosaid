@@ -644,7 +644,10 @@ whosaid drafts html                             # review page of every open draf
   `--new-chat` draft, is opened with **New message**: it picks each person in the To picker and Teams itself
   shows the chat those people already have, else a new one (the stager tells them apart by the thread id and
   reports `"existing_chat": true` for the first). `drafts new --group-name NAME` starts a new group with that
-  name even when the people already have one (Teams' **Add group name**). Any other draft opens the chat by
+  name even when the people already have one (Teams' **Add group name**). A rerun after a stage that stopped
+  early reuses the New message it left open when its To field holds exactly these people (and its Group name
+  box, if open, exactly this name); anyone else there still stops it. A compose box holding only invisible
+  characters (U+200B, U+200C, U+200D, U+2060, U+FEFF) counts as empty, so it needs no `--replace`. Any other draft opens the chat by
   exact name (left rail, loading up to 3 more pages through the rail's **See more** control when the chat isn't
   among the visible rows, else search), and when neither has it, falls back to **New message** to that person
   instead of giving up. It pastes the draft

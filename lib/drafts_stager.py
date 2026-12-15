@@ -109,7 +109,7 @@ so it stays valid JSON). A fake dispatches on NAME. Ops and their return values:
                                   (#223); page = a load-next-page treeitem, rows = the rail's treeitem count (#226)
   title        {}                 document.title (string)
   editor_ready {}                 bool, the compose box exists
-  compose_len  {}                 int, trimmed innerText length of the compose box
+  compose_len  {}                 int, trimmed innerText length of the compose box, U+200B/200C/200D/2060/FEFF dropped
   editor_focus {}                 null
   visibility   {}                 document.visibilityState: a "hidden" tab is activated before the rail
                                   click (#174), then the user's front app is put back
@@ -1538,7 +1538,7 @@ async def new_chat(c: CDP, name: str, group_name: str | None = None) -> tuple[st
     Teams starts a new group even when one with these members exists. Returns (NAME, the thread id shown just
     before the last change: resolve_picked must see the pane move off it)."""
     people = split_members(name)
-    stale = None
+    stale, reused_to = None, False
     btn = await chat_view(c)
     if not btn:
         raise StagerError("no New chat control found (signed in?)")
@@ -1558,6 +1558,7 @@ async def new_chat(c: CDP, name: str, group_name: str | None = None) -> tuple[st
             # these people in To. Picking again would add them twice; the field is already what this run wants.
             log(f"to: already holds exactly {', '.join(people)} from an earlier run; continuing (To field: "
                 f"{to_desc(before)})")
+            reused_to = True
             break
         if i == 0 and to_count(before):  # picks would add to someone else's list (a retry onto an earlier run's)
             raise StagerError(f"the To field already holds {to_desc(before)} from an earlier run; close that new "
@@ -1583,7 +1584,14 @@ async def new_chat(c: CDP, name: str, group_name: str | None = None) -> tuple[st
                           f"(To field: {to_desc(last)})")
     if group_name:
         stale = await open_thread_id(c)
-        await set_group_name(c, group_name)
+        shown = await c.ev(op("group_name_value", JS_GROUP_NAME_VALUE)) if reused_to else None
+        if shown == group_name:
+            log(f"group name: already {group_name!r} from an earlier run; continuing")  # #296: never typed twice
+        elif shown:
+            raise StagerError(f"the Group name box already holds {shown!r} from an earlier run, not {group_name!r}; "
+                              "close that new message in Teams and stage again")
+        else:
+            await set_group_name(c, group_name)
     return name, stale
 
 
@@ -1604,15 +1612,26 @@ def to_count(f: dict) -> int:
 
 
 def to_holds_exactly(f: dict, people: list[str]) -> bool:
-    """The To field holds exactly PEOPLE (#296): as many people as named, and every name the field lists (its
-    chips, else its label's names) is one of PEOPLE, each once, nobody missing. A collapsed "Selected N users"
-    count with no names to check is never enough."""
+    """The To field holds exactly PEOPLE (#296): its count is len(PEOPLE), and every list it shows (the chips,
+    the label's names) pairs off one to one with PEOPLE, nobody missing and nobody else. A name matches a person
+    the way pick_person picks: the same name, or a one-word person (a first name) as the name's first word. A
+    collapsed "Selected N users" field with no names to check is never enough, and the lists must all agree."""
     nm = lambda t: " ".join((t or "").split()).casefold()  # noqa: E731
-    want = sorted(nm(p) for p in people)
-    for shown in (f.get("chips") or [], f.get("names") or []):
-        if shown and to_count(f) == len(people) and sorted(nm(s) for s in shown) == want:
-            return True
-    return False
+    want = [nm(p) for p in people]
+    shown = [[nm(x) for x in f.get(k) or []] for k in ("chips", "names")]
+    shown = [s for s in shown if s]
+    if not shown or to_count(f) != len(want):
+        return False
+
+    def same(name: str, person: str) -> bool:
+        return name == person or (" " not in person and name.split(" ")[0] == person)
+
+    def pairs_off(names: list[str], left: list[str]) -> bool:
+        if not names:
+            return not left
+        return any(same(names[0], p) and pairs_off(names[1:], left[:i] + left[i + 1:]) for i, p in enumerate(left))
+
+    return all(len(s) == len(want) and pairs_off(s, want) for s in shown)
 
 
 def to_desc(f: dict) -> str:
