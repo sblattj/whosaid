@@ -39,6 +39,7 @@ class WriterGone(unittest.TestCase):
         m = {"started": time.time() - 60, "ended": False, "updated": time.time(), **meta}
         self.jl.write_text(json.dumps({"meta": m}) + "\n"
                            + json.dumps({"t": 1, "n": 0, "clock": "10:00:01", "who": "them", "text": "hi"}) + "\n")
+        live.os.utime(self.jl, (m["updated"], m["updated"]))  # written when it says it was
 
     def test_the_writer_stamps_its_pid_and_boot(self):
         live.write_session(self.jl.with_suffix(".md"), self.jl, time.time(), [], ended=False)
@@ -73,8 +74,28 @@ class WriterGone(unittest.TestCase):
             self.assertEqual(live.main(["show", "--into", str(self.into)]), 0)
         self.assertIn("stale)", out.getvalue())
 
-    def test_follow_ends_a_session_whose_writer_is_gone(self):
+    def test_follow_rides_through_a_restart_of_the_writer(self):
+        """autorecord restarts a crashed live run on the same session after 5, 15 or 45 s: the
+        follower must not end it in that gap, and must print the restarted writer's lines."""
         self.session(pid=dead_pid(), boot=live.boot_id())
+        out, polls = io.StringIO(), []
+
+        def restart(_s):
+            polls.append(1)
+            if len(polls) == 3:  # the new writer: same session, a live pid, one more line
+                m = {"started": time.time() - 60, "ended": False, "updated": time.time(),
+                     "pid": live.os.getpid(), "boot": live.boot_id()}
+                self.jl.write_text(json.dumps({"meta": m}) + "\n" + "".join(
+                    json.dumps({"t": t, "n": n, "clock": "10:00:01", "who": "them", "text": x}) + "\n"
+                    for n, (t, x) in enumerate(((1, "hi"), (90, "after restart")))))
+        live.follow_stream(self.into, lambda e: True, fmt="jsonl", once=True, poll=0.01,
+                           deadline=time.monotonic() + 0.5, out=out, sleep=restart)
+        events = [json.loads(x) for x in out.getvalue().splitlines()]
+        self.assertEqual([e.get("text") for e in events if e["event"] == "turn"], ["hi", "after restart"], events)
+        self.assertNotIn("ended", [e["event"] for e in events])
+
+    def test_follow_ends_a_session_whose_writer_is_gone(self):
+        self.session(pid=dead_pid(), boot=live.boot_id(), updated=time.time() - live.WRITER_GONE_GRACE - 1)
         out = io.StringIO()
         t0 = time.monotonic()
         live.follow_stream(self.into, lambda e: True, fmt="jsonl", once=True, poll=0.01,
