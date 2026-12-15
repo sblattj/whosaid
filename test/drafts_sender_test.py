@@ -61,6 +61,7 @@ class FakeTeams:
         self.tid, self.text, self.links, self.mentions = tid, text, list(links), list(mentions)
         self.chips, self.hidden, self.extra_send, self.sends_ok = list(chips), hidden, extra_send, sends_ok
         self.pages = pages
+        self.unexpected: list[str] = []  # unstaged elements or styles the box reports (#291)
         self.url = url or "https://teams.cloud.microsoft/v2/"
         self.own: list[dict] = []
         self.calls: list[tuple[str, dict]] = []
@@ -145,7 +146,7 @@ class FakeTeams:
             return {"text": self.text, "rawText": self.text, "leftover": False,
                     "links": list(self.links), "mentions": list(self.mentions),
                     "markup": [["strong", "two"], ["ul", "onetwo"], ["li", "one"], ["li", "two"]]
-                    if self.text else [], "unexpected": []}
+                    if self.text else [], "unexpected": list(self.unexpected)}
         if op == "footer_chip_names":
             return list(self.chips)
         if op == "title":
@@ -1294,6 +1295,132 @@ class ApprovalBinding(SendBase):
                 self.assertIn(error, out["error"])
         finally:
             drafts.release_lock()
+
+
+class RetryField(SendBase):
+    """#291: every not_sent receipt carries a boolean retry. true: re-stage the same draft (no new approval)
+    and send once more can work. false: stop, the same staged text, approval or setup is refused again."""
+
+    def retry(self, r, want):
+        self.assertEqual((r["result"], r["sent"]), ("not_sent", False), r)
+        self.assertIs(r.get("retry"), want, r)
+
+    def test_switch_off_is_stop(self):
+        did = self.staged()
+        with patch.dict(os.environ, {dsend.SWITCH: ""}):
+            self.retry(self.send(self.fake(), did), False)
+
+    def test_hidden_page_is_retry(self):
+        did = self.staged()
+        self.retry(self.send(self.fake(hidden=True), did), True)
+
+    def test_changed_box_text_is_retry(self):
+        did = self.staged()
+        self.retry(self.send(self.fake(text=BOX_TEXT.replace("two records", "two recordz")), did), True)
+
+    def test_missing_chip_is_retry(self):
+        did = self.staged()
+        self.retry(self.send(self.fake(chips=()), did), True)
+
+    def test_unexpected_class_is_stop(self):
+        did = self.staged()
+        f = self.fake()
+        f.unexpected = ["class on code"]
+        r = self.send(f, did)
+        self.assertIn("unexpected elements or formatting", r["error"])
+        self.retry(r, False)
+
+    def test_a_stop_reason_beside_a_retry_reason_is_stop(self):
+        did = self.staged()
+        f = self.fake(text=BOX_TEXT.replace("two records", "two recordz"))
+        f.unexpected = ["class on code"]
+        self.retry(self.send(f, did), False)
+
+    def test_approval_mismatch_is_stop(self):
+        did = self.staged()
+        self.retry(self.send(self.fake(), did, expect_hash="0" * 16), False)
+
+    def test_verified_not_staged_is_retry(self):
+        did = self.staged()
+        m = drafts.load(did)
+        m["status"] = "verified"
+        drafts.save(m)
+        r = self.send(self.fake(), did)
+        self.assertIn("not 'staged'", r["error"])
+        self.retry(r, True)
+
+    def test_edited_after_verify_is_stop(self):
+        did = self.staged()
+        (drafts.ddir(did) / "draft.md").write_text(MD + "\nmore\n")
+        self.retry(self.send(self.fake(), did), False)
+
+    def test_chat_not_open_is_retry(self):
+        did = self.staged()
+        self.retry(self.send(self.fake(tid=OTHER_TID), did), True)
+
+    def test_no_teams_page_is_retry(self):
+        did = self.staged()
+        self.retry(self.send(self.fake(url="https://example.com/"), did), True)
+
+    def test_two_send_controls_is_stop(self):
+        did = self.staged()
+        self.retry(self.send(self.fake(extra_send=True), did), False)
+
+    def test_outbox_lock_busy_is_retry(self):
+        did = self.staged()
+        drafts.acquire_lock("fixture stage")
+        try:
+            r = self.send(self.fake(), did)
+        finally:
+            drafts.release_lock()
+        self.assertIn("outbox locked", r["error"])
+        self.retry(r, True)
+
+    def test_second_send_is_stop(self):
+        did = self.staged()
+        self.assertEqual(self.send(self.fake(), did)["exit"], 0)
+        m = drafts.load(did)
+        m["status"] = "staged"
+        drafts.save(m)
+        self.retry(self.send(self.fake(), did, decision="D-2"), False)
+
+    def test_unknown_draft_is_stop(self):
+        self.retry(drafts.send("fixture-missing", approved_by="a", approval_words="send it", decision_id="d"), False)
+
+    def test_dry_run_refusal_carries_it_too(self):
+        did = self.staged()
+        self.retry(self.send(self.fake(hidden=True), did, dry_run=True), True)
+
+    def test_unconfirmed_is_never_retry(self):
+        did = self.staged()
+        with patch.dict(os.environ, {"WHOSAID_SENDER_CONFIRM": "0.3"}):
+            r = self.send(self.fake(sends_ok=False), did)
+        self.assertEqual(r["result"], "unconfirmed", r)
+        self.assertIs(r.get("retry"), False, r)
+
+    def test_a_sender_without_the_field_reads_as_stop(self):
+        did = self.staged()
+        script = self.root / "old_sender.py"
+        script.write_text('import json, sys\nprint(json.dumps({"ok": False, "result": "not_sent", "sent": False, '
+                          '"error": "x", "retry": "yes"}))\nsys.exit(1)\n')
+        with patch.dict(os.environ, {"WHOSAID_DRAFTS_SENDER": shlex.join([sys.executable, str(script)])}):
+            self.retry(self.send(self.fake(), did), False)
+
+    def test_mcp_refusal_carries_it(self):
+        did = self.staged()
+        out = ApprovalBinding.mcp(self, did, self.fake(hidden=True), drafts.content_hash(drafts.load(did)), TID)
+        self.retry(out, True)
+
+    def test_cli_and_usage_refusals_carry_it(self):
+        did = self.staged()
+        env = {**os.environ, "WHOSAID_PYTHON": sys.executable}
+        for argv, want in ((["drafts", "send", "--invalid"], False),
+                           (["drafts", "send", did, "--approved-by", "a", "--approval-words", "send it",
+                             "--decision-id", "d", "--expect-hash", drafts.content_hash(drafts.load(did)),
+                             "--expect-thread-id", TID, "--cdp-port", str(self.fake(hidden=True).port)], True)):
+            p = subprocess.run([str(ROOT / "whosaid"), *argv], env=env, capture_output=True, text=True, timeout=60)
+            out = json.loads(p.stdout.strip().splitlines()[-1])
+            self.assertIs(out.get("retry"), want, (argv[:3], out, p.stderr[-300:]))
 
 
 # The receipt fields a confirmed native send prints (what an outbox reading the receipt checks), and the
