@@ -6,6 +6,8 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.72.0] - 2026-12-14
+
 ### Added
 - A refused `drafts send` (and `whosaid_draft_send`) receipt, `result: "not_sent"`, now carries a boolean `retry` (#291, item 3 of #287), so a caller sending on someone's behalf can tell "re-stage and send again" from "stop" without matching the `error` prose. `true` when the page refused, not the draft: the chat is not open or the Teams page is hidden or missing, the compose box text, links, mentions or chips no longer match, the draft is verified but not staged, or another stage or send holds the lock. `false` for everything the same text, approval or setup hits again: sending off, usage, approval and send-log problems, an unexpected element or class in the box, formatting or colors that differ while the text matches, and any unknown error. Several reasons are `true` only when every one is, and a box that differs while one of your messages already reads as the draft (sent by hand) is `false`, so a retry never posts it twice. `unconfirmed` receipts carry `retry: false`, and a sender result without the field reads as `false`.
 
