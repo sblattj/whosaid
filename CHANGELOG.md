@@ -9,6 +9,107 @@ All notable changes to whosaid are documented here. This project adheres to
 ### Corregido — 2026-12-10
 - La biblioteca actualiza la lista de reuniones cuando el vigilante termina de indexar, sin cerrar la aplicación.
 
+## [1.72.0] - 2026-12-14
+
+### Added
+- A refused `drafts send` (and `whosaid_draft_send`) receipt, `result: "not_sent"`, now carries a boolean `retry` (#291, item 3 of #287), so a caller sending on someone's behalf can tell "re-stage and send again" from "stop" without matching the `error` prose. `true` when the page refused, not the draft: the chat is not open or the Teams page is hidden or missing, the compose box text, links, mentions or chips no longer match, the draft is verified but not staged, or another stage or send holds the lock. `false` for everything the same text, approval or setup hits again: sending off, usage, approval and send-log problems, an unexpected element or class in the box, formatting or colors that differ while the text matches, and any unknown error. Several reasons are `true` only when every one is, and a box that differs while one of your messages already reads as the draft (sent by hand) is `false`, so a retry never posts it twice. `unconfirmed` receipts carry `retry: false`, and a sender result without the field reads as `false`.
+
+## [1.71.5] - 2026-12-15
+
+### Fixed
+- A live session whose `live run` process exited without the end marker no longer reports `active: true` (#293). The session file's meta now carries `pid` and `boot` (this boot of this machine), and while that process is gone `whosaid_live` (MCP) says `active: false` and `live show` says stale at once, instead of after the 90 s window. `live follow` ends such a session after 2 quiet minutes rather than 15, which still rides through autorecord's restart of a crashed live run (5, 15, 45 s). A file from an older whosaid, another Mac or another boot falls back to the time window.
+- `whosaid live account` says why the Teams app's files could not be read (#293): macOS denied access (allow the app running whosaid to access data from other apps, or Full Disk Access), the read timed out (a macOS privacy prompt may be waiting), the store is too big, or the files were changing or damaged on every try. `live run` no longer settles a call's account on its first lookup alone: a miss is looked up again every 30 s, at most 4 more times, and `meta.account` is in the file from the first answer on. A restarted `live run` still keeps what the file says.
+
+## [1.71.4] - 2026-12-14
+
+### Fixed
+- `drafts stage` to a 1:1 whose label is a directory-style name, `Last, First (Org, Role)`, no longer reads it as two or three people and stops with `no person named Last in the To picker` (#292). A comma inside parentheses never splits a name, and `Last` is joined back to `First (...)`, so `Lee, Ann (Org), Chen, Bo (Org)` is still two people.
+- A `--thread-id` ending `@unq.gbl.spaces` is a 1:1 whatever its label says, so it never goes through New message. With a thread id the chat is found by that id first: the rail row carrying it, then, in browser mode only, the Teams deep link `/l/chat/<thread id>/0`, which must show that id and a title naming the chat before anything is typed. When the deep link doesn't open it, search by label follows as before.
+- A `--tab` that the Teams desktop app's port doesn't list now means browser mode (port 9222). The stager used to take the app's port and stop with `no tab <id>`.
+
+## [1.71.3] - 2026-12-14
+
+### Fixed
+- `drafts posted` and `drafts delivered` now match a body that keeps a link in the cache's `label (url)` form, as a body copied from a post's `text` does (#288, found on a live read-back that returned `not_found`). `[label](url)`, `label (url)` and the label alone are one post. Where both sides spell out a link's url they must agree, which is stricter than before: a Markdown link to another url no longer matches a post whose label is the same.
+
+## [1.71.2] - 2026-12-14
+
+### Fixed
+- `drafts arrived` no longer crashes with `ModuleNotFoundError: No module named 'websockets'` on a PyPI install (#289). `websockets>=12` is now a runtime dependency (it was only in the `test` group). From the git install, which runs `lib/drafts.py` on plain `python3`, `drafts arrived` and `drafts delivered` re-run themselves under `uv run --with websockets` when the interpreter lacks it, the way `drafts stage` and `drafts send` already run their CDP child (`delivered --no-browser` never does). Without uv the answer is exit 4 naming the package, never a traceback, and a DevTools socket that refuses after `/json/version` is also exit 4 (`cannot_tell`). A new `runtime_deps_test` fails when any third-party import in `lib/` (lazy and guarded ones included) has no declared dependency, extra or listed reason.
+- A markdown-escaped character in a draft now posts as that character (#290). `- src/\*\*` pasted as `src/\\` (the second backslash in italics), because the stager's renderer had no backslash escapes and paired the two stars. A backslash before ASCII punctuation (`\*`, `\_`, `` \` ``, `\[`, `\<`, `\\`) now makes it literal and goes away, as CommonMark reads it and as the app's draft preview already showed it; inside code spans and fences backslashes stay as typed, and before anything else (`C:\Users`) the backslash stays. `drafts posted`, `arrived` and `delivered` expect the same text, since their body text comes from the renderer (#286).
+
+## [1.71.1] - 2026-12-14
+
+### Fixed
+- `drafts delivered` no longer crashes with a traceback when the browser reader breaks, for example when the `websockets` package is missing and a DevTools port is open (#288). That port counts as unread, its error is kept in `browser.error`, and the cache keeps polling, so the run still ends in one verdict (exit 0 or 3).
+
+## [1.71.0] - 2026-12-14
+
+### Added
+- `drafts delivered` (and the MCP tool `whosaid_draft_delivered`) confirms a send landed (#288). It polls until `--wait` (default 60 s): the Teams app's offline cache first, then the chat as rendered on an already open Teams page over the read-only CDP reader of `drafts arrived` (the app's DevTools port, then the browser's). It returns one JSON verdict: `verified`, `message_id`, `server_time` (the server's arrival time, never the client clock), `source` (`app` or `browser`), or a `reason` (`not_found`, `several`, `no_id`, `mid_mismatch`, `cannot_tell`, `usage`). Exit 0 verified, 3 unconfirmed, 2 usage. Read-only end to end.
+
+### Fixed
+- `drafts posted --thread 48:notes` can now find a send to your own notes chat (#288). The cache decoder dropped the self-chat with the other `48:` system threads; it now keeps it only when asked (`decode(notes=True)`, `load(notes=True)`), so `teams live`, ingest and the draft audit still hide notes-to-self. The cached decode's key includes the flag. Cached messages also carry `server_ms`.
+
+## [1.70.3] - 2026-12-14
+
+### Fixed
+- `drafts send` no longer refuses a staged draft with a page attached over `content outside the editor (tag i, role none, in chat-pane-gutter-box)` (#287). The `<i>` is a focus dummy from Fluent's focus library (Tabster): an empty `<i>` with `tabindex`, `role=none`, `data-tabster-dummy`, `aria-hidden=true` and a 1px, near-transparent inline style, which Tabster moves next to the focused region, so with an attachment chip one lands in the gutter. Only that exact shape passes, anywhere in the compose footer outside the editor. An `<i>` with any other attribute, a class, a child, text, a picture, generated content, another role or full opacity still refuses, and so does a dummy inside the editor.
+- `drafts send` no longer refuses a staged draft with @mentions over `class on readonly, readonly, mention, mention` (#287). Teams' compose editor holds a picked mention as `<readonly class="skipProofing" itemtype="http://schema.skype.com/Mention" spellcheck="false">` with one plain-text `<mention aria-label mri type>` per word of the name. Only that shape passes, and its name is its words joined by a space, so it still has to match the approved mentions. A `readonly` with another class, attribute, style, text or element, a `readonly` that is not a mention, and a `<mention>` outside one, with a class, a style or an element inside, still refuse.
+- Inline code (`skipProofing` on `<code>`) already passed since #282 and keeps its regression tests.
+- The `the draft's chat is not the open chat on exactly one Teams page (none)` refusal after staging another draft is correct and unchanged: staging the second draft opened its chat, and the sender never navigates. Stage the first draft again, then send it.
+
+## [1.70.2] - 2026-12-14
+
+### Fixed
+- `drafts posted` and `drafts arrived` now match a post whose text has a literal `_` or `*`, such as `fleet_outbox.py` or `ls *.py` (#286). `body_plain` stripped every `*`, `_` and backtick from the draft, but the post side kept them, so `fleetoutbox.py` never equaled `fleet_outbox.py`. It also let a post with those marks missing pass as the draft.
+  - `body_plain` is now the text of the stager's own `md_to_html`, so it can't drift from what the stager pastes. Only real markup loses its marks: `**bold**`, a flanked `*italic*`, `` `code` ``, link labels, palette color spans, and list and heading markers.
+  - A `>` at the start of a line and `_x_` stay as written, because the stager has no quote or underscore emphasis and posts them literally.
+  - Both verbs also accept the draft exactly as written, for a plain-text paste.
+  - `same_message` (mark-sent, the sender, chat history) is unchanged: it drops the same marks from both sides.
+
+## [1.70.1] - 2026-12-14
+
+### Fixed
+- `teams compose-dom diff` no longer reports a second Send on the Teams desktop app (#285). A live capture showed the Send button inside a toolbar whose aria-label is also "Send", so `SEND_GUARD` matched both and parity said "send: 2 matches, need 1", even for a capture diffed against itself. A capture now records `outer` (matches that hold another match of the same selector), and parity counts only the innermost ones; two real Send buttons, even in one wrapper, still fail. This was never a wrong press: the stager uses `SEND_GUARD` only to refuse clicks, and the sender presses only when exactly one Send control carries the chat's thread id. `SEND_GUARD` is unchanged.
+- `teams compose-dom diff` accepts a bare skeleton (an older structure probe with no matches) and a capture from before `outer`: it matches the skeleton in jsdom with today's selectors (bun plus the DOM tests' jsdom; without them it exits 2) and notes a side that carries no aria-labels. A clean diff without `--expect` no longer says "matches the baseline".
+
+### Added
+- A live read-only capture of the Teams desktop app's compose box as a fixture (`test/fixtures/compose-dom-diff/desktop-live-collapsed.json`) and a `collapsed-live` baseline pair against the Teams web collapsed skeleton. The app now names its controls `newMessageCommands-*`, like Teams web; the older desktop probe had `sendMessageCommands-*`.
+
+## [1.70.0] - 2026-12-13
+
+### Added
+- `drafts posted --mention NAME` (repeat, in order, the stage file's `mentions`) settles a post staged with picker @mentions straight from the Teams cache (#284). The stager types each mention first and drops the body's `@Name`, so the post never matched the body before and only `drafts arrived` could confirm it, with the chat open. With `--mention`, a post matches the body as written or as the stager posts it, and only when every mention is in it (`@First Last`, or one pill per word); a post missing a mention never matches. The output gains `mentions`. `--mention` needs `--body-file`. Without it nothing changes.
+
+## [1.69.0] - 2026-12-12
+
+### Added
+- Teams text color and highlight in drafts (#283). A draft marks a span inline, `<span style="color:red">..</span>` or `background-color:`, with a palette name, a plain color name, a hex or `rgb()`. The stager pastes that slot's color from Teams' message palette (8 font colors, 8 highlights; a hex goes to the nearest slot); any other HTML, a gray, a nested span or one in code stays literal text. After the paste (and in `--edit-sent`) it reads the colors back and stops with exit 1 when Teams dropped or changed one, naming run counts, never the text. `drafts send` allows exactly those spans inside the editor: the slot's canonical, light-theme or dark-theme color, the editor's recolor classes only with their variables, and highlight tokens. The colored text runs in the box must match the draft's, slot for slot. An off-palette color, a font color as a highlight, any other style, attribute or class, color on a paragraph or link, a colored span the draft lacks or a dropped one, and colored content outside the editor still refuse. The allowed compose forms come from the Teams web client's code and the jsdom suites; they have not yet been checked against a live Teams compose box.
+
+### Fixed
+- Matching a posted message to its draft (send confirm, `mark-sent --check`, posted detection) and the voice lint's word count ignore a draft's span tags, so a colored draft matches the plain text Teams shows (#283).
+
+## [1.68.0] - 2026-12-11
+
+### Added
+- `drafts arrived` and the MCP tool `whosaid_draft_arrived` say whether a sent draft arrived, read from the chat open on the Teams page (desktop app or browser) over read-only CDP (#280). It takes a draft id, or `--thread`, `--since` and `--body-file` like `drafts posted`, and prints the same JSON shape, so an outbox that settles sends from `posted` can call it unchanged. Exit 0 means exactly one of your messages since the send is the body, with its message id; 1 not found; 3 two copies, an id-less match or a different `--mid`; 4 cannot tell (no browser, the chat isn't open, or the loaded messages don't reach back to the send). It never opens, scrolls, clicks or types: its CDP client refuses everything but listing, attaching, detaching and a fixed set of read expressions.
+
+## [1.67.4] - 2026-12-11
+
+### Added
+- `whosaid teams compose-dom capture|diff` (#281): a read-only capture of a Teams compose footer (skeleton plus what each stager selector matches, computed in the page; no text, names or ids) and a diff of a Teams web capture against a Teams desktop app capture, selector by selector. Editor, Attach and Send must each match exactly one control on both sides; `--expect` compares with the committed baseline. `test/compose_dom_diff_test.py` runs it offline on committed web and desktop skeletons, so a compose change on either side, or a selector edit, fails with the selector that moved.
+
+## [1.67.3] - 2026-12-11
+
+### Fixed
+- `drafts send` accepts inline code in a staged draft (#282). 1.67.2 and earlier refused it with "the compose box contains unexpected elements or formatting: class on code": the Teams desktop app puts `skipProofing` on every inline `<code>` in the compose box, and CKEditor puts `ck-code_selected` on the inline code span holding the caret (as it puts `ck-link_selected` on a link). Exactly those two classes are allowed, on inline `<code>` only; any other class, either one mixed with a foreign class, either one on another tag, or either one on a code block's `<code>` still refuses.
+
+## [1.67.2] - 2026-12-11
+
+### Fixed
+- `drafts new --new` (MCP `separate=true`) always makes a separate draft again (#279). Since 1.55.0 (#246), with `[drafts] always_merge` on (the default) it was ignored and the new message was folded into the open draft to the same recipient, even one already delivered by another sender, which then had to be closed by hand. A plain `new` still joins the open draft, `--supersedes` still makes a second one, a draft marked sent is never joined, and `always_merge` now only controls the word-limit skip on merged drafts. The `separate_ignored` result field is gone.
+
 ## [1.67.1] - 2026-12-11
 
 ### Fixed

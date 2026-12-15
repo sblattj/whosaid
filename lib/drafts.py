@@ -18,7 +18,12 @@ when the user stages them.
     whosaid drafts stale-check [WS] [ID] [--json]         new statements since each draft was verified
     whosaid drafts stage ID|--all [--dry-run] [--tab TARGET] [--ws WS] [--force]
     whosaid drafts stage-file FILE [--dry-run] [--replace] [--tab TARGET]
-    whosaid drafts posted --thread TID [--since ISO] [--body-file F] [--json]   read-only: your own posts in a thread
+    whosaid drafts posted --thread TID [--since ISO] [--body-file F [--mention NAME ...]] [--json]   read-only: your own posts in a thread
+    whosaid drafts arrived (ID | --thread TID --since ISO --body-file F [--mention NAME]) [--mid MID] [--json]
+                                                          read-only CDP: did the sent draft arrive (#280)
+    whosaid drafts delivered (ID | --thread TID --since ISO --body-file F [--mention NAME]) [--mid MID] [--wait S]
+                             [--interval S] [--no-browser] [--cdp-port N] [--json]
+                                                          read-only: did a send land? app cache, then CDP (#288)
     whosaid drafts send ID (--approved-by NAME --approval-words "..." --decision-id DID
                          --expect-hash H --expect-thread-id TID | --approval-file F [--snapshot])
                        [--dry-run] [--tab TARGET]
@@ -93,6 +98,7 @@ from __future__ import annotations
 import argparse
 import difflib
 import hashlib
+import importlib.util
 import html as htmllib
 import json
 import os
@@ -776,10 +782,9 @@ def new(to: str, topic: str, pages: list[str] | None = None, supersedes: str | N
     ws = the workspace whose chats show what already went out (else WHOSAID_WORKSPACE): staged drafts to
     this recipient that it shows as sent are closed first, so the new message starts fresh (#228).
 
-    supersedes makes a second draft instead of joining; so does separate=True (CLI --new), but only when
-    the workspace sets [drafts] always_merge = false: by default (#246) an open draft to the same recipient
-    is always joined, the merged message may run past the word limit, and the user reviews it before
-    sending. thread_id = the
+    supersedes makes a second draft instead of joining; so does separate=True (CLI --new), always (#279):
+    without either, an open draft to the same recipient is joined (#246), the merged message may run past
+    the word limit, and the user reviews it before sending. A sent draft is never joined. thread_id = the
     chat's Teams thread id; without one (and not new_chat) it is filled from the Teams desktop cache
     when exactly one cached chat carries the recipient's name."""
     to, topic = (to or "").strip(), (topic or "").strip()
@@ -801,18 +806,13 @@ def new(to: str, topic: str, pages: list[str] | None = None, supersedes: str | N
     closed, check_errors = _close_sent_rivals(clash, ws)
     if closed:  # #228: a staged draft that already went out is closed, never built on
         clash = [d for d in clash if d["id"] not in closed]
-    merge_anyway = bool(clash and separate and not supersedes and always_merge(ws))
-    if clash and (not separate or merge_anyway) and not supersedes:
+    if clash and not separate and not supersedes:
         joined = _join(max(clash, key=lambda d: d.get("updated_at") or ""), me, topic, pages, mentions, new_chat,
                        thread_id, group_name)
         if closed:
             joined["closed_sent"] = closed
         if check_errors:
             joined["sent_check_errors"] = check_errors
-        if merge_anyway:  # #246: one open draft per recipient; the user reviews the one message before sending
-            joined["separate_ignored"] = True
-            joined["note"] = (f"{joined['note']} separate/--new was ignored: [drafts] always_merge keeps one open "
-                              "draft per recipient (set always_merge = false in whosaid.toml for a second one).")
         return joined
     ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M")
     draft_id = f"{ts}-{slug(to)}-{slug(topic)}"
@@ -925,7 +925,7 @@ def _join(m: dict, me: dict, topic: str, pages: list[str], mentions: list[str], 
     return {"id": m["id"], "path": str(ddir(m["id"])), "joined": True, "owner_line": owner_line(o),
             "note": (f"{m['to']} already has open draft {m['id']} (owner {owner_line(o)}, topic {m.get('topic')}); "
                      "you joined it. Read it (show), then write: your text becomes a new revision. "
-                     "Only supersedes (or separate/--new with [drafts] always_merge = false) makes a second draft."),
+                     "Only supersedes or separate/--new makes a second draft."),
             "next": "show the draft, merge your points into its text and claims, write, verify"}
 
 
@@ -1671,6 +1671,7 @@ CHAT_KIND = "teams-chat"
 def _plain(s: str) -> str:
     """Markdown or chat text to comparable plain text: link labels kept, markup and case dropped."""
     s = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", s or "")
+    s = re.sub(r"</?span\b[^>]*>", "", s, flags=re.I)  # a draft's color spans (#283) post as plain text
     s = re.sub(r"^\s*(?:[-+*]|\d+\.)\s+", "", s, flags=re.M)
     s = re.sub(r"[*_`>#~]", "", s)
     s = re.sub(r"\(\s*<?https?://[^\s)]*>?\s*\)", "", s)  # Teams renders [label](url) as "label (url)"
@@ -2661,8 +2662,8 @@ def open_ttl_days(ws=None) -> float:
 
 
 def always_merge(ws=None) -> bool:
-    """[drafts] always_merge (default true, #246): new joins the open draft to the same recipient even with
-    separate/--new, and verify skips the word-limit warning on a merged draft."""
+    """[drafts] always_merge (default true, #246): verify skips the word-limit warning on a merged draft.
+    It never overrides separate/--new, which always makes a second draft (#279)."""
     v = _drafts_cfg(ws).get("always_merge", True)
     return v if isinstance(v, bool) else str(v).strip().lower() not in ("false", "0", "no", "off")
 
@@ -3162,35 +3163,99 @@ def readback_norm(text: str) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
-def body_plain(markdown: str) -> str:
-    """A markdown body as the cache shows it once posted: [label](url) becomes label, the markers * _ `
-    and leading list, heading and quote markers go, case is kept, then readback_norm. (The cache renders a
-    link as "label (url)"; posted() drops that " (url)" from the post side before comparing.)"""
-    s = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", markdown or "")
-    s = re.sub(r"^[ \t]*(?:[-+*]|\d+\.|#{1,6}|>)[ \t]+", "", s, flags=re.M)
-    s = re.sub(r"[*_`]", "", s)
-    return readback_norm(s)
+def body_plain(markdown: str, keep_urls: bool = False) -> str:
+    """A markdown body as the cache shows it once the stager posts it: the text of drafts_stager.md_to_html (the HTML
+    the stager pastes), then readback_norm; keep_urls writes each link as the cache does, "label (url)" (#288). So
+    only what the stager renders as markup loses its marks (**bold**, *italic*, `code`, a link's label, a palette
+    color span, list and heading markers); a literal _ or * stays
+    (fleet_outbox.py, ls *.py, #286). Case is kept. (The cache renders a link as "label (url)"; posted() compares
+    both sides with that " (url)" split off by _link_split and the urls checked apart, #288.)"""
+    import drafts_stager
+    h = re.sub(r"<br\s*/?>|</(?:p|li|h\d|pre)>", "\n", drafts_stager.md_to_html(markdown or ""))
+    if keep_urls:  # each link the stager pastes, as the cache shows it: "label (url)" (#288)
+        h = re.sub(r'<a\s[^>]*?href="(https?://[^"]*)"[^>]*>(.*?)</a>', r"\2 (\1)", h, flags=re.S)
+    return readback_norm(htmllib.unescape(re.sub(r"<[^>]+>", "", h)))
+
+
+def body_forms(markdown: str) -> set[str]:
+    """The texts a faithful post of this body has: as the stager pastes it (body_plain), and as written (a
+    plain-text paste of the markdown, marks and all)."""
+    return {k for k in (body_plain(markdown), readback_norm(markdown or "")) if k}
+
+
+_CACHE_LINK = re.compile(r" \(<?(https?://[^\s)>]*)>?\)")
+
+
+def _link_split(text: str) -> tuple[str, dict[int, str]]:
+    """Text as the cache shows it, split into the text with each " (url)" after a link label dropped, and those
+    urls by where they sat in that text. So [label](url), "label (url)" and label alone share one text (#288)."""
+    parts, urls, at = [], {}, 0
+    for x in _CACHE_LINK.finditer(text):
+        parts.append(text[at:x.start()])
+        urls[sum(map(len, parts))] = x.group(1).rstrip("/")
+        at = x.end()
+    parts.append(text[at:])
+    return "".join(parts), urls
+
+
+def _same_links(a: dict[int, str], b: dict[int, str]) -> bool:
+    """Links both sides spell out are the same url; a label without its url on one side is no conflict."""
+    return all(a[i] == b[i] for i in a.keys() & b.keys())
 
 
 def _post_key(text: str) -> str:
     """A cached post's text for matching: readback_norm, minus the " (url)" the cache adds after a link label."""
-    return re.sub(r" \(<?https?://[^\s)]*>?\)", "", readback_norm(text))
+    return _link_split(readback_norm(text))[0]
+
+
+def _body_links(markdown: str) -> list[tuple[str, dict[int, str]]]:
+    """The (text, urls) a faithful post of this body has: as the stager pastes it with each link the way the cache
+    shows ("label (url)") so a url the body names is kept for the comparison, plus the markdown as written."""
+    forms = {body_plain(markdown, keep_urls=True), readback_norm(markdown or "")}
+    return [_link_split(f) for f in forms if f]
 
 
 def _iso_z(ms: int) -> str:
     return datetime.fromtimestamp(ms / 1000, timezone.utc).isoformat()[:19] + "Z"
 
 
+_AT_WORD = re.compile(r"(^|\s)@(?=\w)")
+
+
+def _mention_present(post: str, name: str) -> bool:
+    """A mention of name is in a cached post: @First Last, or one pill per word (@First @Last)."""
+    words = name.split()
+    return bool(re.search(r"(?<!\w)@" + r"\s+@?".join(map(re.escape, words)) + r"(?!\w)", post))
+
+
+def _mention_keys(markdown: str, names: list[str]) -> set[str]:
+    """The forms a body sent with these mentions can take, @ dropped from word starts: as written, and as the
+    stager posts it (each mention typed first, then the body without its @Name literals)."""
+    import drafts_stager
+    plain = body_plain(drafts_stager.strip_mention_literals(markdown, names), keep_urls=True)  # urls kept, #288
+    return {k for k in (_AT_WORD.sub(r"\1", body_plain(markdown, keep_urls=True)),
+                        _AT_WORD.sub(r"\1", " ".join(names) + " " + plain)) if k}
+
+
 def posted(thread_id: str, since: str | None = None, body_file: str | os.PathLike | None = None,
-           data: dict | None = None) -> dict:
+           data: dict | None = None, mentions: list[str] | None = None, body_text: str | None = None) -> dict:
     """The signed-in user's own recent posts in one thread, read from the offline Teams cache (data is a
     teams_cache.decode()-shaped dict, None reads the cache); with body_file, which of them are that body.
-    Never types or sends. exit: no body 0; with a body 0 one match, 1 none, 3 several; 2 on a usage error,
-    a bad thread id or --since, an unreadable body file, or no cache (then "error" says why)."""
+    mentions (#284): the names the stager typed first, in order; then a post matches the body as written or as
+    the stager posts it, and only when every mention is in it. Never types or sends. exit: no body 0; with a
+    body 0 one match, 1 none, 3 several; 2 on a usage error, a bad thread id or --since, an unreadable body
+    file, mentions without a body, or no cache (then "error" says why). body_text: the body itself instead of
+    body_file. The self-chat (48:notes) is read too (#288), which other cache readers hide."""
     out: dict = {"thread_id": thread_id, "since": since or None}
+    names = [" ".join(n.split()) for n in mentions or [] if n and n.strip()]
+    if names:
+        out["mentions"] = names
 
     def fail(msg: str) -> dict:
         return {**out, "error": msg, "exit": 2}
+
+    if names and body_file is None and body_text is None:
+        return fail("--mention needs --body-file: a mention only changes how the body is matched")
 
     tid = (thread_id or "").strip()
     if not STAGE_FILE_THREAD.match(tid):
@@ -3206,17 +3271,22 @@ def posted(thread_id: str, since: str | None = None, body_file: str | os.PathLik
             dt = dt.astimezone()
         floor = int(dt.timestamp() * 1000)
     body = bhash = None
-    if body_file is not None:
+    if body_text is not None:
+        md, raw = body_text, body_text.encode("utf-8")
+        body = body_plain(md)
+        bhash = hashlib.sha256(raw).hexdigest()
+    elif body_file is not None:
         try:
             raw = Path(body_file).read_bytes()
-            body = body_plain(raw.decode("utf-8"))
+            md = raw.decode("utf-8")
+            body = body_plain(md)
         except (OSError, ValueError) as exc:
             return fail(f"body file unreadable: {type(exc).__name__}")
         bhash = hashlib.sha256(raw).hexdigest()
     if data is None:
         import teams_cache
         try:
-            data = teams_cache.load()
+            data = teams_cache.load(notes=tid == teams_cache.NOTES_ID)
         except teams_cache.CacheError as exc:
             return fail(str(exc))
     rows = sorted((m for m in data.get("messages") or []
@@ -3225,13 +3295,21 @@ def posted(thread_id: str, since: str | None = None, body_file: str | os.PathLik
     out["self"] = {"name": (data.get("self") or {}).get("name")}
     out["posts"] = [{"mid": str(m.get("message_id")), "message_id": m.get("message_id"), "mine": True,
                      "epoch_ms": int(m["epoch_ms"]),
-                     "at": _iso_z(int(m["epoch_ms"])), "text": readback_norm(m.get("text") or "")} for m in rows]
+                     "server_ms": m.get("server_ms"), "at": _iso_z(int(m["epoch_ms"])), "text": readback_norm(m.get("text") or "")} for m in rows]
     if body is None:
         return {**out, "exit": 0}
     matched, near = [], []
+    keys = [_link_split(k) for k in _mention_keys(md, names)] if names else None
+    forms = _body_links(md)
+    body = _link_split(body)[0]
     for m, p in zip(rows, out["posts"]):
-        key = _post_key(m.get("text") or "")
-        p["matches"] = key == body
+        key, links = _link_split(readback_norm(m.get("text") or ""))
+        if keys is None:
+            p["matches"] = any(key == f and _same_links(links, u) for f, u in forms)
+        else:
+            bare, bare_links = _link_split(_AT_WORD.sub(r"\1", readback_norm(m.get("text") or "")))
+            p["matches"] = (any(bare == k and _same_links(bare_links, u) for k, u in keys)
+                            and all(_mention_present(key, n) for n in names))
         if p["matches"]:
             matched.append(p["message_id"])
         else:
@@ -3240,6 +3318,48 @@ def posted(thread_id: str, since: str | None = None, body_file: str | os.PathLik
                 near.append({"message_id": p["message_id"], "ratio": round(ratio, 3)})
     out["match"] = {"bodyHash": bhash, "matched": matched, "count": len(matched), "near": near}
     return {**out, "exit": 0 if len(matched) == 1 else 1 if not matched else 3}
+
+
+def arrived_args(p: argparse.ArgumentParser) -> None:
+    """`drafts arrived` arguments (lib/drafts_arrived.py, #280); here so other verbs never import the CDP code."""
+    p.add_argument("id", nargs="?", help="a draft id (thread, body, mentions and since come from it)")
+    p.add_argument("--thread", help="Teams thread id (19:...@thread.v2)")
+    p.add_argument("--since", help="ISO time of the send; only your messages at or after it count")
+    p.add_argument("--body-file", help="the markdown body that was sent")
+    p.add_argument("--mention", action="append", default=[], help="a name the stager typed as a mention first")
+    p.add_argument("--mid", help="the message id the send reported; the match must be it")
+    p.add_argument("--tab", help="only this DevTools target id")
+    p.add_argument("--cdp-port", type=int, default=None)
+    p.add_argument("--json", action="store_true", help="accepted; the output is always JSON")
+
+
+def delivered_args(p: argparse.ArgumentParser) -> None:
+    """`drafts delivered` arguments (lib/drafts_delivered.py, #288); here so other verbs never import the CDP code."""
+    p.add_argument("id", nargs="?", help="a draft id (thread, body, mentions and since come from it)")
+    p.add_argument("--thread", help="Teams thread id (19:...@thread.v2, or 48:notes for your own notes)")
+    p.add_argument("--since", help="ISO time of the send; only your messages at or after it count")
+    p.add_argument("--body-file", help="the markdown body that was sent")
+    p.add_argument("--mention", action="append", default=[], help="a name the stager typed as a mention first")
+    p.add_argument("--mid", help="the message id the send reported; the match must be it")
+    p.add_argument("--wait", type=float, default=60.0, help="seconds to keep polling (default 60)")
+    p.add_argument("--interval", type=float, default=3.0, help="seconds between polls (default 3)")
+    p.add_argument("--no-browser", action="store_true", help="read the app cache only")
+    p.add_argument("--cdp-port", type=int, default=None, help="only this DevTools port for the browser read")
+    p.add_argument("--json", action="store_true", help="accepted; the output is always JSON")
+
+
+def under_uv_with_websockets(module: str, rest: list[str]) -> list[str]:
+    """argv that runs lib/MODULE.py REST under uv with websockets, for an interpreter without it (#289)."""
+    return ["uv", "run", "--quiet", "--with", "websockets>=12", "python",
+            str(Path(__file__).resolve().parent / f"{module}.py"), *rest]
+
+
+def reexec_without_websockets(module: str, verb: str, argv: list[str]) -> None:
+    """The git launcher runs this file on plain python3. stage and send already run their CDP child under uv;
+    arrived and delivered read CDP in-process, so without websockets they re-run themselves there (#289).
+    Returns when websockets is importable or uv is missing (the verb then answers cannot-tell)."""
+    if importlib.util.find_spec("websockets") is None and shutil.which("uv"):
+        os.execvp("uv", under_uv_with_websockets(module, argv[argv.index(verb) + 1:]))
 
 
 def read_stage_file(path: str | os.PathLike) -> dict:
@@ -3602,13 +3722,17 @@ def send_log(draft_id: str | None = None) -> list[dict]:
     return out
 
 
-def send_error(error: str, *, exit_code: int = 1, draft_id: str | None = None) -> dict:
+def send_error(error: str, *, exit_code: int = 1, draft_id: str | None = None, retry: bool = False) -> dict:
+    """A refusal receipt. retry (#291): true only when re-staging the same draft (no new approval) and sending
+    once more can work; false means stop, the same text, approval or setup is refused again. An unconfirmed
+    receipt is never a retry."""
     scope = {"id": draft_id} if draft_id is not None else {}
     if exit_code == 3:
         return {**scope, "ok": False, "sent": None, "result": "unconfirmed",
                 "error": f"{error}. Delivery is unconfirmed. Check the chat before taking any further action",
-                "exit": 3}
-    return {**scope, "ok": False, "sent": False, "result": "not_sent", "error": error, "exit": exit_code}
+                "exit": 3, "retry": False}
+    return {**scope, "ok": False, "sent": False, "result": "not_sent", "error": error, "exit": exit_code,
+            "retry": retry is True}
 
 
 class SendInterrupted(Exception):
@@ -3658,7 +3782,9 @@ def send(draft_id: str, approved_by: str | None = None, approval_words: str | No
         argv.append("--dry-run")
     try:
         acquire_lock(f"send {draft_id}" + (" --dry-run" if dry_run else ""))
-    except (DraftsError, OSError, ValueError) as exc:
+    except DraftsError as exc:  # another stage or send holds the outbox: it frees up
+        return send_error(str(exc), draft_id=draft_id, retry=True)
+    except (OSError, ValueError) as exc:
         return send_error(str(exc), draft_id=draft_id)
 
     try:
@@ -3697,7 +3823,10 @@ def send(draft_id: str, approved_by: str | None = None, approval_words: str | No
         detail = stderr.decode(errors="replace").strip()[-500:]
         return send_error(f"{reason}: {detail}" if detail else reason, exit_code=1 if dry_run else 3,
                           draft_id=draft_id)
-    return {**out, "exit": child.returncode, "id": draft_id}
+    # retry is the sender's own true, never a guess: a sender without the field reads as stop (#291)
+    return {**out, "exit": child.returncode, "id": draft_id,
+            **({"retry": out.get("retry") is True and out["result"] == "not_sent"}
+               if out["result"] in ("not_sent", "unconfirmed") else {})}
 
 
 def edit_match(text: str, chat_text: str, ratio: float = 0.75) -> bool:
@@ -3955,8 +4084,8 @@ def build_parser() -> argparse.ArgumentParser:
                    "Teams cache when exactly one chat has the recipient's name")
     a.add_argument("--mention", action="append", default=[], help="a name to @mention when staged")
     a.add_argument("--new", action="store_true", dest="separate",
-                   help="a second draft even if the recipient has an open one; ignored (joins) unless the workspace "
-                        "sets [drafts] always_merge = false")
+                   help="a second draft even if the recipient has an open one (stage refuses both until one is "
+                        "dropped or merged)")
     a.add_argument("--ws", help="workspace whose chats show staged drafts to this recipient already sent; "
                    "those are closed first (default WHOSAID_WORKSPACE)")
     force = "change a draft another live session owns"
@@ -4069,7 +4198,16 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--thread", required=True, help="Teams thread id (19:...@thread.v2)")
     a.add_argument("--since", help="only posts at or after this ISO time")
     a.add_argument("--body-file", help="a markdown body to match against the posts")
+    a.add_argument("--mention", action="append", default=[],
+                   help="a name the stager typed as a mention first (repeat, in order); a post matches only with it")
     a.add_argument("--json", action="store_true", help="accepted; the output is always JSON")
+    a = sub.add_parser("arrived", help="read-only: did a sent draft arrive, read from the chat open on the Teams page "
+                                       "over CDP (exit 0 arrived, 1 not found, 3 needs a person, 4 cannot tell)")
+    arrived_args(a)
+    a = sub.add_parser("delivered", help="read-only: did a send land? waits up to --wait for the read-back from the "
+                                         "app cache (self-chat included), then the open Teams page over CDP; one "
+                                         "verdict with message id and server time (exit 0 verified, 3 unconfirmed)")
+    delivered_args(a)
     a = sub.add_parser("send", help="off unless WHOSAID_DRAFTS_SEND=1: press Send once on a staged draft, with an "
                                     "approval record (who, their words, a decision id); at most once per draft")
     a.add_argument("id")
@@ -4308,9 +4446,26 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(r))
             return int(r["exit"])
         elif c == "posted":
-            r = posted(args.thread, args.since, args.body_file)
+            r = posted(args.thread, args.since, args.body_file, mentions=args.mention)
             if r.get("error"):
                 print(f"posted: {r['error']}", file=sys.stderr)
+            print(json.dumps(r))
+            return int(r["exit"])
+        elif c == "arrived":
+            reexec_without_websockets("drafts_arrived", "arrived", argv)
+            import drafts_arrived
+            r = drafts_arrived.run_args(args)
+            if r.get("error"):
+                print(f"arrived: {r['error']}", file=sys.stderr)
+            print(json.dumps(r))
+            return int(r["exit"])
+        elif c == "delivered":
+            if not args.no_browser:
+                reexec_without_websockets("drafts_delivered", "delivered", argv)
+            import drafts_delivered
+            r = drafts_delivered.run_args(args)
+            if r.get("error"):
+                print(f"delivered: {r['error']}", file=sys.stderr)
             print(json.dumps(r))
             return int(r["exit"])
         elif c == "stage-file":

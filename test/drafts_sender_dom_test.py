@@ -61,6 +61,8 @@ POSTS = ("(()=>{"
 class FixtureSendCase(unittest.TestCase):
     text = TEXT
     mentions = ("Ana B",)
+    before_stage = ""  # JS run on the fixture before staging (ed = the editor)
+    stage_refuses = False  # the stage must exit 1; self.stage_result holds it and nothing is marked staged
 
     def setUp(self):
         if WHY_NOT:
@@ -74,6 +76,9 @@ class FixtureSendCase(unittest.TestCase):
             "WHOSAID_STAGER_TIME_SCALE": "0.02", dsend.SWITCH: "1"})
         self.env.start()
         self.f = DomTeams()
+        if self.before_stage:
+            self.assertTrue(self.f.ask({"eval": "(()=>{const ed=document.querySelector('#compose [data-tid=ckeditor]');"
+                                                + self.before_stage + ";return true})()"})["value"])
         did = drafts.new("Ann Lee", "staging-hosts", mentions=list(self.mentions))["id"]
         drafts.write(did, text=self.text, claims=CLAIMS, stakeholders=STAKE, docs=[])
         drafts.verify(did, voice="off", reason="test")
@@ -84,6 +89,10 @@ class FixtureSendCase(unittest.TestCase):
                             "--md", str(drafts.ddir(did) / "draft.md"), *mention_args, "--cdp-port", str(self.f.port)],
                            capture_output=True, text=True, timeout=90,
                            env={**os.environ, "TEAMS_OUTBOX_LOCK": str(lockd)})
+        self.stage_result = r
+        if self.stage_refuses:
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            return
         self.assertEqual(r.returncode, 0, r.stderr)
         m = drafts.load(did)
         m["status"], m["staged_hash"], m["staged_at"] = "staged", drafts.content_hash(m), drafts.now()
@@ -112,6 +121,14 @@ class FixtureSendCase(unittest.TestCase):
         r = self.f.ask({"eval": "(()=>{const ed=document.querySelector('#compose [data-tid=ckeditor]');"
                               + edit + ";return true})()"})
         self.assertTrue(r["value"], r)
+
+    def check_unstaged_markup(self, edit, **send_options):
+        self.edit_fixture(edit)
+        r = self.send(**send_options)
+        self.assertEqual((r["exit"], r["sent"]), (1, False), r)
+        self.assertIn("unexpected elements or formatting", r["error"])
+        self.assertEqual(self.inputs(), [])
+        self.assertEqual(drafts.send_log(), [])
 
     def replace_editor_fragment(self, selector, sample):
         self.edit_fixture("const sample=document.createElement('template');"
@@ -180,14 +197,6 @@ class SendAgainstFixtureDom(FixtureSendCase):
         self.assertNotEqual(r.get("result"), "dry-run", r)
         self.assertEqual(self.inputs(), [])
 
-    def check_unstaged_markup(self, edit, **send_options):
-        self.edit_fixture(edit)
-        r = self.send(**send_options)
-        self.assertEqual((r["exit"], r["sent"]), (1, False), r)
-        self.assertIn("unexpected elements or formatting", r["error"])
-        self.assertEqual(self.inputs(), [])
-        self.assertEqual(drafts.send_log(), [])
-
     def test_pasted_image_refuses(self):
         self.check_unstaged_markup("ed.querySelector('p').appendChild(document.createElement('img'))")
 
@@ -255,7 +264,8 @@ class SendAgainstFixtureDom(FixtureSendCase):
         self.assertEqual(sum(p.get("type") == "mousePressed" for _, p in self.inputs()), 1)
 
     def test_ckeditor_classes_are_refused_on_other_tags(self):
-        for name in ("ck-list-bogus-paragraph", "ck-link_selected", "ck-placeholder"):
+        for name in ("ck-list-bogus-paragraph", "ck-link_selected", "ck-placeholder", "ck-code_selected",
+                     "skipProofing"):
             with self.subTest(name=name):
                 self.check_unstaged_markup(f"ed.querySelector('li').className={json.dumps(name)}")
 
@@ -569,6 +579,61 @@ class FencedCodeAgainstFixtureDom(FixtureSendCase):
         self.assert_confirmed_send()
 
 
+class InlineCodeClassesAgainstFixtureDom(FixtureSendCase):
+    """The editor's own classes on inline code: Teams desktop puts skipProofing on every inline code span (read
+    from a live compose box, 2026-12), and CKEditor marks the one holding the caret with ck-code_selected (as it
+    marks a link with ck-link_selected). Only those, only on inline code, pass; anything else still refuses."""
+    text = "run `example`\n"
+    mentions = ()
+
+    def test_teams_desktop_skip_proofing_on_inline_code_sends(self):
+        self.edit_fixture("ed.querySelector('p code').className='skipProofing'")
+        self.assert_confirmed_send()
+
+    def test_ckeditor_selected_code_at_end_sends(self):
+        self.replace_editor_fragment("p", "code_at_end")
+        self.assert_confirmed_send()
+
+    def test_both_editor_classes_on_inline_code_send(self):
+        self.edit_fixture("ed.querySelector('p code').className='skipProofing ck-code_selected'")
+        self.assert_confirmed_send()
+
+    def test_other_classes_on_inline_code_still_refuse(self):
+        for name in ("fixture-highlight", "skipProofing fixture-highlight", "ck-code_selected fixture-highlight",
+                     "ck-link_selected", "skipproofing", "skipProofing-extra",
+                     "ck-code_selected ck-code_selected-extra"):
+            with self.subTest(name=name):
+                try:
+                    self.check_unstaged_markup(f"ed.querySelector('p code').className={json.dumps(name)}")
+                finally:
+                    self.edit_fixture("ed.querySelector('p code').removeAttribute('class')")
+
+    def test_code_classes_on_other_tags_refuse(self):
+        for name in ("skipProofing", "ck-code_selected"):
+            for edit in (f"ed.querySelector('p').className={json.dumps(name)}",
+                         f"const s=document.createElement('span');s.className={json.dumps(name)};"
+                         "ed.querySelector('p code').replaceWith(s);s.textContent='example'"):
+                with self.subTest(edit=edit):
+                    try:
+                        self.check_unstaged_markup(edit)
+                    finally:
+                        self.edit_fixture("ed.innerHTML='<p>run <code>example</code></p>'")
+                        self.assertEqual(self.send(dry_run=True).get("result"), "dry-run")
+
+
+class InlineCodeClassesInFencedBlockAgainstFixtureDom(FixtureSendCase):
+    text = "Example with a code block.\n\n```\nrun example\n```\n"
+    mentions = ()
+
+    def test_code_classes_inside_a_code_block_refuse(self):
+        for name in ("skipProofing", "ck-code_selected", "language-plaintext skipProofing"):
+            with self.subTest(name=name):
+                try:
+                    self.check_unstaged_markup(f"ed.querySelector('pre code').className={json.dumps(name)}")
+                finally:
+                    self.edit_fixture("ed.querySelector('pre code').removeAttribute('class')")
+
+
 class PostedMessageIdAgainstFixtureDom(FixtureSendCase):
     """The confirm step proves the send by Teams' own message id: exactly one new message of yours, read as the
     draft, whose body is content-<n> and which is your last message. Then mid is n."""
@@ -868,6 +933,190 @@ ap(sendBox,'<div>Send</div>');
 ap(inner,HINT);
 """
 
+# A Tabster focus dummy exactly as Fluent's focus library builds one (microsoft/tabster src/DummyInput.ts,
+# DummyInput constructor): an empty <i> with tabindex, role=none, data-tabster-dummy, aria-hidden and a 1px fixed,
+# near-transparent style. Tabster moves these next to the focused region, so with a page attached one can sit in
+# the gutter (#287: "content outside the editor (tag i, role none, in chat-pane-gutter-box)").
+TABSTER_DUMMY = (r"const dummy=()=>{const i=document.createElement('i');i.tabIndex=0;i.setAttribute('role','none');"
+                 r"i.setAttribute('data-tabster-dummy','');i.setAttribute('aria-hidden','true');const s=i.style;"
+                 r"s.position='fixed';s.width=s.height='1px';s.opacity='0.001';s.zIndex='-1';"
+                 r"s.setProperty('content-visibility','hidden');s.top='0px';s.left='0px';return i;};"
+                 r"const gutter=document.querySelector('[data-tid=chat-pane-gutter-box]');")
+
+
+class TabsterDummyInFooterAgainstFixtureDom(LiveTeamsFooterAgainstFixtureDom):
+    """#287 (page drafts): Teams' focus library puts empty <i> focus dummies in the compose footer. Only that exact
+    shape passes; an <i> with anything more (text, a child, a class, a picture, another role or attribute) refuses."""
+
+    def test_a_tabster_dummy_in_the_gutter_passes(self):
+        self.edit_fixture(TABSTER_DUMMY + "gutter.prepend(dummy());gutter.append(dummy())")
+        r = self.send(dry_run=True)
+        self.assertEqual(r.get("result"), "dry-run", r)
+        self.assertEqual(self.inputs(), [])
+
+    def test_a_tabster_dummy_in_the_gutter_sends(self):
+        self.edit_fixture(TABSTER_DUMMY + "gutter.prepend(dummy())")
+        self.assert_confirmed_send()
+
+    def test_tabster_dummies_beside_toolbars_and_send_pass(self):
+        self.edit_fixture(TABSTER_DUMMY + "document.querySelector('[data-tid=simplified-formatting-toolbar]')"
+                          ".prepend(dummy());const b=document.querySelector('[data-tid=simplified-compose-bottom-toolbar]');"
+                          "b.prepend(dummy());b.append(dummy());const v=dummy();v.tabIndex=-1;"
+                          "document.querySelector('[data-tid=chat-pane-compose-message-footer]').append(v)")
+        r = self.send(dry_run=True)
+        self.assertEqual(r.get("result"), "dry-run", r)
+
+    def test_dummy_look_alikes_still_refuse(self):
+        why = "content outside the editor (tag i"
+        cases = {
+            "text": "d.textContent='Fixture leftover text'",
+            "blank text": "d.textContent=' '",
+            "a child": "d.append(document.createElement('span'))",
+            "a class": "d.className='fixture-icon'",
+            "a picture": "d.style.backgroundImage='url(\"https://example.com/i.png\")'",
+            "generated text": "d.setAttribute('data-fixture-before','\"Fixture\"')",
+            "no dummy marker": "d.removeAttribute('data-tabster-dummy')",
+            "not aria-hidden": "d.removeAttribute('aria-hidden')",
+            "aria-hidden false": "d.setAttribute('aria-hidden','false')",
+            "no role": "d.removeAttribute('role')",
+            "another role": "d.setAttribute('role','img')",
+            "another attribute": "d.setAttribute('data-tid','fixture-card')",
+            "a title": "d.setAttribute('title','Fixture')",
+            "an aria label": "d.setAttribute('aria-label','Fixture')",
+            "editable": "d.setAttribute('contenteditable','true')",
+            "visible": "d.style.opacity='1'",
+        }
+        for name, edit in cases.items():
+            with self.subTest(name):
+                fresh = TabsterDummyInFooterAgainstFixtureDom("run")
+                fresh.setUp()
+                try:
+                    fresh.edit_fixture(TABSTER_DUMMY + "const d=dummy();gutter.prepend(d);" + edit)
+                    r = fresh.send(dry_run=True)
+                    self.assertEqual((r["exit"], r["sent"]), (1, False), r)
+                    self.assertIn(why, r["error"])
+                    self.assertNotIn("Fixture", r["error"])
+                    self.assertEqual(fresh.inputs(), [])
+                finally:
+                    fresh.tearDown()
+
+    def test_a_bare_empty_i_still_refuses(self):
+        self.refuses("const g=document.querySelector('[data-tid=chat-pane-gutter-box]');"
+                     "g.prepend(document.createElement('i'))", "content outside the editor (tag i, role none")
+
+    def test_a_tabster_dummy_inside_the_editor_still_refuses(self):
+        self.edit_fixture(TABSTER_DUMMY + "ed.querySelector('p').append(dummy())")
+        r = self.send(dry_run=True)
+        self.assertEqual((r["exit"], r["sent"]), (1, False), r)
+        self.assertEqual(self.inputs(), [])
+
+
+# A picked @mention as the Teams compose editor holds it (#287, read-only probe of a live compose box on 1.70.2:
+# tags, class names and attribute names only): <readonly class="skipProofing" itemtype=".../Mention"
+# spellcheck="false"> holding one <mention aria-label mri type> per word of the name. The fixture's picker puts
+# a bare mention span; this rebuilds each into that shape (made-up ids). opts.space puts a space between the
+# words, opts.joiner a word joiner before the name.
+TEAMS_MENTIONS = r"""
+const teamsMentions=(opts={})=>{
+  [...ed.querySelectorAll('[itemtype*=Mention]')].forEach((m,k)=>{
+    const words=m.textContent.replace(/⁠/g,'').trim().split(/\s+/);
+    const r=document.createElement('readonly');
+    r.className='skipProofing';
+    r.setAttribute('itemtype','http://schema.skype.com/Mention');
+    r.setAttribute('spellcheck','false');
+    words.forEach((w,i)=>{
+      if(i&&opts.space)r.append(' ');
+      const p=document.createElement('mention');
+      p.setAttribute('aria-label',w);p.setAttribute('mri','8:orgid:fixture-'+k);p.setAttribute('type','person');
+      p.textContent=(i===0&&opts.joiner?'⁠':'')+w;
+      r.append(p);
+    });
+    m.replaceWith(r);
+  });
+};
+"""
+
+
+class TeamsMentionMarkupAgainstFixtureDom(FixtureSendCase):
+    """#287 (mention drafts): three picked @mentions in Teams' own compose markup send; anything else in a
+    readonly or mention element still refuses."""
+    mentions = ("Ana B", "Bo Chen")
+
+    def send(self, **kw):
+        return super().send(**{"expect_mentions": list(self.mentions), **kw})
+
+    def teams(self, extra="", **opts):
+        self.edit_fixture(TEAMS_MENTIONS + f"teamsMentions({json.dumps(opts)})")
+        self.assertEqual(self.f.ask({"eval": "document.querySelectorAll('#compose readonly > mention').length"})
+                         ["value"], 4)
+        if extra:
+            self.edit_fixture(extra)
+
+    def test_teams_mention_markup_passes_dry_run(self):
+        self.teams()
+        r = self.send(dry_run=True)
+        self.assertEqual(r.get("result"), "dry-run", r)
+        self.assertEqual(self.inputs(), [])
+
+    def test_teams_mention_markup_with_spaces_and_word_joiner_sends(self):
+        self.teams(space=True, joiner=True)
+        self.assert_confirmed_send()
+
+    def test_teams_mention_markup_sends(self):
+        self.teams()
+        self.assert_confirmed_send()
+
+    def test_mention_look_alikes_still_refuse(self):
+        first = "const r=ed.querySelector('readonly'), p=r.querySelector('mention');"
+        cases = {
+            "another class on readonly": (first + "r.className='skipProofing fixture-highlight'", "class on readonly"),
+            "a lone highlight class on readonly": (first + "r.className='fixture-highlight'", "class on readonly"),
+            "readonly not a mention": (first + "r.removeAttribute('itemtype')", "readonly"),
+            "readonly editable": (first + "r.setAttribute('contenteditable','true')", "readonly"),
+            "readonly with a title": (first + "r.setAttribute('title','Fixture')", "readonly"),
+            "readonly styled": (first + "r.setAttribute('style','color:red')", "styled readonly"),
+            "readonly holding text": (first + "r.append('Fixture extra')", "readonly"),
+            "readonly holding a span": (first + "r.append(document.createElement('span'))", "readonly"),
+            "readonly holding a readonly": (first + "r.append(r.cloneNode(true))", "readonly"),
+            "class on mention": (first + "p.className='skipProofing'", "class on mention"),
+            "mention with a link": (first + "p.setAttribute('href','https://example.com')", "mention"),
+            "mention styled": (first + "p.setAttribute('style','font-weight:bold')", "styled mention"),
+            "mention holding bold": (first + "const b=document.createElement('b');b.textContent='x';p.append(b)",
+                                     "mention"),
+            "mention outside a readonly": ("const p=document.createElement('mention');p.textContent='Fixture';"
+                                           "ed.querySelector('p').append(p)", "mention"),
+            "mention in a plain span": ("const s=document.createElement('span');s.className='skipProofing';"
+                                        "s.setAttribute('itemtype','http://schema.skype.com/Mention');"
+                                        "s.append(document.createElement('mention'));ed.querySelector('p').append(s)",
+                                        "class on span"),
+        }
+        for name, (edit, why) in cases.items():
+            with self.subTest(name):
+                fresh = TeamsMentionMarkupAgainstFixtureDom("run")
+                fresh.setUp()
+                try:
+                    fresh.teams(edit)
+                    r = fresh.send(dry_run=True)
+                    self.assertEqual((r["exit"], r["sent"]), (1, False), r)
+                    self.assertIn("unexpected elements or formatting", r["error"])
+                    self.assertIn(why, r["error"])
+                    self.assertNotIn("Fixture", r["error"])
+                    self.assertEqual(fresh.inputs(), [])
+                finally:
+                    fresh.tearDown()
+
+    def test_a_changed_mention_word_refuses(self):
+        self.teams("ed.querySelectorAll('readonly mention')[1].textContent='Bella'")
+        r = self.send(dry_run=True)
+        self.assertEqual((r["exit"], r["sent"]), (1, False), r)
+        self.assertIn("mentions differ", r["error"])
+
+    def test_a_dropped_mention_word_refuses(self):
+        self.teams("ed.querySelectorAll('readonly mention')[1].remove()")
+        r = self.send(dry_run=True)
+        self.assertEqual((r["exit"], r["sent"]), (1, False), r)
+        self.assertIn("mentions differ", r["error"])
+
 
 class IconWrappedFooterAgainstFixtureDom(FixtureSendCase):
     """Teams' current compose footer, both layouts: wrapped icons and the hint block are chrome, not draft."""
@@ -1144,6 +1393,165 @@ class DesktopComposeFooterAgainstFixtureDom(FixtureSendCase):
             self.assertIn("in chat-pane-compose-message-footer", r["error"])
         finally:
             case.tearDown()
+
+
+# #283: Teams text color. The draft marks palette spans; the stager pastes Teams' canonical palette hex; the
+# compose editor may show the slot in its theme's picker color (light/dark), with recolor classes and CSS
+# variables, or a highlight as a var(--colorPalette...) token. The check allows exactly those spans, slot
+# for slot with the draft, inside the editor.
+COLOR_TEXT = ('the <span style="color:red">staging hosts</span> are '
+              '**<span style="background-color:marigold">ready</span>** now\n')
+RED_SPAN = "#compose [data-tid=ckeditor] span[style*='B6424C' i]"
+HL_SPAN = "#compose [data-tid=ckeditor] span[style*='FDD472' i]"
+
+
+class TextColorAgainstFixtureDom(FixtureSendCase):
+    text = COLOR_TEXT
+    mentions = ()
+
+    def box_spans(self):
+        return self.f.ask({"eval": "[...document.querySelectorAll('#compose [data-tid=ckeditor] span[style]')]"
+                                   ".map(s=>[s.getAttribute('style'),s.textContent])"})["value"]
+
+    def restyle(self, selector, style, extra=""):
+        self.edit_fixture(f"const s=document.querySelector({json.dumps(selector)});"
+                          f"s.setAttribute('style',{json.dumps(style)});{extra}")
+
+    def refuses(self, edit, why):
+        self.edit_fixture(edit)
+        r = self.send(dry_run=True)
+        self.assertEqual((r["exit"], r["sent"]), (1, False), r)
+        self.assertIn(why, r["error"])
+        self.assertEqual(self.inputs(), [])
+        return r
+
+    def test_the_stager_pastes_the_canonical_palette_spans(self):
+        self.assertEqual(self.box_spans(), [["color:#B6424C", "staging hosts"],
+                                            ["background-color:#FDD472", "ready"]])
+
+    def test_canonical_palette_spans_send(self):
+        self.assert_confirmed_send()
+
+    def test_the_theme_forms_teams_shows_send(self):
+        forms = {
+            "light picker colors": ("color:#c4314b", "background-color:#fdd472", ""),
+            "dark picker colors with recolor vars": (
+                "color:#e7adb2;--composeTextDarkColor:#f1c4c8", "background-color:#72581e",
+                "s.className='compose-text-dark-recolor'"),
+            "rgb() and a highlight token": ("color: rgb(196, 49, 75);",
+                                           "background-color: var(--colorPaletteMarigoldBackground2)", ""),
+            "both recolor classes": ("color:#B6424C;--composeTextDarkColor:#e7adb2;--composeTextContrastColor:#ff9aa5",
+                                     "background-color:#FDD472;--composeHighlightDarkBg:#72581e",
+                                     "s.className='compose-text-dark-recolor compose-text-contrast-recolor'",
+                                     "s.className='compose-highlight-dark-recolor'"),
+        }
+        for name, (font, hl, extra, *hl_extra) in forms.items():
+            with self.subTest(name):
+                fresh = TextColorAgainstFixtureDom("run")
+                fresh.setUp()
+                try:
+                    fresh.restyle(RED_SPAN, font, extra)
+                    fresh.restyle(HL_SPAN, hl, "".join(hl_extra))
+                    r = fresh.send(dry_run=True)
+                    self.assertEqual(r.get("result"), "dry-run", r)
+                finally:
+                    fresh.tearDown()
+
+    def test_ckeditor_splitting_a_colored_run_still_sends(self):
+        # the editor may split one span in two around other markup; the colored text runs are the same
+        self.edit_fixture("const s=document.querySelector(" + json.dumps(RED_SPAN) + ");"
+                          "s.innerHTML='staging <span style=\"color:#B6424C\">hosts</span>'")
+        self.assert_confirmed_send()
+
+    def test_an_off_palette_color_refuses(self):
+        self.refuses(f"document.querySelector({json.dumps(RED_SPAN)}).setAttribute('style','color:#123456')",
+                     "styled span")
+
+    def test_a_font_color_used_as_a_highlight_refuses(self):
+        self.refuses(f"document.querySelector({json.dumps(HL_SPAN)}).setAttribute('style','background-color:#B6424C')",
+                     "styled span")
+
+    def test_another_declaration_refuses(self):
+        self.refuses(f"document.querySelector({json.dumps(RED_SPAN)})"
+                     ".setAttribute('style','color:#B6424C;font-weight:bold')", "styled span")
+
+    def test_a_recolor_class_without_its_variable_refuses(self):
+        self.refuses(f"document.querySelector({json.dumps(RED_SPAN)}).className='compose-text-dark-recolor'",
+                     "class on span")
+
+    def test_a_recolor_variable_without_its_class_refuses(self):
+        self.refuses(f"document.querySelector({json.dumps(HL_SPAN)})"
+                     ".setAttribute('style','background-color:#FDD472;--composeHighlightDarkBg:#72581e')", "styled span")
+
+    def test_a_recolor_variable_without_its_base_color_refuses(self):
+        self.refuses(f"const s=document.querySelector({json.dumps(HL_SPAN)});"
+                     "s.setAttribute('style','background-color:#FDD472;--composeTextDarkColor:#e7adb2');"
+                     "s.className='compose-text-dark-recolor'", "styled span")
+
+    def test_another_class_or_attribute_refuses(self):
+        self.refuses(f"document.querySelector({json.dumps(RED_SPAN)}).className='fixture-accent'", "class on span")
+
+    def test_another_attribute_refuses(self):
+        self.refuses(f"document.querySelector({json.dumps(RED_SPAN)}).setAttribute('title','x')", "styled span")
+
+    def test_another_palette_slot_refuses(self):
+        self.refuses(f"document.querySelector({json.dumps(RED_SPAN)}).setAttribute('style','color:#1E53A3')",
+                     "colors differ")
+
+    def test_a_palette_span_the_draft_lacks_refuses(self):
+        self.refuses("const p=ed.querySelector('p'), s=document.createElement('span');"
+                     "s.setAttribute('style','color:#2B9B62'); s.append(p.lastChild); p.append(s)", "colors differ")
+
+    def test_a_dropped_color_refuses(self):
+        self.refuses(f"const s=document.querySelector({json.dumps(RED_SPAN)}); s.replaceWith(...s.childNodes)",
+                     "colors differ")
+
+    def test_a_palette_color_on_a_paragraph_refuses(self):
+        self.refuses("ed.querySelector('p').setAttribute('style','color:#B6424C')", "styled p")
+
+    def test_a_palette_span_outside_the_editor_refuses(self):
+        self.refuses("ed.insertAdjacentHTML('afterend','<div><span style=\"color:#B6424C\">extra</span></div>')",
+                     "content outside the editor")
+
+
+class TextColorDroppedOnPasteAgainstFixtureDom(FixtureSendCase):
+    """Teams drops a pasted color it has no slot for: the stage says so instead of staging it uncolored."""
+    text = COLOR_TEXT
+    mentions = ()
+    before_stage = ("ed.addEventListener('paste',()=>setTimeout(()=>ed.querySelectorAll('span[style*=\"FDD472\" i]')"
+                    ".forEach(s=>s.replaceWith(...s.childNodes)),0))")
+    stage_refuses = True
+
+    def test_the_stage_refuses_and_names_the_runs_not_the_text(self):
+        err = self.stage_result.stderr
+        self.assertIn("Teams changed the draft's text color: staged 2 colored run(s), the compose box holds 1", err)
+        self.assertNotIn("ready", err)
+        self.assertNotIn("staging hosts", err)
+
+
+class TextColorStagedAsIsAgainstFixtureDom(FixtureSendCase):
+    """Control for the one above: the same fixture hook that leaves the spans alone stages fine."""
+    text = COLOR_TEXT
+    mentions = ()
+    before_stage = "ed.addEventListener('paste',()=>setTimeout(()=>ed.querySelectorAll('b').forEach(()=>0),0))"
+
+    def test_the_stage_passes_and_the_send_confirms(self):
+        self.assertEqual(self.stage_result.returncode, 0, self.stage_result.stderr)
+        self.assert_confirmed_send()
+
+
+class TextColorOnALinkAgainstFixtureDom(FixtureSendCase):
+    text = 'see <span style="color:teal">[the runbook](https://example.com/rb)</span>\n'
+    mentions = ()
+
+    def test_a_colored_link_sends(self):
+        self.assert_confirmed_send()
+
+    def test_a_palette_color_on_the_link_itself_refuses(self):
+        self.edit_fixture("ed.querySelector('a').setAttribute('style','color:#37797B')")
+        r = self.send(dry_run=True)
+        self.assertEqual((r["exit"], r["sent"]), (1, False), r)
+        self.assertIn("styled a", r["error"])
 
 
 if __name__ == "__main__":

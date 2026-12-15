@@ -22,3 +22,5 @@ El resultado debe incluir `refresh PASS`.
 La actualización depende de que el sistema notifique cambios de la carpeta y de que el índice se cree correctamente. No modifica la transcripción ni mejora la identificación de voces.
 
 El 2026-12-11 se integró la versión 1.67.1 del proyecto en la rama y se conservaron tanto las notas de versión existentes como la entrada de esta corrección. La resolución no altera el comportamiento de la aplicación.
+
+El 2026-12-15 se integró la versión 1.72.0 del proyecto en la rama; se conservaron las notas oficiales y la entrada de la corrección. La resolución no modifica el comportamiento.

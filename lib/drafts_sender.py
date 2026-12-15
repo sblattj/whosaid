@@ -40,7 +40,8 @@ box to empty and exactly one new message to show up as yours, logs `sent` (with 
 dispatches no input and writes nothing (no attempt line, the decision id stays unused).
 
 Output: the last stdout line is JSON {ok, id, result: "sent"|"unconfirmed"|"dry-run"|"not_sent", sent, chat,
-thread_id, hash, approval, mid, attempt_at}. Exit 0 sent or dry run passed. Exit 3 with sent=null means
+thread_id, hash, approval, mid, attempt_at}. not_sent and unconfirmed also carry retry (#291): true only when
+re-staging the same draft and sending once more can work (every reason is a Retry); false means stop. Exit 0 sent or dry run passed. Exit 3 with sent=null means
 delivery is uncertain and the chat needs checking; exit 3 with sent=true means the press posted two or more
 copies (the error says how many) and the chat needs checking. Exit 1 is a refusal before any press, and 2 is
 usage. mid is the posted message's Teams id (the n of its content-<n> element, epoch ms, as a string) when
@@ -52,6 +53,7 @@ FAKE-CDP CONTRACT (ops this module adds; the stager's ops are documented in draf
                          data-track-thread-id
   compose_state {}       {text: compose innerText, links: [href of links not inside a mention],
                          mentions: [mention element texts, in order], markup: [[tag, text], ...],
+                         colors: [[slots, text], ...] as the stager's color_runs op (#283),
                          unexpected: [unstaged elements or styles]} or null without a compose box
   send_hit {x, y, tid}   bool, the element at x,y is (inside) a Send control in the compose footer whose
                          data-track-thread-id is tid
@@ -107,10 +109,35 @@ JS_COMPOSE_STATE = (
     _FOOT + f"const e=ED();if(!e)return null;const ms={json.dumps(ds.MENTION_SEL)}, tags={json.dumps(MARKUP_TAGS)};"
     + f"const chips={json.dumps(ds.CHIP_SEL)}, controls={json.dumps(ds.ATTACH_SEL + ',' + ds.SEND_GUARD)};"
     + f"const remove={json.dumps(ds.CHIP_REMOVE_SEL)}, sendSel={json.dumps(ds.SEND_GUARD)};"
+    + ds.JS_PALETTE
     + r"""
     const nodes=[...e.querySelectorAll('*')], ments=nodes.filter(n=>n.matches(ms));
     const neutral=new Set(['p','div','span','br','a']), markup=[], unexpected=[];
-    const editorClasses={span:'ck-list-bogus-paragraph',a:'ck-link_selected',p:'ck-placeholder'};
+    // A picked @mention as Teams' compose editor holds it (#287, read-only probe of a live compose box, 2026-12):
+    // <readonly class="skipProofing" itemtype="http://schema.skype.com/Mention" spellcheck="false"> holding one
+    // <mention aria-label mri type> per word of the name, each plain text. Only that shape: any other attribute,
+    // class, style, element or text in either refuses as before. Its name is its words joined by a space.
+    const mentionType='http://schema.skype.com/Mention';
+    const hasOnly=(n,names)=>[...n.attributes].every(a=>names.includes(a.name));
+    const invisibleText=c=>c.nodeType===Node.TEXT_NODE && !c.textContent.replace(/[\s​⁠﻿]/g,'');
+    const pillWord=m=>m.localName==='mention' && m.namespaceURI==='http://www.w3.org/1999/xhtml' &&
+      hasOnly(m,['aria-label','mri','type']) && m.children.length===0 && !m.shadowRoot &&
+      [...m.childNodes].every(c=>c.nodeType===Node.TEXT_NODE) && !!m.textContent.replace(/[\s\u200b\u2060\ufeff]/g,'');
+    const teamsMention=r=>r.localName==='readonly' && r.namespaceURI==='http://www.w3.org/1999/xhtml' &&
+      hasOnly(r,['class','itemtype','spellcheck']) && r.getAttribute('itemtype')===mentionType &&
+      [...r.classList].every(name=>name==='skipProofing') && [null,'false'].includes(r.getAttribute('spellcheck')) &&
+      !r.shadowRoot && !(r.parentElement && r.parentElement.closest(ms)) && r.children.length>0 &&
+      [...r.childNodes].every(c=>invisibleText(c) || (c.nodeType===Node.ELEMENT_NODE && pillWord(c)));
+    const teamsPill=n=>n.localName==='mention' && !!n.parentElement && teamsMention(n.parentElement) && pillWord(n);
+    const mentionText=n=>teamsMention(n) ? [...n.children].map(m=>m.textContent).join(' ') : n.innerText;
+    // The editor's own classes, each only on its tag. CKEditor's ck-link_selected and ck-code_selected mark the link
+    // or inline code holding the caret (a draft that ends in one is staged that way); Teams desktop puts
+    // skipProofing on every inline code span (read from a live compose box, 2026-12). Code gets them only outside
+    // a code block.
+    const editorClasses={span:['ck-list-bogus-paragraph'],a:['ck-link_selected'],p:['ck-placeholder'],
+      code:['ck-code_selected','skipProofing']};
+    const editorClass=(n,name)=>Object.hasOwn(editorClasses,n.localName) && editorClasses[n.localName].includes(name) &&
+      !(n.localName==='code' && n.closest('pre'));
     const htmlNamespace='http://www.w3.org/1999/xhtml', svgNamespace='http://www.w3.org/2000/svg';
     const footer=FOOT();
     const fields=['textbox','searchbox','combobox','listbox','checkbox','radio','slider','spinbutton','switch'];
@@ -294,6 +321,20 @@ JS_COMPOSE_STATE = (
       }
       return outside(n);
     };
+    // A focus dummy from Fluent's focus library, Tabster (#287): it builds an empty <i> with tabindex, role=none,
+    // data-tabster-dummy, aria-hidden=true and a 1px, near-transparent inline style (microsoft/tabster
+    // src/DummyInput.ts), and moves it next to the focused region, so with a page attached one lands in the gutter.
+    // Only that exact shape, empty and outside the editor, is chrome; any other attribute, a class, a child, text,
+    // a picture or generated content still refuses.
+    const dummyAttrs=new Set(['tabindex','role','data-tabster-dummy','aria-hidden','style']);
+    const tabsterDummy = n => {
+      if (n.localName!=='i' || n.namespaceURI!==htmlNamespace || n.childNodes.length>0 || !!n.shadowRoot ||
+          [...n.attributes].some(a=>!dummyAttrs.has(a.name)) || !n.hasAttribute('data-tabster-dummy') ||
+          n.getAttribute('role')!=='none' || n.getAttribute('aria-hidden')!=='true' ||
+          !/^-?[01]$/.test(n.getAttribute('tabindex')||'') || extra(n)) return false;
+      const css=getComputedStyle(n), opacity=parseFloat(css.opacity);
+      return opacity>=0 && opacity<=0.01 && css.width==='1px' && css.height==='1px';
+    };
     // Inspect layout containers even beside the compose root. A toolbar can also hold draft content.
     const outside = n => {
       if (n === e || blank(n)) return null;
@@ -306,6 +347,7 @@ JS_COMPOSE_STATE = (
       }
       if (n.nodeType !== Node.ELEMENT_NODE) return n.parentElement;
       if (n.namespaceURI!==htmlNamespace) return n;
+      if (tabsterDummy(n)) return null;
       if (editorHelper(n) || viewportStyle(n)) return null;
       if (gutterPicture(n) || hintBlock(n)) return null;
       if (noticeBox(n)) return unexpectedChild(n,noticeItem);
@@ -351,28 +393,30 @@ JS_COMPOSE_STATE = (
     }
     for(const n of [e,...nodes]){
       const tag=n.localName, style=getComputedStyle(n), mention=n.closest(ms);
+      const pspan=n===e?null:paletteSpan(n,ms);
       if((style.textDecorationLine+' '+style.textDecoration).includes('line-through')){
         unexpected.push('strikethrough');
       }
       const inline=(n.getAttribute('style')||'').trim();
       // Teams sets overflow:hidden on the editor itself; that one style, on that element, is chrome.
-      if(inline && !(n===e && inline.toLowerCase().replace(/\s+/g,'').replace(/;$/,'')==='overflow:hidden')){
+      if(inline && !pspan && !(n===e && inline.toLowerCase().replace(/\s+/g,'').replace(/;$/,'')==='overflow:hidden')){
         unexpected.push('styled '+tag);
       }
       if(n===e)continue;
       const codeLanguage=tag==='code' && n.parentElement.localName==='pre' &&
         n.classList.length===1 && /^language-.+$/.test(n.classList[0]);
-      if(!codeLanguage && [...n.classList].some(name=>name!==editorClasses[tag] && !(n===mention && name==='mention'))){
+      if(!codeLanguage && !pspan && !teamsMention(n) &&
+         [...n.classList].some(name=>!editorClass(n,name) && !(n===mention && name==='mention'))){
         unexpected.push('class on '+tag);
       }
-      if(!mention && neutral.has(tag) && tag!=='a'){
+      if(!mention && !pspan && neutral.has(tag) && tag!=='a'){
         const parentStyle=getComputedStyle(n.parentElement);
         if(['fontWeight','fontStyle','color'].some(
             key=>style[key] && parentStyle[key] && style[key]!==parentStyle[key])){
           unexpected.push('styled '+tag);
         }
       }
-      if(!neutral.has(tag)&&!Object.hasOwn(tags,tag)){
+      if(!neutral.has(tag)&&!Object.hasOwn(tags,tag)&&!teamsMention(n)&&!teamsPill(n)){
         unexpected.push(tag);
       }else if(Object.hasOwn(tags,tag)&&!n.closest(ms)){
         markup.push([tags[tag],n.textContent]);
@@ -384,8 +428,9 @@ JS_COMPOSE_STATE = (
     }
     const leftover=outsideContent || ments.length>0 || nodes.some(n=>n.matches('a[href]') ||
       (!neutral.has(n.localName) && !Object.hasOwn(tags,n.localName)));
+    const colors=colorRuns(e,ms);
     return {text:e.innerText,rawText:e.textContent,links:nodes.filter(a=>a.matches('a[href]')&&!a.closest(ms))
-      .map(a=>a.getAttribute('href')),mentions:ments.map(n=>n.innerText),markup,unexpected,leftover};
+      .map(a=>a.getAttribute('href')),mentions:ments.map(mentionText),markup,colors,unexpected,leftover};
     """)
 # Your messages with Teams' message id: the body carries an element id content-<n>, n the post time in
 # epoch ms (the id the desktop cache stores as message_id). mid is n only when exactly one content-<n> in
@@ -402,9 +447,20 @@ JS_SEND_HIT = (_FOOT + f"const f=FOOT();const e=document.elementFromPoint(A.x,A.
 
 
 class SendRefused(Exception):
-    def __init__(self, msg: str, code: int = 1):
+    """retry (#291): re-staging the same draft and sending once more can work (the page, not the draft,
+    refused). Default false: stop."""
+    def __init__(self, msg: str, code: int = 1, retry: bool = False):
         super().__init__(msg)
         self.code = code
+        self.retry = retry
+
+
+class Retry(str):
+    """A refusal reason a re-stage can clear. A list of reasons is a retry only when every one is."""
+
+
+def retryable(why: list[str]) -> bool:
+    return bool(why) and all(isinstance(w, Retry) for w in why)
 
 
 # ---- send log ------------------------------------------------------------------------------
@@ -421,7 +477,7 @@ def sender_lock():
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
-            raise SendRefused("another draft sender is still running") from exc
+            raise SendRefused("another draft sender is still running", retry=True) from exc
         yield
 
 
@@ -697,7 +753,8 @@ def preflight(draft_id: str, appr: dict, ws, log: list[dict]) -> tuple[dict, lis
     st = drafts.state(m)
     h = drafts.content_hash(m) if m.get("status") in drafts.OPEN else None
     if st != "staged":
-        why.append(f"the draft is {st!r}, not 'staged' with its current content (stage it again, then send)")
+        reason = f"the draft is {st!r}, not 'staged' with its current content (stage it again, then send)"
+        why.append(Retry(reason) if st.startswith("verified") else reason)
     elif m.get("verified_hash") != h:
         why.append("the verified hash is not the content hash: verify it again, stage it, then send")
     why.extend(approval_mismatches(m, appr, h))
@@ -891,7 +948,8 @@ def expected(m: dict, appr: dict) -> dict:
     h = ds.md_to_html(plain)
     links = [htmllib.unescape(x) for x in re.findall(r'<a href="([^"]*)"', h)]
     return {"text": "".join(mentions) + _html_text(h), "links": links, "mentions": mentions,
-            "pages": pages, "markdown": md, "markup": ComposeMarkup(h).elements}
+            "pages": pages, "markdown": md, "markup": ComposeMarkup(h).elements,
+            "colors": ds.html_color_runs(h)}
 
 
 def _short_hash(t: str) -> str:
@@ -901,41 +959,52 @@ def _short_hash(t: str) -> str:
 def compare(want: dict, box: dict | None, chips: list[str] | None) -> list[str]:
     """Differences between the staged draft and the compose box; [] means identical."""
     if not box:
-        return ["no compose box found"]
+        return [Retry("no compose box found")]
     why = []
+    # Formatting that differs only because the text changed (the box was cleared or typed in) is the page's,
+    # so a re-stage can clear it; with the same text it is how the box renders the draft, every time (#291).
+    page = Retry if squash(box.get("text")) != squash(want["text"]) else str
     if box.get("unexpected"):
         why.append("the compose box contains unexpected elements or formatting: " + ", ".join(box["unexpected"]))
     if [[tag, squash(text)] for tag, text in box["markup"]] != want["markup"]:
-        why.append("the compose box formatting differs from the staged draft")
+        why.append(page("the compose box formatting differs from the staged draft"))
+    got_c, want_c = ds.color_runs(box.get("colors")), want.get("colors") or []
+    if got_c != want_c:
+        k = next((j for j in range(min(len(got_c), len(want_c))) if got_c[j] != want_c[j]),
+                 min(len(got_c), len(want_c)))
+        why.append(page(f"text colors differ: staged {len(want_c)} colored run(s), box {len(got_c)}, "
+                        f"first difference at run {k + 1}"))
     # A refusal reaches logs, an outbox and relays, so it names the mismatch (counts, the first differing
     # position, short hashes of the whitespace-free text) and never the draft's text, links or mentioned people.
     if squash(box.get("text")) != squash(want["text"]):
         a, b = squash(want["text"]), squash(box.get("text"))
         i = next((k for k in range(min(len(a), len(b))) if a[k] != b[k]), min(len(a), len(b)))
-        why.append(f"the compose box text differs from the staged draft at character {i} "
-                   f"(staged {len(a)} chars sha256 {_short_hash(a)}, box {len(b)} chars sha256 {_short_hash(b)})")
+        why.append(Retry(f"the compose box text differs from the staged draft at character {i} "
+                         f"(staged {len(a)} chars sha256 {_short_hash(a)}, box {len(b)} chars sha256 {_short_hash(b)})"))
     got_l, want_l = sorted(box.get("links") or []), sorted(want["links"])
     if got_l != want_l:
         missing = sum((Counter(want_l) - Counter(got_l)).values())
         extra = sum((Counter(got_l) - Counter(want_l)).values())
-        why.append(f"links differ: staged {len(want_l)}, box {len(got_l)} "
-                   f"({missing} staged link(s) not in the box, {extra} box link(s) not staged)")
+        why.append(Retry(f"links differ: staged {len(want_l)}, box {len(got_l)} "
+                         f"({missing} staged link(s) not in the box, {extra} box link(s) not staged)"))
     got_m = [mention_name(x) for x in box.get("mentions") or []]
     want_m = [mention_name(x) for x in want["mentions"]]
     if got_m != want_m:
         k = next((j for j in range(min(len(got_m), len(want_m))) if got_m[j] != want_m[j]),
                  min(len(got_m), len(want_m)))
-        why.append(f"mentions differ: staged {len(want_m)}, box {len(got_m)}, first difference at mention {k + 1}")
+        why.append(Retry(f"mentions differ: staged {len(want_m)}, box {len(got_m)}, "
+                         f"first difference at mention {k + 1}"))
     if chips is None:
         if want["pages"]:
-            why.append("can't find the compose box's attachments")
+            why.append(Retry("can't find the compose box's attachments"))
     else:
         if len(chips) != len(want["pages"]):
-            why.append(f"attachment chips differ: staged {len(want['pages'])} page(s), box has {len(chips)} chip(s)")
+            why.append(Retry(f"attachment chips differ: staged {len(want['pages'])} page(s), "
+                             f"box has {len(chips)} chip(s)"))
         else:
             miss = ds.unmatched(want["pages"], chips)
             if miss:
-                why.append(f"no chip for {', '.join(os.path.basename(x) for x in miss)}")
+                why.append(Retry(f"no chip for {', '.join(os.path.basename(x) for x in miss)}"))
     return why
 
 
@@ -988,7 +1057,7 @@ async def find_chat_page(c: SenderCDP, tid: str, want_tab: str | None) -> tuple[
         if not pages:
             raise SendRefused(f"no Teams page {want_tab}")
     if not pages:
-        raise SendRefused("no Teams page is open on this DevTools port; stage the draft first")
+        raise SendRefused("no Teams page is open on this DevTools port; stage the draft first", retry=True)
     hits = []
     for t in pages:
         sid = (await c.send("Target.attachToTarget", {"targetId": t["targetId"], "flatten": True}))["sessionId"]
@@ -1009,7 +1078,7 @@ async def find_chat_page(c: SenderCDP, tid: str, want_tab: str | None) -> tuple[
     if len(hits) != 1:
         seen = "none" if not hits else f"{len(hits)} pages"
         raise SendRefused(f"the draft's chat (thread {tid}) is not the open chat on exactly one Teams page "
-                          f"({seen}); open it (whosaid drafts stage) and send again")
+                          f"({seen}); open it (whosaid drafts stage) and send again", retry=True)
     return hits[0]
 
 
@@ -1034,7 +1103,7 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
             target, c.session, btn = await find_chat_page(c, tid, a.tab)
             if await c.ev(ds.op("visibility", ds.JS_VISIBILITY)) != "visible":
                 raise SendRefused("the Teams page is hidden; bring it to the front and send again "
-                                  "(the sender never raises it)")
+                                  "(the sender never raises it)", retry=True)
 
             attachment_counts = Counter(os.path.basename(path) for path in want["pages"])
             compose_state = ds.op("compose_state", JS_COMPOSE_STATE, attachmentCounts=list(attachment_counts.items()))
@@ -1044,9 +1113,18 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
                 chips = await c.ev(ds.op("footer_chip_names", ds.JS_FOOTER_CHIP_NAMES))
                 return compare(want, box, chips)
 
+            async def refusal_retry(why: list[str]) -> bool:
+                # A box that differs because the draft already went out (sent by hand) is never a retry:
+                # a re-stage and send would post it twice (#291)
+                if not retryable(why):
+                    return False
+                seen = await own_matches(c, want["markdown"])
+                return not (seen["ids"] or seen["no_id"])
+
             why = await diff()
             if why:
-                raise SendRefused("the compose box is not the staged draft: " + "; ".join(why))
+                raise SendRefused("the compose box is not the staged draft: " + "; ".join(why),
+                                  retry=await refusal_retry(why))
             # Your messages that already read as this draft, before the attempt line: a stale copy is not the send.
             before = await own_matches(c, want["markdown"])
             title = await c.ev(ds.op("title", "return document.title"))
@@ -1063,7 +1141,7 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
             # Recheck the attempts after the page checks, immediately before writing one.
             why = await diff()
             if why:
-                raise SendRefused("the compose box changed: " + "; ".join(why))
+                raise SendRefused("the compose box changed: " + "; ".join(why), retry=await refusal_retry(why))
             if not await c.ev(ds.op("send_hit", JS_SEND_HIT, x=btn["x"], y=btn["y"], tid=tid)):
                 raise SendRefused("the Send control no longer matches the approved chat or is covered. "
                                   "Check the chat and get fresh approval")
@@ -1146,7 +1224,8 @@ async def confirm(c: SenderCDP, text: str, compose_state: str, before: dict) -> 
         # Delivered, more than once. Never pressed again: the chat needs a person.
         return {"ok": False, "result": "unconfirmed", "sent": True,
                 "error": f"Send posted {copies} copies of the message. Check the chat before taking any further action",
-                "exit": EXIT_UNCONFIRMED, "box_emptied": emptied, "message_shown": True, "mid": None}
+                "exit": EXIT_UNCONFIRMED, "retry": False, "box_emptied": emptied, "message_shown": True,
+                "mid": None}
     out = {"ok": True, "result": "sent", "sent": True} if emptied and shown else drafts.send_error(
         "The compose box did not empty or the message did not appear", exit_code=EXIT_UNCONFIRMED)
     return {**out, "box_emptied": emptied, "message_shown": shown, "mid": mid if emptied and shown else None}
@@ -1222,7 +1301,7 @@ def send_locked(a, attempt: dict) -> dict:
         ws = drafts._stage_ws(a.ws)
         m, why = preflight(a.id, appr, ws, read_log())
         if why:
-            raise SendRefused("not sending: " + "; ".join(why))
+            raise SendRefused("not sending: " + "; ".join(why), retry=retryable(why))
         want = None
     appr["session"] = os.environ.get("CLAUDE_CODE_SESSION_ID") or None
     try:
@@ -1260,7 +1339,8 @@ def main(argv: list[str] | None = None) -> int:
         return exc.code
     except (Exception, KeyboardInterrupt) as exc:
         code = EXIT_UNCONFIRMED if attempt else exc.code if isinstance(exc, SendRefused) else 1
-        out = {**attempt, **drafts.send_error(str(exc) or type(exc).__name__, exit_code=code)}
+        retry = not attempt and isinstance(exc, SendRefused) and exc.retry
+        out = {**attempt, **drafts.send_error(str(exc) or type(exc).__name__, exit_code=code, retry=retry)}
     if out.get("error"):
         print(f"drafts_sender: {out['error']}", file=sys.stderr)
     print(json.dumps(out))

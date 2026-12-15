@@ -227,7 +227,7 @@ Commitment tracking: kind distinguishes explicit promises, requests, standing di
 
 Not exposed here: `enroll` and `record` are interactive microphone operations that need a live terminal. Run them from the `whosaid` CLI. The first transcribe downloads ~1.5 GB of models; run whosaid_doctor to check readiness. Full flag/env/long-audio reference: read the whosaid://guide resource.
 
-Meeting workspace (search across many transcripts): point the server at a workspace directory by launching it with WHOSAID_WORKSPACE=<dir>, or pass `workspace` on each call; with neither, the workspace of the only installed `whosaid watch` agent is used (the response says so in workspace_source); there is no cwd fallback. Flow: whosaid_search (turn-level hits with meeting folder + timestamp) -> whosaid_context (the verbatim minute around one hit; do not read whole transcripts) -> whosaid_items / whosaid_item / whosaid_person for action items and per-person commitments; whosaid_worklist for one person's ranked P1/P2/P3 worklist across both corpora. whosaid_decisions lists the decisions of one meeting (or, with no meeting, the call being recorded), each with every supporting turn across all visits of its topic and a flag when two visits decide different things ("split across visits"): use it before summarizing what a call decided. whosaid_meetings, whosaid_prs and whosaid_speakers list what the graph knows; whosaid_workspace_status says whether the index exists. The index (_search.db, _WIKI.md) is built by `whosaid index <ws>` from the CLI or the watcher, never from here: every workspace tool is read-only except whosaid_set_status, which appends one status event to the tracking ledger (_tracking.json) when the user marks an item, and whosaid_name_voice_group, which names one unnamed voice across all its meetings (groups come from whosaid_voice_groups) and then rebuilds the index. Drafts outbox (not workspace files): whosaid_draft_new, whosaid_draft_write, whosaid_draft_verify, whosaid_draft_close, whosaid_draft_merge and whosaid_draft_sent_check write chat drafts to ~/.drafts; whosaid_draft_audit reads every chat for a staged draft's edited or elsewhere send and returns a verdict, never closing it; whosaid_draft_sweep reports orphaned, fact-stale, aged-out and rival drafts, read-only (its PR lookups run the user's gh; offline=true skips them); whosaid_draft_stage puts one verified draft into its Teams chat when the user asks (it never sends: the user presses send; edit=true loads a sent draft's verified correction into Teams' Edit box on that message, and the user saves it) whosaid_draft_send is off unless the server runs with WHOSAID_DRAFTS_SEND=1, and then presses Send once on a staged draft only with the user's approval record (who, their words, decision id, content hash and Teams thread id), never on an agent's own judgment (one open draft per recipient: new joins it; whosaid_draft_merge folds rival drafts into one); whosaid_drafts, whosaid_draft_stakeholders and whosaid_draft_stale read. Live Teams chats: whosaid_teams_live reads the newest messages (or chats) straight from the Teams desktop app's local cache, read-only and offline, for what was said in the last minutes or hours before it is ingested. Calendar: whosaid_teams_calendar reads your meetings from the same cache (the weeks the app has synced), with the recorded meeting folder for each when a workspace is set. whosaid_teams_launch starts the Teams desktop app with a DevTools port (or checks it) so whosaid_draft_stage can drive the real app; it quits a running Teams only when its mic is idle. whosaid_teams_open_transcript opens the live transcript panel of a Teams call in that app and nothing else (allow-listed control names; a deny-list refuses Stop transcription, Leave, Mute and every other call control; refused when the panel is already open); `whosaid teams transcript-live --jsonl` then reads the panel read-only. Resources: whosaid://workspace/wiki, whosaid://workspace/action-items, whosaid://workspace/index, whosaid://workspace/meeting/{folder}/transcript and whosaid://workspace/meeting/{folder}/action-items. Everything stays local (SQLite FTS5 plus optional embeddings from a localhost Ollama)."""
+Meeting workspace (search across many transcripts): point the server at a workspace directory by launching it with WHOSAID_WORKSPACE=<dir>, or pass `workspace` on each call; with neither, the workspace of the only installed `whosaid watch` agent is used (the response says so in workspace_source); there is no cwd fallback. Flow: whosaid_search (turn-level hits with meeting folder + timestamp) -> whosaid_context (the verbatim minute around one hit; do not read whole transcripts) -> whosaid_items / whosaid_item / whosaid_person for action items and per-person commitments; whosaid_worklist for one person's ranked P1/P2/P3 worklist across both corpora. whosaid_decisions lists the decisions of one meeting (or, with no meeting, the call being recorded), each with every supporting turn across all visits of its topic and a flag when two visits decide different things ("split across visits"): use it before summarizing what a call decided. whosaid_meetings, whosaid_prs and whosaid_speakers list what the graph knows; whosaid_workspace_status says whether the index exists. The index (_search.db, _WIKI.md) is built by `whosaid index <ws>` from the CLI or the watcher, never from here: every workspace tool is read-only except whosaid_set_status, which appends one status event to the tracking ledger (_tracking.json) when the user marks an item, and whosaid_name_voice_group, which names one unnamed voice across all its meetings (groups come from whosaid_voice_groups) and then rebuilds the index. Drafts outbox (not workspace files): whosaid_draft_new, whosaid_draft_write, whosaid_draft_verify, whosaid_draft_close, whosaid_draft_merge and whosaid_draft_sent_check write chat drafts to ~/.drafts; whosaid_draft_audit reads every chat for a staged draft's edited or elsewhere send and returns a verdict, never closing it; whosaid_draft_arrived reads the chat open on the Teams page over read-only CDP and says whether a sent draft arrived (arrived, not_found, cannot_tell) with its message id; whosaid_draft_delivered waits up to N seconds for a send's read-back (the app cache, self-chat included, then the open Teams page over read-only CDP) and returns verified, message_id, server_time and source app|browser, or unconfirmed with a reason; whosaid_draft_sweep reports orphaned, fact-stale, aged-out and rival drafts, read-only (its PR lookups run the user's gh; offline=true skips them); whosaid_draft_stage puts one verified draft into its Teams chat when the user asks (it never sends: the user presses send; edit=true loads a sent draft's verified correction into Teams' Edit box on that message, and the user saves it) whosaid_draft_send is off unless the server runs with WHOSAID_DRAFTS_SEND=1, and then presses Send once on a staged draft only with the user's approval record (who, their words, decision id, content hash and Teams thread id), never on an agent's own judgment (one open draft per recipient: new joins it; whosaid_draft_merge folds rival drafts into one); whosaid_drafts, whosaid_draft_stakeholders and whosaid_draft_stale read. Live Teams chats: whosaid_teams_live reads the newest messages (or chats) straight from the Teams desktop app's local cache, read-only and offline, for what was said in the last minutes or hours before it is ingested. Calendar: whosaid_teams_calendar reads your meetings from the same cache (the weeks the app has synced), with the recorded meeting folder for each when a workspace is set. whosaid_teams_launch starts the Teams desktop app with a DevTools port (or checks it) so whosaid_draft_stage can drive the real app; it quits a running Teams only when its mic is idle. whosaid_teams_open_transcript opens the live transcript panel of a Teams call in that app and nothing else (allow-listed control names; a deny-list refuses Stop transcription, Leave, Mute and every other call control; refused when the panel is already open); `whosaid teams transcript-live --jsonl` then reads the panel read-only. Resources: whosaid://workspace/wiki, whosaid://workspace/action-items, whosaid://workspace/index, whosaid://workspace/meeting/{folder}/transcript and whosaid://workspace/meeting/{folder}/action-items. Everything stays local (SQLite FTS5 plus optional embeddings from a localhost Ollama)."""
 
 
 try:
@@ -1992,7 +1992,7 @@ _DESC_LIVE = (
     "Read the live transcript of the call being recorded right now. Lines look like "
     "'[HH:MM:SS] me: ...' (the user's mic) or '[HH:MM:SS] them: ...' (the meeting app's side), "
     "rough; a known voice shows its live name guess instead of 'them'. `active` is true while the "
-    "call is going, `ended` once it is over. `minutes`: only the last N minutes. To follow a call "
+    "call is going (false at once when the live process exited without ending it), `ended` once it is over. `minutes`: only the last N minutes. To follow a call "
     "cheaply, pass the returned `cursor` back as `since`: you get only newer lines (plus `turns`: "
     "t, who, name, voice, confidence, mixed) and a new cursor, never an overlap; `reset` is true "
     "when a newer call started (all of its lines). `since` may also be a bare t (seconds into the call). Filters: "
@@ -3550,8 +3550,8 @@ _DESC_DRAFT_NEW = (
     "of pages to attach (opt-in, off by default: most drafts are the plain message). mentions = names to @mention when staged. One open draft per recipient: if "
     "the recipient already has one, you join it (joined=true, same id, you become a contributor who "
     "may write it, and your text becomes a new revision); read it with whosaid_drafts(action='show') "
-    "and merge your points in. separate=true still joins unless whosaid.toml sets [drafts] always_merge = false "
-    "(the user reviews one merged message per person); supersedes = an older "
+    "and merge your points in. separate=true always makes a second draft instead (stage refuses both "
+    "until one is dropped or merged); a sent draft is never joined; supersedes = an older "
     "draft this one replaces. thread_id = the chat's Teams thread id (19:...@thread.v2), for a chat "
     "the title can't pin down (a group whose title ends in +N); without it the id is taken from the "
     "Teams desktop cache when exactly one cached chat has the recipient's name. A to of two or more people "
@@ -3563,7 +3563,8 @@ _DESC_DRAFT_NEW = (
 )
 
 _DESC_DRAFT_WRITE = (
-    "Write parts of an outbox draft. text = the message (markdown), replaced whole. claims = "
+    "Write parts of an outbox draft. text = the message (markdown; Teams text color as "
+    "<span style=\"color:red\">..</span> or background-color, a palette name or hex), replaced whole. claims = "
     "[{key, text, kind: code|tech|people|status|said, verdict: confirmed|refuted|unverified, evidence, "
     "dropped}]; a said claim (who said/agreed/decided what) has evidence [{meeting, t, quote}] or "
     "[{message_id, quote}], real turns, never a summary. stakeholders = [{name, speaker, why, searched: [topics], found}], docs = [{url, "
@@ -3657,8 +3658,10 @@ _DESC_DRAFT_SEND = (
     "stage it first (whosaid_draft_stage). An attempt line goes to the send log (<drafts dir>/.send-log.jsonl) "
     "before the one click, then it waits for the box to empty and the message to show up. dry_run=true runs "
     "every check and presses nothing. Returns {ok, result: sent|unconfirmed|dry-run|not_sent, sent, id, chat, thread_id, "
-    "hash, approval, mid, exit, error}; unconfirmed (exit 3, sent=null) means delivery is unclear: "
-    "check the chat, never retry."
+    "hash, approval, mid, exit, error, retry}; unconfirmed (exit 3, sent=null) means delivery is unclear: "
+    "check the chat, never retry. A not_sent or unconfirmed receipt carries boolean retry: true means "
+    "re-stage the same draft (no new approval) and send once more can work (the page refused, not the draft); "
+    "false means stop and ask a person."
 )
 
 _DESC_DRAFT_SENT_CHECK = (
@@ -4139,6 +4142,67 @@ def whosaid_draft_audit(id: Optional[str] = None, staged_before: Optional[str] =
     return _drafts_call(drafts.audit, ws, id, staged_before)
 
 
+_DESC_DRAFT_ARRIVED = (
+    "Read-only: did a sent draft arrive? Reads the chat as rendered on the Teams page already open on the DevTools "
+    "port (the Teams desktop app or Teams in the browser); never opens, navigates, activates, scrolls, clicks or "
+    "types, so a chat that is not open is cannot_tell, never not_found. Give id (a draft: thread, body, mentions, "
+    "since and its proven mid come from it) or thread + since (ISO time of the send) + body_file (the markdown "
+    "sent), with optional mentions (names the stager typed first) and mid (the id the send reported; the match "
+    "must be it). Matching is strict (whitespace, joiners, link targets, a leading @ normalized); close misses go "
+    "in match.near and never count. Returns the drafts posted shape: {result: arrived|not_found|several|"
+    "mid_mismatch|cannot_tell|error, exit: 0|1|3|3|4|2, posts: [{mid, mine, epoch_ms, at, text, matches}], match: "
+    "{matched, count, near, unidentified, bodyHash}, pages, oldest_rendered, error}. arrived = exactly one of your "
+    "messages at or after since is the body, with a real id."
+)
+
+
+@mcp.tool(name="whosaid_draft_arrived", description=_DESC_DRAFT_ARRIVED,
+          annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True))
+async def whosaid_draft_arrived(id: Optional[str] = None, thread: Optional[str] = None, since: Optional[str] = None,
+                                body_file: Optional[str] = None, mentions: Optional[list[str]] = None,
+                                mid: Optional[str] = None, tab: Optional[str] = None) -> dict:
+    """Did a sent draft arrive: the open Teams chat read over read-only CDP (#280)."""
+    import anyio
+    import drafts_arrived
+    if bool(id) == bool(thread):
+        return {"ok": False, "exit": 2, "error": "give id or thread, not both and not neither"}
+
+    def run() -> dict:
+        out = drafts_arrived.arrived(id, thread, since, body_file, mentions, mid, tab)
+        out["ok"] = out.get("exit") == 0
+        return out
+    return await anyio.to_thread.run_sync(run)
+
+
+_DESC_DRAFT_DELIVERED = (
+    "Read-only: did a send land? Polls until wait seconds (default 60) run out, every interval (default 3): the "
+    "Teams desktop app's offline cache first (the self-chat 48:notes included), then the chat as rendered on a "
+    "Teams page already open on a DevTools port (the app's, then the browser's), never opening, navigating, "
+    "clicking or typing. Give id (a draft) or thread + since (ISO time of the send) + body_file, with optional "
+    "mentions, mid (the match must be it) and browser=false (cache only). Returns {verified, message_id, "
+    "server_time (ISO UTC, server clock), source: app|browser|null, reason: null|not_found|several|no_id|"
+    "mid_mismatch|cannot_tell|usage, thread_id, since, waited_seconds, attempts, app, browser, exit: 0 verified|"
+    "3 unconfirmed|2 usage, error}."
+)
+
+
+@mcp.tool(name="whosaid_draft_delivered", description=_DESC_DRAFT_DELIVERED,
+          annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True))
+async def whosaid_draft_delivered(id: Optional[str] = None, thread: Optional[str] = None,
+                                  since: Optional[str] = None, body_file: Optional[str] = None,
+                                  mentions: Optional[list[str]] = None, mid: Optional[str] = None,
+                                  wait: float = 60.0, interval: float = 3.0, browser: bool = True) -> dict:
+    """Did a send land: app cache read-back, then the open Teams page over read-only CDP (#288)."""
+    import anyio
+    import drafts_delivered
+
+    def run() -> dict:
+        out = drafts_delivered.delivered(id, thread, since, body_file, mentions, mid, wait, interval, browser)
+        out["ok"] = out.get("exit") == 0
+        return out
+    return await anyio.to_thread.run_sync(run)
+
+
 # ---------------------------------------------------------------------------
 # Gateway listing (GitHub issue #222), copied from cdp-toolkit 3.0.
 #
@@ -4160,6 +4224,7 @@ TOOL_GROUPS: dict[str, tuple[str, ...]] = {
     "drafts": ("whosaid_draft_new", "whosaid_draft_write", "whosaid_draft_verify", "whosaid_draft_close",
                "whosaid_draft_merge", "whosaid_drafts", "whosaid_draft_stakeholders", "whosaid_draft_stale",
                "whosaid_draft_stage", "whosaid_draft_send", "whosaid_draft_sent_check", "whosaid_draft_audit",
+               "whosaid_draft_arrived", "whosaid_draft_delivered",
                "whosaid_draft_sweep"),
     "teams": ("whosaid_teams_live", "whosaid_teams_calendar", "whosaid_teams_launch", "whosaid_teams_open_transcript"),
     "workspace": ("whosaid_workspace_status", "whosaid_worklist", "whosaid_priorities",

@@ -128,7 +128,7 @@ A read-only check from the Teams desktop app's offline cache. It opens no browse
 sends.
 
 ```
-whosaid drafts posted --thread THREAD_ID [--since ISO] [--body-file FILE] [--json]
+whosaid drafts posted --thread THREAD_ID [--since ISO] [--body-file FILE [--mention NAME ...]] [--json]
 ```
 
 It prints one JSON object: `{thread_id, since, self: {name}, posts: [...], match?, exit, error?}`.
@@ -139,11 +139,120 @@ same text.
 `text` is the plain text Teams stores, normalized: U+2060, U+200B to U+200D and U+FEFF removed, U+00A0
 turned into a space, whitespace runs collapsed, trimmed, case kept. A link reads `label (url)`.
 
-With `--body-file`, the Markdown body gets the same treatment (a link becomes its label, emphasis and
-list markers go) and each post gains `matches: true|false`. The ` (url)` after a link label is ignored
-for the compare. `match` is `{bodyHash, matched: [mid], count, near: [{message_id, ratio}]}`. A near
+With `--body-file`, the Markdown body gets the same treatment, as the stager's own renderer pastes it (a
+link becomes its label; `**bold**`, `*italic*`, code marks and list markers go; a literal `_` or `*`, as in
+`fleet_outbox.py` or `ls *.py`, stays, #286; an escaped `\*` or `\_` is that literal character, #290). The body exactly as written (a plain-text paste) also counts,
+and each post gains `matches: true|false`. A link counts the same in any of its three forms: the
+Markdown `[label](url)`, the cache's `label (url)` and the label alone (#288), so a body copied from a
+post's `text` matches it. Where both the body and the post spell out a link's url, the urls must agree:
+a body with another url for that label is not the post. `match` is `{bodyHash, matched: [mid], count, near: [{message_id, ratio}]}`. A near
 miss (ratio 0.85 or more) is listed and never counts. Mentions read `@Name` in the cache, so the body
 needs the same `@Name`.
 
+`--mention NAME` (repeat it, in the order the stager typed them, the same names as the stage file's
+`mentions`, #284) is for a post staged with picker mentions. The stager types each mention first and drops
+the body's `@Name` literal, so the post reads `@Name rest of the body`. With `--mention`, a post matches the
+body as written or that stager form, and only when every mention is in it (`@First Last`, or one pill per
+word, `@First @Last`); a post without the mention never matches. The output gains `mentions: [names]`.
+`--mention` needs `--body-file` (exit 2 without it). Without `--mention` nothing changes.
+
 Exit codes: without `--body-file`, 0. With it: 0 for exactly one match, 1 for none, 3 for two or more.
-2 for a usage error, a bad thread id, an unreadable body file or a missing cache.
+2 for a usage error (`--mention` without `--body-file` too), a bad thread id, an unreadable body file or a missing cache.
+
+## Did it arrive? (`drafts arrived`)
+
+A read-only check of the chat as it is rendered on the Teams page already open on the DevTools port:
+the Teams desktop app (port 9333) or Teams in the browser (9222). Use it when the send ended
+`unconfirmed`, or when the desktop cache (`drafts posted`) has not caught up or does not exist because
+Teams runs in a browser tab.
+
+```
+whosaid drafts arrived --thread THREAD_ID --since ISO --body-file FILE [--mention NAME ...] [--mid MID] [--json]
+whosaid drafts arrived DRAFT_ID [--mid MID] [--json]
+```
+
+It never opens, navigates, activates, raises, scrolls, clicks or types. Its CDP client lets through only
+target listing, attach, detach and a fixed set of read expressions; anything else is refused before it
+reaches the browser. A chat that is not open on any Teams page is "cannot tell", never "not found",
+because opening it would mark it read.
+
+The output has the `drafts posted` shape, so a caller of `posted` can call it unchanged:
+`{thread_id, since, via: "cdp", result, exit, pages, oldest_rendered, posts: [...], match, error?}`.
+Each post is `{mid, message_id, mine: true, epoch_ms, at, text, matches}`. `posts` holds only your
+messages with a message id at or after `since`. `match` is `{bodyHash, matched: [mid], count,
+near: [{message_id, ratio}], unidentified}`.
+
+Matching is strict. Both sides are normalized the same way as `posted` (joiners, U+00A0, whitespace,
+link targets, list and emphasis markers), and a leading `@` on a word is dropped, since the page shows a
+mention as the name alone. The mentions the stager types before the body (`--mention`, or the draft's
+own list) may come first. A near miss is listed in `near` and never counts.
+
+| exit | result | means |
+|---|---|---|
+| 0 | `arrived` | exactly one of your messages since `--since` is the body, with a real id (and it is `--mid`, when given) |
+| 1 | `not_found` | the chat is open, the rendered messages reach back to `--since`, and none of yours is the body |
+| 3 | `several`, `mid_mismatch` | two or more copies, a matching message with no id, or the match is not `--mid`: check the chat |
+| 4 | `cannot_tell` | no browser on the port, the chat is not open on any Teams page, or the rendered window starts after `--since` |
+| 2 | `error` | a bad thread id, `--since` or body file, or an unknown draft |
+
+`--since` is required with `--thread`: without it an older identical message could pass for this send.
+With a draft id, the thread, body, mentions, `since` (the last send attempt, else `staged_at`) and the
+expected mid (`sent_message.mid`, when the send proved one) come from the draft, and the draft is never
+written. The MCP tool `whosaid_draft_arrived` takes the same arguments.
+
+For a fleet outbox, `adapter.posted` can point at it as is, with exit 4 read as "the chat couldn't be
+checked": `["whosaid", "drafts", "arrived", "--thread", "{thread}", "--since", "{since}", "--body-file",
+"{body_file}", "--json"]`.
+
+## Did the send land? (`drafts delivered`)
+
+One verdict for an outbox that records sends: waits for the read-back and says whether the message landed,
+with its message id and server time (#288). Run it right after `drafts send`.
+
+```
+whosaid drafts delivered DRAFT_ID [--wait SECONDS] [--interval SECONDS] [--no-browser] [--cdp-port N] [--json]
+whosaid drafts delivered --thread THREAD_ID --since ISO --body-file FILE [--mention NAME ...] [--mid MID] [--wait SECONDS] ...
+```
+
+Each poll (every `--interval`, default 3 s, until `--wait`, default 60 s) reads the Teams desktop app's
+offline cache first (the `posted` match, your self-chat `48:notes` included), then, if the cache did not
+confirm it, the chat as rendered on a Teams page that is already open (the `arrived` reader): the Teams app's
+DevTools port, then the browser's (`WHOSAID_CDP_PORT`, else the port in `CDP_BASE`, else 9222). The first
+confirmed read wins; the cache syncs lazily, so a send often shows up on a later poll. `--no-browser`
+reads the cache only; `--cdp-port` reads only that port.
+
+It is read-only end to end: no typing, clicking, navigation, activation or scrolling. A chat that is not
+open on any Teams page cannot be confirmed from the browser, which stays `cannot_tell`.
+
+Only `posted` and `delivered` read the self-chat: `teams live`, ingest and the draft audit still hide it.
+
+Output (the last stdout line):
+
+```json
+{"verified": true, "message_id": "1765740000000", "server_time": "2026-12-14T20:00:00Z", "source": "app",
+ "reason": null, "thread_id": "48:notes", "since": "2026-12-14T19:59:58Z", "waited_seconds": 3.1,
+ "attempts": 2, "app": {"exit": 0, "match": {}, "posts": []}, "browser": null, "exit": 0}
+```
+
+- `verified`: exactly one of your own posts at or after `since` is the body, with a real id (and it is
+  `--mid`, when given).
+- `message_id`: the Teams message id; `server_time`: ISO UTC on the server's clock (its arrival time,
+  else the id it assigned, which is epoch ms), never the client's; `source`: `app` or `browser`. All three
+  are null unless verified.
+- `reason`: null when verified, else `not_found` (a source read the chat and the post is not there),
+  `several` (two or more copies), `no_id` (a match with no message id), `mid_mismatch`, `cannot_tell`
+  (no cache and no open page could be read) or `usage`.
+- `app` and `browser`: the evidence from each source: the last `posted` result, and the most telling
+  `arrived` result across the ports (a match beats an unread port; `browser` is null when the cache
+  confirmed it first). A browser reader that breaks, for example with no `websockets` package, is an
+  unread port with its `error`, never a crash.
+
+| exit | means |
+|---|---|
+| 0 | verified |
+| 3 | unconfirmed: `reason` says why (`several`, `no_id` and `mid_mismatch` stop at once; the others wait out `--wait`) |
+| 2 | usage: a draft id and `--thread`, neither, a bad thread id, `--since` or body file, an unknown draft |
+
+`--since` is required with `--thread`. With a draft id the thread, body, mentions, `since` and expected
+mid come from the draft, which is never written. The MCP tool `whosaid_draft_delivered` takes the same
+arguments (`wait`, `interval`, `browser`).

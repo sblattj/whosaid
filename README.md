@@ -247,7 +247,7 @@ whosaid live follow --agent --format jsonl --cursor-file ~/.cache/whosaid/agent.
   2. One line in `~/.config/whosaid/account` (`$XDG_CONFIG_HOME` is respected): your setting for this Mac.
   3. git's `user.email`, read outside any repository. A noreply address is never used.
 
-  Any other app and every browser recording start at step 2. Step 3 is skipped when the git address would be a guess: the Teams app's files are there but can't be read, hold no account or may hold more than one; the setting is there but isn't one valid account; or the recording doesn't say which app it is of. Nothing usable: the field is left out. The Teams files are read in place: nothing is copied or written, at most 64 MB is read per store and try, and the whole read, up to three tries per store, is stopped after 3 s. git gets 1 s. `whosaid live account` prints the value and its step (`--app none` for a browser recording).
+  Any other app and every browser recording start at step 2. Step 3 is skipped when the git address would be a guess: the Teams app's files are there but can't be read, hold no account or may hold more than one; the setting is there but isn't one valid account; or the recording doesn't say which app it is of. Nothing usable: the field is left out. The Teams files are read in place: nothing is copied or written, at most 64 MB is read per store and try, and the whole read, up to three tries per store, is stopped after 3 s. git gets 1 s. `whosaid live account` prints the value and its step (`--app none` for a browser recording); when the Teams files could not be read it says why: macOS denied access (allow the app running whosaid to access data from other apps, or give it Full Disk Access), the read timed out (a macOS privacy prompt may be waiting), the store is too big, or the files were changing or damaged on every try. A live call whose first lookup came up empty looks again every 30 s, at most 4 more times, and the account is in the file from the first answer on; a restarted `live run` keeps what the file says.
 - **Parakeet instead of Whisper (opt-in).** `whosaid live --asr parakeet` (or `WHOSAID_LIVE_ASR=parakeet`; a live run started by `autorecord --live` inherits it from autorecord's environment) transcribes with NVIDIA Parakeet through `parakeet-mlx` (model `mlx-community/parakeet-tdt-0.6b-v2`, or `WHOSAID_LIVE_PARAKEET_MODEL`; `--model` is the chosen backend's model). The launcher adds `parakeet-mlx` to its uv env only when Parakeet is picked; a pip install needs `pip install 'whosaid[parakeet]'`. Whisper stays the default, and the post-call transcript is unchanged.
   - **Why.** On 30 s chunks of synthetic speech Parakeet decoded in about 220 ms vs about 400 ms for turbo, and its word times come for free, so a speaker change inside a line is split at a word without `--split-words`.
   - **Vocabulary boosting.** The workspace's `[transcribe] vocabulary` (`--ws`, else `$WHOSAID_WORKSPACE`) plus each `--vocabulary TERM` is boosted on every chunk, with beam search (beam 5, weight 1.0, `--boost-weight`). Whisper's prompt only reaches its first 30 s window, and live Whisper gets no vocabulary at all. On by default when there are terms: measured on the author's own recordings (numbers not published), weight 1.0 fixed most misspelled terms with very few false insertions, while higher weights inserted far more. Beam search costs speed, about 0.8 s per 30 s chunk instead of about 0.2 s, which is small against the chunk length. With no terms, or `--no-boost` (`WHOSAID_LIVE_BOOST=0`), it decodes greedily.
@@ -443,6 +443,20 @@ whosaid drafts stage <id> --edit                # a sent draft's verified correc
 whosaid drafts html                             # review page of every open draft
 ```
 
+- **Text color.** `draft.md` takes `**bold**`, `*italic*`, `` `code` ``, fenced code, links, lists and
+  headings (a backslash before punctuation, as in `src/\*\*`, pastes that character literally, #290), plus Teams' text color and highlight as an inline span:
+  `<span style="color:red">down</span>`, `<span style="background-color:marigold">ready</span>`, or both
+  in one style. A value is a palette name (font: red, orange, yellow, neon, green, teal, blue, maroon;
+  highlight: cranberry, pumpkin, marigold, forest, seafoam, lightteal, blue, lilac), a plain color name
+  (a `yellow` highlight is marigold, `purple` text is maroon), a hex or an `rgb()`, and the stager pastes
+  that slot's palette color (a hex goes to the nearest slot in CIE Lab, so a pure `#ff0000` lands on
+  orange: say `red`). Any other HTML, a gray, a nested span, one across lines or in code stays literal
+  text. After the paste the stager reads the colors back and stops (exit 1) when Teams dropped or
+  changed one. `drafts send` accepts exactly those spans inside the editor, in any form Teams shows them
+  (light or dark theme color, its recolor classes and variables, a highlight token), and refuses a send
+  whose colored text runs differ from the draft's, slot for slot. The forms come from the Teams web
+  client's own code and the jsdom suites; a compose box from a live Teams that refuses one is a bug to
+  file.
 - **Who wrote it.** `new` records the Claude Code session (`CLAUDE_CODE_SESSION_ID`, joined to
   the session registry for its name, cwd and pid) and a resume command. `show` prints it.
 - **Claims first.** Each claim in `claims.json` has a `kind` (code, tech, people, status, said), a
@@ -544,7 +558,16 @@ whosaid drafts html                             # review page of every open draf
   The CLI prints a final JSON line. Confirmed sends return exit 0 and `sent: true`, with `mid` set
   to the posted message's id when exactly one new copy is your last message (else `null`). A press
   that posted two or more copies returns exit 3, `sent: true`, `ok: false` and `posted N copies`. Refusals before
-  any press return exit 1 or 2 and `sent: false`. An error after dispatch begins or a missing
+  any press return exit 1 or 2, `sent: false` and `result: "not_sent"`, with a boolean `retry` (#291)
+  so a caller need not read the `error` prose: `true` means re-stage the same draft (no new approval)
+  and send once more can work, since the page refused and not the draft (the chat is not open, the
+  Teams page is hidden or missing, the box's text, links, mentions or chips no longer match, the draft
+  is verified but not staged, another stage or send holds the lock); `false` means stop, the same
+  text, approval or setup is refused again (sending is off, usage, any approval or send-log problem,
+  an unexpected element or class in the box, formatting or colors that differ while the text matches,
+  an unknown error). A refusal with several reasons is `true` only when every one is. A box that
+  differs while one of your messages already reads as the draft (sent by hand) is `false`, so a retry
+  never posts it twice, and a retry that comes back refused again means stop. Unconfirmed receipts carry `retry: false`. An error after dispatch begins or a missing
   sender result returns exit 3 with `result: "unconfirmed"` and `sent: null`, including if the
   CLI catches SIGTERM or SIGHUP while delivery is uncertain. Check the chat before taking further
   action. A snapshot receipt additionally binds `app: "teams"`, `destination`,
@@ -559,9 +582,16 @@ whosaid drafts html                             # review page of every open draf
   `whosaid drafts stage-file FILE` (JSON `{id, destination, threadId, body_file, attachments, mentions}`;
   stages only) and sends with `whosaid drafts send ID --snapshot --approval-file RECEIPT`, which reads the
   outbox's snapshot receipt, checks the body and attachment hashes again before the press, and never
-  touches `~/.drafts`. `whosaid drafts posted --thread T [--since ISO] [--body-file F]` checks, read-only
-  from the Teams cache, whether your own post with that body is in the chat. The contract and the
-  output are in [docs/fleet-snapshot-send.md](docs/fleet-snapshot-send.md).
+  touches `~/.drafts`. `whosaid drafts posted --thread T [--since ISO] [--body-file F [--mention NAME ...]]` checks, read-only
+  from the Teams cache, whether your own post with that body is in the chat (`--mention` for a post
+  staged with picker mentions, which the stager types first, #284). The contract and the
+  output are in [docs/fleet-snapshot-send.md](docs/fleet-snapshot-send.md). `whosaid drafts arrived --thread T --since ISO --body-file F`
+  (or `arrived ID`) answers the same question from the chat open on the Teams page, over read-only CDP:
+  exit 0 arrived with the message id, 1 not found, 3 check the chat, 4 cannot tell (#280).
+  `whosaid drafts delivered ID` (or `--thread T --since ISO --body-file F`) waits up to `--wait` seconds
+  for either read-back, the app cache first (your self-chat included), then the open Teams page, and returns
+  one verdict: `verified`, `message_id`, `server_time`, `source` (app or browser) or a `reason`; exit 0
+  verified, 3 unconfirmed (#288).
 
   **Repairing the send log**
 
@@ -651,6 +681,29 @@ whosaid drafts html                             # review page of every open draf
   Teams pages (title `Chat | <name>`, else any `Chat |` window, else the page that has the search box)
   and never opens a tab; with no chat window it exits 1 "Teams app is up but no chat window found".
   In browser mode it takes the first Teams page, else opens one, as before.
+- **Diffing the Teams web and desktop compose boxes.** The stager drives both, and their compose
+  footers differ (an older desktop app build named its collapsed compose controls `sendMessageCommands-*`,
+  Teams web `newMessageCommands-*`, which the app uses too since 2026-12; the app adds a notice box). `whosaid teams compose-dom capture
+  [--port N] [--target T] [--out F]` reads one open compose footer, read-only: one page socket that
+  sends only `Runtime.evaluate`, nothing typed, clicked or focused, and it never opens a chat (with
+  none open it exits 1). Port: `--port`, else `WHOSAID_TEAMS_CDP_PORT`, else 9333 (the app); pass
+  your browser's port for Teams web. The capture is a skeleton (tag, `data-tid`, role,
+  contenteditable and flags per node; no text, nothing inside the editor, aria-labels only for plain
+  control names like Send, `data-tid` suffixes that hold an address or a file name cut to `*`) plus
+  what each stager selector (`EDITOR_SEL`, `ATTACH_SEL`, `SEND_GUARD`, `CHIP_SEL`,
+  `CHIP_REMOVE_SEL`, `MENTION_SEL`, `PREVIEW_REMOVE_SEL`) matches in it, computed in the page.
+  `whosaid teams compose-dom diff WEB.json DESKTOP.json [--expect PAIR] [--json]` lists each
+  selector that matches differently on the two sides and the `data-tid`s only one side has. It exits 1
+  when the editor, Attach or Send is not exactly one control on a side (a match that only wraps another,
+  like the toolbar labelled "Send" around the Send button, is not counted; #285), or with
+  `--expect expanded|collapsed|collapsed-live` when the diff moved from
+  `test/fixtures/compose-dom-diff/baseline.json`. A bare skeleton (an older probe with no matches) or a
+  capture from before 1.70.1 is matched in jsdom with today's selectors first (needs bun and the DOM
+  tests' jsdom; without them it exits 2). `test/compose_dom_diff_test.py`
+  runs the same check offline on committed skeletons (Teams web from a peer box, the app from
+  `test/fixtures/teams-desktop-compose/footers.json` and a live capture,
+  `test/fixtures/compose-dom-diff/desktop-live-collapsed.json`), so a selector edit or a new capture that changes
+  either side fails with the selector that moved.
 - **The call's live transcript panel as a source (#242).** With live transcription on in a Teams
   call in the desktop app (started by `whosaid teams launch`), `whosaid teams transcript-live --jsonl`
   polls the panel rows (`[data-tid^="transcript-chat-message-"]`) every `--interval` seconds (default 2)
@@ -679,10 +732,10 @@ whosaid drafts html                             # review page of every open draf
   is adopted by whoever changes it next.
 - **One draft per person.** `new` to someone who already has an open draft joins it: same id,
   you become a contributor who may write it, and your text becomes a new revision. Merge your
-  points in instead of starting a rival message. `--new` joins too: one open draft per
-  person, which may run past the word limit (verify skips that warning on a merged draft), since
-  you review it before sending. `[drafts] always_merge = false` in whosaid.toml lets `--new` make a
-  second draft; `--supersedes ID` always does.
+  points in instead of starting a rival message. A merged draft may run past the word limit
+  (verify skips that warning on it unless `[drafts] always_merge = false`), since you review it
+  before sending. `--new` and `--supersedes ID` always make a second draft, and a draft already
+  marked sent is never joined.
   `--mention NAME` records who to @mention; it is passed to the stager as `--mention`.
 - **Recipients can change in place.** `drafts recipients ID --to "Alice Adams, Bob Brown"
   [--new-chat|--no-new-chat] [--thread-id ID]` (MCP: `whosaid_draft_write` with `to` / `new_chat`)
@@ -1892,7 +1945,7 @@ Add it to your MCP client config:
 
 ### Tool listing (`WHOSAID_TOOL_PROFILE`)
 
-whosaid registers 48 tools, and their full `tools/list` is about 74 KB (~18k tokens), which a host
+whosaid registers 50 tools, and their full `tools/list` is about 85 KB (~21k tokens), which a host
 that loads tools eagerly pays before doing anything. So by default (issue #222, the same gateway
 shape as cdp-toolkit 3.0) `tools/list` carries only 7: two meta-tools first, then the five tools
 most sessions reduce to.
@@ -1909,7 +1962,7 @@ Every other tool is still registered and still callable directly by name (the ma
 `whosaid_draft_stage` that way); only the listing shrinks. The listing is read once at startup and
 never changes during a connection (`listChanged` stays false). Groups: `search` (search, context,
 items, item, person, meetings, prs, speakers, decisions), `live` (live, live_insights, live_ask, the
-three live_explain writers, live_export_items, record_browser), `drafts` (the ten draft tools), `teams` (teams_live,
+three live_explain writers, live_export_items, record_browser), `drafts` (the fourteen draft tools), `teams` (teams_live,
 teams_calendar, teams_launch, teams_open_transcript), `workspace` (workspace_status, worklist, priorities,
 tracking_suggestions, set_status), `voices` (transcribe, relabel, list_speakers, doctor,
 enroll_from_file, samples, voice_groups, name_voice_group, reprocess).

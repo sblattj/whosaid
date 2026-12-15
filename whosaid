@@ -19,6 +19,7 @@
 #   whosaid teams live|chats|sync|cache-status  Read Teams chats live from the desktop app's local cache.
 #   whosaid teams calendar [...]   Your Teams calendar from the same local cache.
 #   whosaid teams launch [...]     Start the Teams desktop app with a DevTools port.
+#   whosaid teams compose-dom capture|diff  Read-only: diff the Teams web and desktop compose boxes.
 #   whosaid teams transcript-live  Read-only live source: the call's transcript panel as JSONL.
 #   whosaid teams open-transcript  Open the call's transcript panel (allow-listed click only).
 #   whosaid outlook ingest <export.json> --into D  Ingest an Outlook mail export the same way.
@@ -110,7 +111,7 @@ REPO_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
 
 # Single source of truth for the released version. Bump this alongside the
 # CHANGELOG.md entry and git tag at release time.
-WHOSAID_VERSION="1.67.1"
+WHOSAID_VERSION="1.72.0"
 
 HELPER="$REPO_DIR/lib/transcribe_mlx.py"
 DIARIZER="$REPO_DIR/lib/diarize_sherpa.py"
@@ -340,6 +341,15 @@ USAGE
                                         (default 15) and prints what Teams pushes. Never
                                         sends a command. --check only listens.
                                         UNVERIFIED protocol (see README); unpair-api removes it.
+  whosaid teams compose-dom capture [--port N] [--target T] [--out F]
+  whosaid teams compose-dom diff WEB.json DESKTOP.json [--expect PAIR] [--json]
+                                        Read-only (Runtime.evaluate only, no click):
+                                        capture one compose footer's skeleton and
+                                        what each stager selector matches there;
+                                        diff a Teams web capture with a desktop one.
+                                        Exit 1 when editor, Attach or Send is not
+                                        exactly one control on a side, or (--expect)
+                                        the diff moved from the committed baseline.
   whosaid teams launch [--port N] [--check] [--force] [--wait S]
                                         Start the Teams desktop app with a DevTools
                                         port (--port, else WHOSAID_TEAMS_CDP_PORT,
@@ -923,8 +933,13 @@ LIVE
   the app's files on disk), else the line in ~/.config/whosaid/account (an email, a
   +number or a teams: value), else git's user.email, unless that would be a guess (the
   Teams files can't be read or may hold several accounts, say). It stays the same for the
-  whole call and is left out when not known. `live account` prints what this Mac would use
-  and which step it came from, and changes nothing; exit 1: not known.
+  whole call and is left out when not known; a first lookup that came up empty is tried
+  again every 30 s during the call, at most 4 more times. `live account` prints what this
+  Mac would use and which step it came from (and why not: macOS denied access, timed out,
+  too big, changing or damaged), and changes nothing; exit 1: not known. meta.pid and
+  meta.boot name the writer: once it has exited without the end marker, the session is
+  not active (MCP whosaid_live, `live show` says stale); `live follow` ends it after 2
+  quiet minutes, so an autorecord restart of a crashed live run rides through.
   serve (#244) runs `run` and also serves this Mac's <into>/.live/ read-only over HTTP to
   another Mac: GET /sessions and GET /sessions/<stem>?cursor=C&wait=S (the follow
   cursors, long-polled). It binds one address (--bind, default 127.0.0.1, never a
@@ -1050,7 +1065,8 @@ DRAFTS
   whosaid drafts stage ID|--all [--queue] [--dry-run] [--replace] [--force] [--tab TARGET] [--ws WS] | stage ID --edit [--allow-newer] [--allow-longer] [--dry-run] | edit-sent ID [--dry-run] [--match-file F] [--allow-longer] [--allow-newer] | mark-sent ID [--ws WS] [--message MID] | mark-sent --check [WS] [--backfill] | drop ID [--reason R]
   whosaid drafts audit [ID|--staged-before 48h] [--ws WS] [--json]
   whosaid drafts stage-file FILE [--dry-run] [--replace] [--tab TARGET]   stage a draft kept outside this store (docs/fleet-snapshot-send.md); never sends
-  whosaid drafts posted --thread TID [--since ISO] [--body-file F] [--json]   read-only: your own posts in a thread from the Teams cache; with a body, exit 0 one match, 1 none, 3 several
+  whosaid drafts posted --thread TID [--since ISO] [--body-file F [--mention NAME ...]] [--json]   read-only: your own posts in a thread from the Teams cache; with a body, exit 0 one match, 1 none, 3 several
+  whosaid drafts arrived (ID | --thread TID --since ISO --body-file F [--mention NAME]) [--mid MID] [--json]   read-only CDP: did the sent draft arrive in the open chat; exit 0 arrived, 1 not found, 3 check the chat, 4 cannot tell
   whosaid drafts send ID (--approved-by NAME --approval-words "..." --decision-id DID --expect-hash H --expect-thread-id TID [--expect-mentions JSON] | --approval-file F [--snapshot]) [--dry-run] [--tab TARGET]
                                      off unless WHOSAID_DRAFTS_SEND=1: one Send press on a staged draft, once ever;
                                      --snapshot sends a fleet outbox snapshot receipt instead (docs/fleet-snapshot-send.md)
@@ -2668,6 +2684,7 @@ cmd_teams() {
     cache-status) exec "$WHOSAID_PY" "$REPO_DIR/lib/teams_cache.py" status "${@:2}" ;;
     calendar) exec "$WHOSAID_PY" "$REPO_DIR/lib/teams_calendar.py" "${@:2}" ;;
     launch) WHOSAID_BIN="$REPO_DIR/whosaid" exec "$WHOSAID_PY" "$REPO_DIR/lib/teams_launch.py" "${@:2}" ;;
+    compose-dom) exec uv run --quiet --with websockets python "$REPO_DIR/lib/compose_dom.py" "${@:2}" ;;
     transcript-live) exec uv run --quiet --with websockets python "$REPO_DIR/lib/teams_live_transcript.py" source "${@:2}" ;;
     open-transcript) exec uv run --quiet --with websockets python "$REPO_DIR/lib/teams_live_transcript.py" open-transcript "${@:2}" ;;
     pair-api) cmd_teams_pair_api "${@:2}"; exit $? ;;
@@ -2684,6 +2701,7 @@ cmd_teams() {
     log "       whosaid teams live|chats|sync|cache-status [...]   (local Teams cache; --help on each)"
     log "       whosaid teams calendar [--from today] [--days 7] [--q TEXT] [--json]   (calendar from the same cache)"
     log "       whosaid teams launch [--port N] [--check] [--force] [--wait S]   (start the Teams app with a DevTools port)"
+    log "       whosaid teams compose-dom capture [--port N] [--out F] | diff WEB DESKTOP [--expect PAIR]   (read-only compose box diff)"
     log "       whosaid teams transcript-live [--jsonl] [--title T] [--interval S]   (call transcript panel, read-only)"
     log "       whosaid teams open-transcript [--title T] [--dry-run]   (open the transcript panel; allow-listed click only)"
     log "       whosaid teams pair-api [--check] [--listen S] | unpair-api   (Teams local API as a mute source, opt-in)"

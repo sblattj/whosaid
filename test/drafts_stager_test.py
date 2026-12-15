@@ -18,6 +18,7 @@ import tempfile
 import time
 import threading
 import unittest
+import urllib.parse
 from pathlib import Path
 from unittest.mock import patch
 
@@ -78,6 +79,35 @@ class MdToHtml(unittest.TestCase):
         h = ds.md_to_html("snake_case_name and 2 * 3 * 4")
         self.assertNotIn("<i>", h)
 
+    def test_backslash_escapes_are_literal_characters(self):
+        """#290: a markdown-escaped \\* posts as a literal *, the backslash gone (CommonMark escapes)."""
+        cases = {
+            r"- src/\*\*": "<ul><li>src/**</li></ul>",
+            r"a \_b\_ c": "<p>a _b_ c</p>",
+            r"\*not italic\*": "<p>*not italic*</p>",
+            r"\*\*not bold\*\*": "<p>**not bold**</p>",
+            r"\`not code\`": "<p>`not code`</p>",
+            r"\[x\](https://example.com)": "<p>[x](https://example.com)</p>",
+            r"\<b\> \& \#": "<p>&lt;b&gt; &amp; #</p>",
+            r"one \\ two": "<p>one \\ two</p>",
+            r"\\*kept italic*": "<p>\\<i>kept italic</i></p>",
+        }
+        for md, want in cases.items():
+            self.assertEqual(ds.md_to_html(md), want, md)
+
+    def test_backslash_before_other_characters_stays(self):
+        self.assertEqual(ds.md_to_html(r"C:\Users\me and \n and \é"), r"<p>C:\Users\me and \n and \é</p>")
+        self.assertEqual(ds.md_to_html("trailing \\"), "<p>trailing \\</p>")
+
+    def test_backslashes_inside_code_stay_as_typed(self):
+        self.assertEqual(ds.md_to_html(r"run `ls src/\*\*` now"), r"<p>run <code>ls src/\*\*</code> now</p>")
+        self.assertEqual(ds.md_to_html("```\nsrc/\\*\\*\n```"), "<pre><code>src/\\*\\*</code></pre>")
+        self.assertEqual(ds.md_to_html(r"`a\` and \*"), r"<p><code>a\</code> and *</p>")
+
+    def test_body_plain_of_an_escaped_body_matches_the_post(self):
+        """#290 with #286: drafts posted/arrived expect the text the stager pastes, so src/\\*\\* means src/**."""
+        self.assertEqual(drafts.body_plain("- src/\\*\\* and fleet\\_outbox.py"), "src/** and fleet_outbox.py")
+
     def test_teams_tab_regex_is_anchored_to_the_host(self):
         for u in ("https://teams.cloud.microsoft/v2/", "https://teams.microsoft.com/_#/conversations",
                   "https://TEAMS.microsoft.com/"):
@@ -90,6 +120,30 @@ class MdToHtml(unittest.TestCase):
         md = "Hi @Ann Lee look\n`@Ann Lee` stays\n```\n@Ann Lee in a block\n```\nbye @Ann Lee"
         out = ds.strip_mention_literals(md, ["Ann Lee"])
         self.assertEqual(out, "Hi look\n`@Ann Lee` stays\n```\n@Ann Lee in a block\n```\nbye ")
+
+
+class SplitMembers(unittest.TestCase):
+    """Q1109: a "Last, First (Org, Role)" display name is one person, not two or three."""
+
+    def test_groups_still_split(self):
+        self.assertEqual(ds.split_members("Ann Lee, Bo Chen"), ["Ann Lee", "Bo Chen"])
+        self.assertEqual(ds.split_members("Ann, Bo, and Cy Dee"), ["Ann", "Bo", "Cy Dee"])
+        self.assertEqual(ds.split_members("Ann and Bo Chen"), ["Ann", "Bo Chen"])
+
+    def test_last_first_with_a_parenthetical_is_one_person(self):
+        self.assertEqual(ds.split_members("Lee, Ann (Org, Role)"), ["Lee, Ann (Org, Role)"])
+        self.assertEqual(ds.split_members("Lee, Ann (Org)"), ["Lee, Ann (Org)"])
+        self.assertEqual(ds.split_members("Van Dyke, Ann Marie (Org, Role)"), ["Van Dyke, Ann Marie (Org, Role)"])
+
+    def test_a_group_of_last_first_people(self):
+        self.assertEqual(ds.split_members("Lee, Ann (Org), Chen, Bo (Org, Role)"),
+                         ["Lee, Ann (Org)", "Chen, Bo (Org, Role)"])
+        self.assertEqual(ds.split_members("Lee, Ann (Org) and Chen, Bo (Org)"), ["Lee, Ann (Org)", "Chen, Bo (Org)"])
+
+    def test_one_to_one_thread_id(self):
+        self.assertTrue(ds.is_one_on_one("19:aaa_bbb@unq.gbl.spaces"))
+        self.assertFalse(ds.is_one_on_one("19:abc@thread.v2"))
+        self.assertFalse(ds.is_one_on_one(None))
 
 
 class Args(unittest.TestCase):
@@ -323,8 +377,11 @@ class FakeTeams:
                  search_groups=None, search_stale="", app_toolbar=False,
                  thread_ids=None, empty_on_query=0, empty_after_mention=0, edit_lag=None, empty_on_key=0,
                  more_rows=None, more_delay=0, page_pages=None, page_mode="grow", picker_chats=None,
-                 no_group_toggle=False):
+                 no_group_toggle=False, deep_links=True):
         from websockets.sync.server import serve
+        # Q1109: Page.navigate to a Teams deep link opens the chat whose thread id it names (deep_links=False: it
+        # lands nowhere, as on a Teams that shows its launcher page)
+        self.deep_links, self.navigated = deep_links, []
         # #221: the user sends a stub mid-stage. empty_on_query=k: the box empties (sent) as the k-th @query is
         # typed, and the @ picker opens no more; empty_after_mention=k: it empties right after the k-th mention's
         # trailing space. Either way the mention elements go too.
@@ -408,6 +465,9 @@ class FakeTeams:
                 doc = {"webSocketDebuggerUrl": f"ws://127.0.0.1:{fake.ws_port}/devtools/browser/x"}
                 if fake.browser:
                     doc["Browser"] = fake.browser
+                if self.path.startswith("/json/list"):
+                    doc = [{"id": t["id"], "type": "page", "title": t["title"], "url": t["url"]}
+                           for t in (fake.targets or [{"id": "T1", "title": "", "url": "https://teams.cloud.microsoft/v2/"}])]
                 body = json.dumps(doc).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -780,6 +840,15 @@ class FakeTeams:
                 result = {"result": {"type": "object", "value": self.evaluate(params["expression"])}}
             elif method in ("Target.activateTarget", "Page.bringToFront"):
                 self.hidden = False
+            elif method == "Page.navigate":
+                # Q1109: a Teams deep link (/l/chat/<thread id>/0) opens the chat with that id, rail or not
+                self.navigated.append(params["url"])
+                m = re.search(r"/l/chat/([^/?#]+)/0", params["url"])
+                tid = urllib.parse.unquote(m.group(1)) if m else None
+                hit = next((n for n, t in self.thread_ids.items() if tid and t == tid), None)
+                if hit and self.deep_links:
+                    self.chat, self.title = hit, self.titles.get(hit, f"Chat | {hit} | Microsoft Teams")
+                result = {"frameId": "F1"}
             elif method == "Input.dispatchMouseEvent":
                 if params["type"] == "mouseMoved":
                     self.hovered = next((i for i in range(len(self.own)) if abs(self.own_xy(i)[0] - params["x"]) < 5
@@ -1183,7 +1252,7 @@ class EndToEnd(unittest.TestCase):
     T0 = {"id": "T0", "title": "Microsoft Teams", "url": "https://teams.microsoft.com/v2/"}
     T1 = {"id": "T1", "title": "Chat | Microsoft Teams", "url": "https://teams.microsoft.com/v2/"}
 
-    def run_port(self, *, app_fake=None, app_port=None, browser_fake=None, env=None, extra=()):
+    def run_port(self, *, app_fake=None, app_port=None, browser_fake=None, env=None, extra=(), chat="Ann Lee"):
         """Run with no --cdp-port: the Teams app port and/or the browser port point at fakes.
         The browser default (9222) is swapped for the browser fake by a thin wrapper around resolve_port."""
         e = {k: v for k, v in os.environ.items() if k not in ("TEAMS_OUTBOX_LOCK", "WHOSAID_CDP_PORT",
@@ -1204,7 +1273,7 @@ class EndToEnd(unittest.TestCase):
                 "    return r\n"
                 "d.resolve_port=w\n"
                 "sys.exit(d.main(sys.argv[1:]))")
-        return subprocess.run([sys.executable, "-c", code, "--chat", "Ann Lee", "--md", str(self.md), *extra],
+        return subprocess.run([sys.executable, "-c", code, "--chat", chat, "--md", str(self.md), *extra],
                               capture_output=True, text=True, env=e, timeout=40, cwd=str(Path(SCRIPT).parent))
 
     def test_app_mode_skips_empty_host_page(self):
@@ -1337,6 +1406,78 @@ class EndToEnd(unittest.TestCase):
             self.assertEqual(r.returncode, 0, f"{how}: {r.stderr}")
             self.assertTrue(br.calls, f"{how}: the explicit port was not used")
             self.assertFalse(app.calls, f"{how}: the app port was used")
+
+    # ---- Q1109: a 1:1 labeled "Last, First (Org, Role)" is one person, opened by its thread id first ----
+    ONE = "Lee, Ann (Org, Role)"
+    ONE_ID = "19:aaa_bbb@unq.gbl.spaces"
+
+    def test_comma_label_1to1_with_its_thread_id_opens_the_chat_not_new_message(self):
+        f = self.fake(rail=["Zed", self.ONE], thread_ids={self.ONE: self.ONE_ID}, people=["Ann Lee"])
+        r = self.run_stager(f, "--thread-id", self.ONE_ID, chat=self.ONE)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("no person named", r.stderr)
+        self.assertNotIn(f.NEWCHAT_XY, f.clicks, "a 1:1 never goes through New message")
+        self.assertEqual(f.to_chips, [])
+        self.assertEqual(f.chat, self.ONE)
+        self.assertEqual(f.navigated, [], "the rail row with the id is used before any deep link")
+        f.never_sent(self)
+
+    def test_comma_label_1to1_off_the_rail_opens_by_its_deep_link(self):
+        f = self.fake(rail=["Zed"], thread_ids={self.ONE: self.ONE_ID}, people=["Ann Lee"])
+        r = self.run_stager(f, "--thread-id", self.ONE_ID, chat=self.ONE)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(f.navigated), 1, f.navigated)
+        self.assertIn("/l/chat/" + urllib.parse.quote(self.ONE_ID, safe=""), f.navigated[0])
+        self.assertTrue(f.navigated[0].startswith("https://teams.cloud.microsoft/"), f.navigated[0])
+        self.assertNotIn("search_find", f.ops, "no label search once the deep link opened it")
+        self.assertNotIn(f.NEWCHAT_XY, f.clicks)
+        self.assertEqual(f.chat, self.ONE)
+        f.never_sent(self)
+
+    def test_deep_link_that_lands_elsewhere_falls_back_to_search(self):
+        f = self.fake(rail=["Zed"], search=[self.ONE], thread_ids={self.ONE: self.ONE_ID}, deep_links=False)
+        r = self.run_stager(f, "--thread-id", self.ONE_ID, chat=self.ONE)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(f.navigated), 1)
+        self.assertIn("search_find", f.ops)
+        self.assertEqual(f.chat, self.ONE)
+        f.never_sent(self)
+
+    def test_comma_label_1to1_without_a_thread_id_is_one_person(self):
+        f = self.fake(rail=["Zed", self.ONE], people=["Ann Lee"])
+        r = self.run_stager(f, chat=self.ONE)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("no person named", r.stderr)
+        self.assertNotIn(f.NEWCHAT_XY, f.clicks)
+        self.assertEqual(f.chat, self.ONE)
+        f.never_sent(self)
+
+    def test_app_mode_never_navigates_to_a_deep_link(self):
+        f = self.fake(rail=["Zed"], search=[self.ONE], thread_ids={self.ONE: self.ONE_ID},
+                      targets=[self.T0, self.T1], browser="Edg/150.0")
+        r = self.run_port(app_fake=f, extra=("--thread-id", self.ONE_ID), chat=self.ONE)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(f.navigated, [])
+        f.never_sent(self)
+
+    def test_tab_on_the_browser_port_wins_over_the_teams_app_port(self):
+        # the Teams app answers on its port, but --tab names a tab in the browser: no "no tab", the browser is used
+        app = self.fake(rail=["Ann Lee"], browser="Edg/150.0", targets=[self.T0])
+        br = self.fake(rail=["Ann Lee"], targets=[{"id": "B7", "title": "Chat | Microsoft Teams",
+                                                   "url": "https://teams.cloud.microsoft/v2/"}])
+        r = self.run_port(app_fake=app, browser_fake=br, extra=("--tab", "B7"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("no tab", r.stderr)
+        self.assertTrue(br.calls and not app.calls, "the tab's own endpoint is used")
+        br.never_sent(self)
+
+    def test_tab_in_the_teams_app_keeps_app_mode(self):
+        app = self.fake(rail=["Ann Lee"], browser="Edg/150.0", targets=[self.T0, self.T1])
+        br = self.fake(rail=["Ann Lee"])
+        r = self.run_port(app_fake=app, browser_fake=br, extra=("--tab", "T1"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(app.calls and not br.calls)
+        app.never_sent(self)
 
     def test_no_browser(self):
         f = self.fake(rail=["Ann Lee"])
@@ -2499,6 +2640,52 @@ class MakeVisibleTest(unittest.TestCase):
 
     def test_nothing_to_restore_stays_raised(self):
         self.assertEqual(self.go(["hidden"], False)[0], "raised")
+
+
+class TextColor(unittest.TestCase):
+    """#283: a draft's palette spans become Teams' canonical palette spans; anything else stays escaped."""
+
+    def test_names_hex_and_rgb_map_to_the_nearest_palette_slot(self):
+        self.assertEqual(ds.md_to_html('<span style="color:red">a</span>'),
+                         '<p><span style="color:#B6424C">a</span></p>')
+        for value, slot in (("#008000", "#2B9B62"), ("#ff0000", "#CD5937"),  # Lab: pure red is nearest the orange slot
+                            ("Red", "#B6424C"), ("rgb(30, 83, 163)", "#1E53A3"),
+                            ("#c4314b", "#B6424C"), ("#00f", "#1E53A3"), ("Maroon", "#A5397A")):
+            with self.subTest(value):
+                self.assertIn(f'style="color:{slot}"', ds.md_to_html(f'<span style="color:{value}">a</span>'))
+        self.assertIn('style="background-color:#FDD472"',
+                      ds.md_to_html("<span style='background-color: #ffeb3b'>a</span>"))
+        # plain names map to the slot they read as, per property: a yellow highlight is marigold
+        for prop, name, slot in (("background-color", "yellow", "#FDD472"), ("background-color", "red", "#DF9299"),
+                                 ("background-color", "purple", "#EBD3E1"), ("color", "purple", "#A5397A"),
+                                 ("color", "navy", "#1E53A3"), ("background-color", "light-teal", "#9DD9DB")):
+            with self.subTest(f"{prop} {name}"):
+                self.assertIn(f'style="{prop}:{slot}"', ds.md_to_html(f'<span style="{prop}:{name}">a</span>'))
+        self.assertIn('style="color:#1E53A3;background-color:#C7D4E8"',
+                      ds.md_to_html('<span style="color:blue; background-color:blue">a</span>'))
+
+    def test_inner_markdown_still_renders(self):
+        self.assertEqual(ds.md_to_html('x <span style="color:green">**b** [l](https://e.com)</span> y'),
+                         '<p>x <span style="color:#2B9B62"><b>b</b> <a href="https://e.com">l</a></span> y</p>')
+
+    def test_anything_else_stays_escaped(self):
+        for md in ('<span style="font-weight:bold">a</span>', '<span style="color:red" onclick="x">a</span>',
+                   '<span class="c" style="color:red">a</span>', '<span style="color:url(x)">a</span>',
+                   '<span style="color:red;color:blue">a</span>', '<span style="color:notacolor">a</span>',
+                   '<span style="color:black">a</span>', '<span style="color:lilac">a</span>',
+                   '<span style="color:red">a', '<span style="color:#808080">a</span>',
+                   '<span style="background-color:white">a</span>', '<span style="color:red"><span style="color:blue">a</span></span>',
+                   '<div style="color:red">a</div>'):
+            with self.subTest(md):
+                h = ds.md_to_html(md)
+                self.assertNotIn("<span", h)
+                self.assertNotIn("<div", h)
+                self.assertIn("&lt;", h)
+
+    def test_spans_in_code_stay_literal(self):
+        h = ds.md_to_html('`<span style="color:red">a</span>`\n\n```\n<span style="color:red">b</span>\n```')
+        self.assertNotIn("<span", h)
+        self.assertEqual(h.count("&lt;span"), 2)
 
 
 if __name__ == "__main__":

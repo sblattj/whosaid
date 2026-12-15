@@ -173,6 +173,36 @@ class EditSentAgainstFixtureDom(unittest.TestCase):
         self.assertFalse([c for c in st["clicks"] if c[0] == 972], "clicked the hidden 4px More button")
         self.never_saved(f, st)
 
+    def test_a_colored_edit_holds_the_palette_span(self):
+        # #283: the correction carries a color; the edit box holds Teams' canonical palette span
+        self.md.write_text('can you add the two DNS records for the <span style="color:red">staging hosts</span>?\n')
+        f = DomTeams()
+        try:
+            r = self.run_stager(f)
+            st = f.state()
+        finally:
+            f.close()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('<span style="color:#B6424C">staging hosts</span>', st["edit_html"][0])
+        self.never_saved(f, st)
+
+    def test_a_color_the_edit_box_drops_stops_it(self):
+        self.md.write_text('can you add the two DNS records for the <span style="color:red">staging hosts</span>?\n')
+        f = DomTeams()
+        try:
+            self.assertTrue(f.ask({"eval": "(()=>{document.addEventListener('paste',()=>setTimeout(()=>"
+                                           "document.querySelectorAll('[data-tid=ckeditor] span[style]').forEach("
+                                           "s=>s.replaceWith(...s.childNodes)),0),true);return true})()"})["value"])
+            r = self.run_stager(f)
+            st = f.state()
+        finally:
+            f.close()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("Teams changed the draft's text color: staged 1 colored run(s), the edit box holds 0", r.stderr)
+        self.assertIn("Esc cancels the edit", r.stderr)
+        self.assertNotIn("staging hosts", r.stderr)
+        self.never_saved(f, st)
+
     def test_a_paste_the_edit_box_shows_late_is_a_success(self):
         """#221 part 3: the in-message edit box (under chat-pane-item) shows the paste 300 ms later and the
         footer compose box stays empty. The old check read once, at once: "paste left the edit box empty;

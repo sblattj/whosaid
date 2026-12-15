@@ -48,6 +48,7 @@ DEFAULT_PROFILE = {
 
 def normalize(text: str) -> str:
     t = re.sub(r"\[([^\]]+)\]\((https?://[^)]+)\)", r"\1", text)   # [label](url) -> label
+    t = re.sub(r"</?span\b[^>]*>", "", t, flags=re.I)                 # a color span (#283) -> its text
     t = re.sub(r"\s*\((https?://[^)\s]+)\)", "", t)                 # "x (url)" -> "x"
     t = re.sub(r"https?://\S+", "", t)
     t = re.sub(r"\n\s*\n+", "\n\n", t)
