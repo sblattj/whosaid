@@ -6,6 +6,12 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.71.5] - 2026-12-15
+
+### Fixed
+- A live session whose `live run` process exited without the end marker no longer reports `active: true` (#293). The session file's meta now carries `pid` and `boot` (this boot of this machine), and while that process is gone `whosaid_live` (MCP) says `active: false` and `live show` says stale at once, instead of after the 90 s window. `live follow` ends such a session after 2 quiet minutes rather than 15, which still rides through autorecord's restart of a crashed live run (5, 15, 45 s). A file from an older whosaid, another Mac or another boot falls back to the time window.
+- `whosaid live account` says why the Teams app's files could not be read (#293): macOS denied access (allow the app running whosaid to access data from other apps, or Full Disk Access), the read timed out (a macOS privacy prompt may be waiting), the store is too big, or the files were changing or damaged on every try. `live run` no longer settles a call's account on its first lookup alone: a miss is looked up again every 30 s, at most 4 more times, and `meta.account` is in the file from the first answer on. A restarted `live run` still keeps what the file says.
+
 ## [1.71.4] - 2026-12-14
 
 ### Fixed
