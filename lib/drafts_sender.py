@@ -332,8 +332,29 @@ JS_COMPOSE_STATE = (
           [...n.attributes].some(a=>!dummyAttrs.has(a.name)) || !n.hasAttribute('data-tabster-dummy') ||
           n.getAttribute('role')!=='none' || n.getAttribute('aria-hidden')!=='true' ||
           !/^-?[01]$/.test(n.getAttribute('tabindex')||'') || extra(n)) return false;
+      // 1px inline, but a zoomed window computes it fractional (0.992647px at devicePixelRatio 1.7, #297): within
+      // 0.1px of 1px (0.9px to 1.1px) passes, a visible size never does.
       const css=getComputedStyle(n), opacity=parseFloat(css.opacity);
-      return opacity>=0 && opacity<=0.01 && css.width==='1px' && css.height==='1px';
+      const onePx=v=>/^\d*\.?\d+px$/.test(v) && parseFloat(v)>=0.9 && parseFloat(v)<=1.1;
+      return opacity>=0 && opacity<=0.01 && onePx(css.width) && onePx(css.height);
+    };
+    // Teams' suggested replies (#297): a role=toolbar box with data-tid smart-replies-renderer, in the gutter. A
+    // suggestion goes out only when pressed: the sender presses Send alone, and a pressed suggestion's text lands in
+    // the editor, where the text check compares it with the draft. Inside the toolbar only Tabster dummies, plain
+    // wrapper boxes and suggestion buttons holding text-only plain boxes pass; a link, picture, field, card, chip,
+    // loose text or any other element still refuses.
+    const smartReplies = n => n.matches('div[data-tid="smart-replies-renderer"][role="toolbar"]') &&
+      !!n.parentElement && !!n.parentElement.closest(GUTTER) && !n.contains(e) && !n.matches(chips) && !extra(n);
+    const suggestion = n => n.matches(button) && !n.matches('a,input,'+controls+','+chips) && !extra(n) &&
+      !!n.textContent.trim() && [...n.querySelectorAll('*')].every(d => plainBox(d) && !pictured(d) &&
+        !d.shadowRoot && !d.matches(button+','+chips) && !d.hasAttribute('data-tid') && !d.hasAttribute('role'));
+    const smartItem = n => {
+      if (blank(n)) return null;
+      if (n.nodeType !== Node.ELEMENT_NODE) return n.parentElement;
+      if (n.namespaceURI!==htmlNamespace) return n;
+      if (tabsterDummy(n) || suggestion(n)) return null;
+      if (n.matches('div,span') && untagged(n) && !n.hasAttribute('role')) return unexpectedChild(n,smartItem);
+      return n;
     };
     // Inspect layout containers even beside the compose root. A toolbar can also hold draft content.
     const outside = n => {
@@ -348,6 +369,7 @@ JS_COMPOSE_STATE = (
       if (n.nodeType !== Node.ELEMENT_NODE) return n.parentElement;
       if (n.namespaceURI!==htmlNamespace) return n;
       if (tabsterDummy(n)) return null;
+      if (smartReplies(n)) return unexpectedChild(n,smartItem);
       if (editorHelper(n) || viewportStyle(n)) return null;
       if (gutterPicture(n) || hintBlock(n)) return null;
       if (noticeBox(n)) return unexpectedChild(n,noticeItem);
