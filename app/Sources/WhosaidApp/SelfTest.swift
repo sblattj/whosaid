@@ -26,6 +26,10 @@ import WhosaidKit
       finish(out, lines); return
     }
     let env = ProcessInfo.processInfo.environment
+    if env["WHOSAID_APP_SELFTEST_REFRESH"] == "1" {
+      await refreshCheck(model: model, lines: &lines)
+      finish(out, lines); return
+    }
     let wanted = env["WHOSAID_APP_SELFTEST_ITEMS"]?.split(separator: ",").map(String.init)
     for item in SidebarItem.allCases where wanted == nil || wanted!.contains(item.rawValue) {
       model.selection = item
@@ -69,6 +73,33 @@ import WhosaidKit
     // G3: browsing every page above must not have made a single audio player.
     lines.append("audio players \(ClipPlayer.created)")
     finish(out, lines)
+  }
+
+  /// Exercise the real folder notification and index against an isolated fixture only.
+  static func refreshCheck(model: AppModel, lines: inout [String]) async {
+    guard let ws = model.paths.workspace, ws.contains("whosaid-app-fixture") else {
+      lines.append("refresh REFUSED (requires isolated fixture)"); return
+    }
+    await model.loadMeetings()
+    let previous = model.meetings.count
+    guard model.meetingsLoaded, previous > 0 else { lines.append("refresh FAIL initial list"); return }
+    let selected = model.meetings.first?.folder
+    model.selectedMeeting = selected
+    try? await Task.sleep(for: .seconds(2)) // watcher must be armed before the new folder appears
+    let folder = URL(fileURLWithPath: ws).appendingPathComponent("2026-12-10-1400")
+    do {
+      try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+      try "[00:00:01] Example: Fixture meeting.\n".write(to: folder.appendingPathComponent("transcript.speakers.txt"), atomically: true, encoding: .utf8)
+    } catch { lines.append("refresh FAIL fixture: \(error)"); return }
+    let result = try? await CLIRunner(whosaid: model.paths.whosaid).run(["index", ws, "--no-embed"], timeout: 60)
+    guard result?.status == 0 else { lines.append("refresh FAIL index"); return }
+    for _ in 0..<40 {
+      if model.meetings.contains(where: { $0.folder == "2026-12-10-1400" }) { break }
+      try? await Task.sleep(for: .milliseconds(500))
+    }
+    let found = model.meetings.contains { $0.folder == "2026-12-10-1400" }
+    let preserved = model.selectedMeeting == selected
+    lines.append("refresh \(found && preserved ? "PASS" : "FAIL") added=\(found) selection=\(preserved) before=\(previous) after=\(model.meetings.count)")
   }
 
   /// WHOSAID_APP_SELFTEST_RELABEL=<folder part>|SPEAKER_NN|Name|role names one voice
