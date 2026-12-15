@@ -13,8 +13,8 @@ Usage (the contract in lib/drafts.py):
                    [--replace --only-these-attachments] [--new-chat] [--tab ID]
                    [--cdp-port N] [--bypass-outbox]
 Port: --cdp-port N, else $WHOSAID_CDP_PORT, else the Teams desktop app's port ($WHOSAID_TEAMS_CDP_PORT,
-default 9333) when it answers as Edg/ (app mode: picks the chat window, never opens a tab), else 9222
-(browser mode). Refuses (exit 2) unless $TEAMS_OUTBOX_LOCK
+default 9333) when it answers as Edg/ (app mode: picks the chat window, never opens a tab) and holds the --tab
+if one is given (Q1109: a --tab the app doesn't list is the browser's), else 9222 (browser mode). Refuses (exit 2) unless $TEAMS_OUTBOX_LOCK
 names an existing path (`drafts stage` sets it), unless --bypass-outbox.
 --only-these-attachments (needs --replace, else exit 2): after clearing the text, every attachment chip
 already in the COMPOSE ROOT is removed (its remove control, a real click, hit-tested to be inside the
@@ -41,6 +41,13 @@ one; an existing (non-preview) chat showing after that is exit 1. The output add
 A single NAME without --new-chat (a 1:1 or a titled chat) is looked up in the left rail ("See more" paged
 (#226) or a collapsed section opened, #223), then Teams search; when neither has it, it falls back to New
 message to NAME as a person instead of giving up (exit 1 only when that fails too).
+ONE PERSON, BY ID FIRST (Q1109): a directory-style name "Last, First (Org, Role)" is one person (split_members
+never splits inside parentheses and joins "Last" back to "First (...)"), and a --thread-id ending
+@unq.gbl.spaces is a 1:1 whatever the label says, so neither goes the group (New message) way. With a thread id
+the chat is found by that id first: the rail row carrying it, then (browser mode only; the Teams app is never
+navigated) the tab goes to the Teams deep link <teams host>/l/chat/<thread id>/0, which must show that id and
+a title naming NAME (the id with another title: exit 1); when it doesn't open the chat, a stderr note and
+Teams search by label follow.
 --mention NAME (repeatable) makes REAL @mentions. PLACEMENT RULE: mentions go at the START of the
 message, in the given order, each followed by one space, before the pasted body. A literal `@NAME` in
 the draft text is stripped from the pasted text (html and plain, plus one blank after it) so it isn't
@@ -174,6 +181,7 @@ import re
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
 from html.parser import HTMLParser
 
@@ -726,6 +734,8 @@ class CDP:
         self.events: list[dict] = []
         self.session: str | None = None
         self.opened_names: list[str] = []  # rail/search row names open_chat accepted by thread id
+        self.app = False  # the Teams desktop app's port: never navigated (Q1109 deep links are browser mode only)
+        self.tab_url = ""  # the Teams tab's URL when it was picked: its origin is where a deep link goes
         self.reader = asyncio.create_task(self._read())
 
     async def _read(self):
@@ -1154,8 +1164,37 @@ async def check_open(c: CDP, chat: str, thread_id: str | None) -> str:
 
 
 def split_members(chat: str) -> list[str]:
-    """The people a group's name lists: "Ann Lee, Bo Chen", "Ann and Bo Chen", "Ann, Bo, and Cy Dee"."""
-    return [w.strip() for w in re.split(r",\s*(?:and\s+)?|\s+and\s+", chat or "") if w.strip()]
+    """The people a group's name lists: "Ann Lee, Bo Chen", "Ann and Bo Chen", "Ann, Bo, and Cy Dee".
+    Q1109: a directory-style name "Last, First (Org, Role)" is ONE person: a comma inside parentheses never
+    splits, and when the label has parentheses a part without one followed by a part with one ("Lee" then
+    "Ann (Org, Role)") is joined back into "Lee, Ann (Org, Role)". Splitting it once sent a 1:1 down the group
+    path, where the To picker found "no person named Lee"."""
+    text, parts, depth, cur, i = chat or "", [], 0, "", 0
+    while i < len(text):
+        ch = text[i]
+        depth += (ch == "(") - (ch == ")" and depth > 0)
+        if depth == 0:
+            m = re.match(r",\s*(?:and\s+)?|\s+and\s+", text[i:])
+            if m:
+                parts.append(cur)
+                cur, i = "", i + m.end()
+                continue
+        cur += ch
+        i += 1
+    parts.append(cur)
+    parts = [w.strip() for w in parts if w.strip()]
+    if not any("(" in w for w in parts):
+        return parts
+    out: list[str] = []
+    k = 0
+    while k < len(parts):
+        if "(" not in parts[k] and k + 1 < len(parts) and "(" in parts[k + 1]:
+            out.append(f"{parts[k]}, {parts[k + 1]}")
+            k += 2
+        else:
+            out.append(parts[k])
+            k += 1
+    return out
 
 
 def label_alts(chat: str) -> list[str]:
@@ -1192,7 +1231,7 @@ def search_queries(chat: str) -> list[str]:
     ("Ann and Bo Chen") each member, full names first. Teams search lists an unnamed group chat
     under its members' names, not under the rail name, so a group off the rail is found that way."""
     out = [chat]
-    members = [w.strip() for w in re.split(r",\s*|\s+and\s+", chat) if w.strip()]
+    members = split_members(chat)
     if len(members) >= 2:
         for m in sorted(members, key=lambda w: (" " not in w, -len(w))):
             if m not in out:
@@ -1343,6 +1382,11 @@ async def open_chat(c: CDP, chat: str, thread_id: str | None = None) -> str:
     source = "left rail"
     if not matches:
         await collapse_more(c, opened)
+        if thread_id and not is_preview(thread_id) and not c.app:
+            # Q1109: by its id before any label: the rail row with the id was the first try, the deep link is next
+            title = await open_deep_link(c, chat, thread_id)
+            if title is not None:
+                return title
         source = "search"
         if not await c.ev(op("search_box", JS_SEARCH_BOX)):
             raise StagerError(f"no chat named {chat} in the left rail and no search box found (signed in?)")
@@ -1353,6 +1397,43 @@ async def open_chat(c: CDP, chat: str, thread_id: str | None = None) -> str:
     if len(matches) > 1:
         raise StagerError(f"ambiguous: {len(matches)} chats named {chat}")
     return await open_match(c, chat, thread_id, matches, source, every=False)
+
+
+def deep_link(tab_url: str, thread_id: str) -> str:
+    """The Teams deep link to the chat THREAD_ID, on the tab's own Teams host (else TEAMS_URL)."""
+    m = IS_TEAMS.match(tab_url or "")
+    base = m.group(0) if m else TEAMS_URL
+    return base.rstrip("/") + "/l/chat/" + urllib.parse.quote(thread_id, safe="") + "/0"
+
+
+async def open_deep_link(c: CDP, chat: str, thread_id: str) -> str | None:
+    """Q1109: open the chat by its thread-id deep link (browser mode; the tab reloads into that chat). Returns
+    the window title once the open chat's thread id is THREAD_ID and the title names CHAT; None (a stderr note)
+    when the id never shows, so the caller goes on to search. The id showing with a title naming another chat
+    is a stop, as in open_match. A 1:1's label ("Last, First (Org, Role)") is never needed to find it this way."""
+    url = deep_link(c.tab_url, thread_id)
+    step("opening the chat by its deep link")
+    try:
+        await c.s("Page.navigate", {"url": url})
+    except StagerError as exc:
+        print(f"drafts_stager: the deep link to {thread_id} didn't open ({exc}); searching for {chat}", file=sys.stderr)
+        return None
+    title, got = "", None
+    for _ in range(60):  # Teams reloads: up to ~30s for the chat to show
+        await nap(0.5)
+        try:
+            title = await c.ev(op("title", "return document.title"))
+            got = await open_thread_id(c)
+        except StagerError:
+            continue  # the page is still loading
+        if got == thread_id:
+            if names_ok(title, [chat]):
+                return title
+    if got == thread_id:
+        raise StagerError(f'the open chat\'s thread id is {thread_id}, but the window title is "{title}", not '
+                          f'{chat}; stopping before touching the compose box (deep link)' + where(title, got, chat, thread_id))
+    print(f"drafts_stager: the deep link to {thread_id} didn't open that chat; searching for {chat}", file=sys.stderr)
+    return None
 
 
 async def open_match(c: CDP, chat: str, thread_id: str | None, matches: list[dict], source: str,
@@ -1956,6 +2037,9 @@ async def stage(a) -> dict:
         try:
             step("finding the Teams tab")
             tid = await find_tab(c, a.tab, a.chat, app)
+            c.app = app
+            c.tab_url = next((t.get("url", "") for t in (await c.send("Target.getTargets")).get("targetInfos", [])
+                              if t.get("targetId") == tid), "")
             c.session = (await c.send("Target.attachToTarget", {"targetId": tid, "flatten": True}))["sessionId"]
             step("checking the tab is visible")  # a background tab (document.hidden) ignores rail clicks (#174)
             a.tab_state = await make_visible(c, tid)
@@ -1967,6 +2051,8 @@ async def stage(a) -> dict:
             members = split_members(a.chat)
             # a label cut short ("Ann, Bo, +3") names no one in the To picker: its thread id finds it in the rail
             group = len(members) >= 2 and not any(re.fullmatch(r"\+\d+", x) for x in members)
+            # Q1109: a 1:1 thread id is one person whatever its label holds: opened by that id, never New message
+            group = group and not is_one_on_one(a.thread_id)
             if (group or a.new_chat or gname) and not a.edit_sent:
                 # Q896: people (a group, or a --new-chat 1:1) go through New message and the To picker, never the
                 # top search: Teams itself shows the chat these people already have (#223 asked for exactly that),
@@ -2510,6 +2596,15 @@ def probe_browser(port: int, timeout: float = 1.0) -> str | None:
         return None
 
 
+def port_target_ids(port: int, timeout: float = 1.0) -> set[str]:
+    """The target ids /json/list shows on port (empty when nothing answers)."""
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=timeout) as r:
+            return {str(t.get("id")) for t in json.load(r) if isinstance(t, dict)}
+    except Exception:
+        return set()
+
+
 def resolve_port(a) -> bool:
     """Settle a.cdp_port; True when it is the Teams desktop app's port (app mode). An explicit port (flag or
     WHOSAID_CDP_PORT) is used as given; it is app mode only when it is the app's port (WHOSAID_TEAMS_CDP_PORT,
@@ -2527,6 +2622,12 @@ def resolve_port(a) -> bool:
         return bool(b and b.startswith("Edg/"))
     b = probe_browser(a.app_port)
     if b is not None and b.startswith("Edg/"):
+        tab = getattr(a, "tab", None)
+        if tab and tab not in port_target_ids(a.app_port):
+            # Q1109: --tab names a tab of another endpoint (the browser): the app's port would say "no tab"
+            print(f"tab {tab} is not in the Teams app on port {a.app_port}; using the browser port", file=sys.stderr)
+            a.cdp_port = 9222
+            return False
         a.cdp_port = a.app_port
         return True
     if b is not None:
