@@ -3658,8 +3658,10 @@ _DESC_DRAFT_SEND = (
     "stage it first (whosaid_draft_stage). An attempt line goes to the send log (<drafts dir>/.send-log.jsonl) "
     "before the one click, then it waits for the box to empty and the message to show up. dry_run=true runs "
     "every check and presses nothing. Returns {ok, result: sent|unconfirmed|dry-run|not_sent, sent, id, chat, thread_id, "
-    "hash, approval, mid, exit, error}; unconfirmed (exit 3, sent=null) means delivery is unclear: "
-    "check the chat, never retry."
+    "hash, approval, mid, exit, error, retry}; unconfirmed (exit 3, sent=null) means delivery is unclear: "
+    "check the chat, never retry. A not_sent or unconfirmed receipt carries boolean retry: true means "
+    "re-stage the same draft (no new approval) and send once more can work (the page refused, not the draft); "
+    "false means stop and ask a person."
 )
 
 _DESC_DRAFT_SENT_CHECK = (

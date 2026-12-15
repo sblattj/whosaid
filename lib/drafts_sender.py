@@ -40,7 +40,8 @@ box to empty and exactly one new message to show up as yours, logs `sent` (with 
 dispatches no input and writes nothing (no attempt line, the decision id stays unused).
 
 Output: the last stdout line is JSON {ok, id, result: "sent"|"unconfirmed"|"dry-run"|"not_sent", sent, chat,
-thread_id, hash, approval, mid, attempt_at}. Exit 0 sent or dry run passed. Exit 3 with sent=null means
+thread_id, hash, approval, mid, attempt_at}. not_sent and unconfirmed also carry retry (#291): true only when
+re-staging the same draft and sending once more can work (every reason is a Retry); false means stop. Exit 0 sent or dry run passed. Exit 3 with sent=null means
 delivery is uncertain and the chat needs checking; exit 3 with sent=true means the press posted two or more
 copies (the error says how many) and the chat needs checking. Exit 1 is a refusal before any press, and 2 is
 usage. mid is the posted message's Teams id (the n of its content-<n> element, epoch ms, as a string) when
@@ -446,9 +447,20 @@ JS_SEND_HIT = (_FOOT + f"const f=FOOT();const e=document.elementFromPoint(A.x,A.
 
 
 class SendRefused(Exception):
-    def __init__(self, msg: str, code: int = 1):
+    """retry (#291): re-staging the same draft and sending once more can work (the page, not the draft,
+    refused). Default false: stop."""
+    def __init__(self, msg: str, code: int = 1, retry: bool = False):
         super().__init__(msg)
         self.code = code
+        self.retry = retry
+
+
+class Retry(str):
+    """A refusal reason a re-stage can clear. A list of reasons is a retry only when every one is."""
+
+
+def retryable(why: list[str]) -> bool:
+    return bool(why) and all(isinstance(w, Retry) for w in why)
 
 
 # ---- send log ------------------------------------------------------------------------------
@@ -465,7 +477,7 @@ def sender_lock():
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
-            raise SendRefused("another draft sender is still running") from exc
+            raise SendRefused("another draft sender is still running", retry=True) from exc
         yield
 
 
@@ -741,7 +753,8 @@ def preflight(draft_id: str, appr: dict, ws, log: list[dict]) -> tuple[dict, lis
     st = drafts.state(m)
     h = drafts.content_hash(m) if m.get("status") in drafts.OPEN else None
     if st != "staged":
-        why.append(f"the draft is {st!r}, not 'staged' with its current content (stage it again, then send)")
+        reason = f"the draft is {st!r}, not 'staged' with its current content (stage it again, then send)"
+        why.append(Retry(reason) if st.startswith("verified") else reason)
     elif m.get("verified_hash") != h:
         why.append("the verified hash is not the content hash: verify it again, stage it, then send")
     why.extend(approval_mismatches(m, appr, h))
@@ -946,7 +959,7 @@ def _short_hash(t: str) -> str:
 def compare(want: dict, box: dict | None, chips: list[str] | None) -> list[str]:
     """Differences between the staged draft and the compose box; [] means identical."""
     if not box:
-        return ["no compose box found"]
+        return [Retry("no compose box found")]
     why = []
     if box.get("unexpected"):
         why.append("the compose box contains unexpected elements or formatting: " + ", ".join(box["unexpected"]))
@@ -963,30 +976,32 @@ def compare(want: dict, box: dict | None, chips: list[str] | None) -> list[str]:
     if squash(box.get("text")) != squash(want["text"]):
         a, b = squash(want["text"]), squash(box.get("text"))
         i = next((k for k in range(min(len(a), len(b))) if a[k] != b[k]), min(len(a), len(b)))
-        why.append(f"the compose box text differs from the staged draft at character {i} "
-                   f"(staged {len(a)} chars sha256 {_short_hash(a)}, box {len(b)} chars sha256 {_short_hash(b)})")
+        why.append(Retry(f"the compose box text differs from the staged draft at character {i} "
+                         f"(staged {len(a)} chars sha256 {_short_hash(a)}, box {len(b)} chars sha256 {_short_hash(b)})"))
     got_l, want_l = sorted(box.get("links") or []), sorted(want["links"])
     if got_l != want_l:
         missing = sum((Counter(want_l) - Counter(got_l)).values())
         extra = sum((Counter(got_l) - Counter(want_l)).values())
-        why.append(f"links differ: staged {len(want_l)}, box {len(got_l)} "
-                   f"({missing} staged link(s) not in the box, {extra} box link(s) not staged)")
+        why.append(Retry(f"links differ: staged {len(want_l)}, box {len(got_l)} "
+                         f"({missing} staged link(s) not in the box, {extra} box link(s) not staged)"))
     got_m = [mention_name(x) for x in box.get("mentions") or []]
     want_m = [mention_name(x) for x in want["mentions"]]
     if got_m != want_m:
         k = next((j for j in range(min(len(got_m), len(want_m))) if got_m[j] != want_m[j]),
                  min(len(got_m), len(want_m)))
-        why.append(f"mentions differ: staged {len(want_m)}, box {len(got_m)}, first difference at mention {k + 1}")
+        why.append(Retry(f"mentions differ: staged {len(want_m)}, box {len(got_m)}, "
+                         f"first difference at mention {k + 1}"))
     if chips is None:
         if want["pages"]:
-            why.append("can't find the compose box's attachments")
+            why.append(Retry("can't find the compose box's attachments"))
     else:
         if len(chips) != len(want["pages"]):
-            why.append(f"attachment chips differ: staged {len(want['pages'])} page(s), box has {len(chips)} chip(s)")
+            why.append(Retry(f"attachment chips differ: staged {len(want['pages'])} page(s), "
+                             f"box has {len(chips)} chip(s)"))
         else:
             miss = ds.unmatched(want["pages"], chips)
             if miss:
-                why.append(f"no chip for {', '.join(os.path.basename(x) for x in miss)}")
+                why.append(Retry(f"no chip for {', '.join(os.path.basename(x) for x in miss)}"))
     return why
 
 
@@ -1037,9 +1052,9 @@ async def find_chat_page(c: SenderCDP, tid: str, want_tab: str | None) -> tuple[
     if want_tab:
         pages = [t for t in pages if t["targetId"] == want_tab]
         if not pages:
-            raise SendRefused(f"no Teams page {want_tab}")
+            raise SendRefused(f"no Teams page {want_tab}", retry=True)
     if not pages:
-        raise SendRefused("no Teams page is open on this DevTools port; stage the draft first")
+        raise SendRefused("no Teams page is open on this DevTools port; stage the draft first", retry=True)
     hits = []
     for t in pages:
         sid = (await c.send("Target.attachToTarget", {"targetId": t["targetId"], "flatten": True}))["sessionId"]
@@ -1060,7 +1075,7 @@ async def find_chat_page(c: SenderCDP, tid: str, want_tab: str | None) -> tuple[
     if len(hits) != 1:
         seen = "none" if not hits else f"{len(hits)} pages"
         raise SendRefused(f"the draft's chat (thread {tid}) is not the open chat on exactly one Teams page "
-                          f"({seen}); open it (whosaid drafts stage) and send again")
+                          f"({seen}); open it (whosaid drafts stage) and send again", retry=True)
     return hits[0]
 
 
@@ -1085,7 +1100,7 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
             target, c.session, btn = await find_chat_page(c, tid, a.tab)
             if await c.ev(ds.op("visibility", ds.JS_VISIBILITY)) != "visible":
                 raise SendRefused("the Teams page is hidden; bring it to the front and send again "
-                                  "(the sender never raises it)")
+                                  "(the sender never raises it)", retry=True)
 
             attachment_counts = Counter(os.path.basename(path) for path in want["pages"])
             compose_state = ds.op("compose_state", JS_COMPOSE_STATE, attachmentCounts=list(attachment_counts.items()))
@@ -1097,7 +1112,8 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
 
             why = await diff()
             if why:
-                raise SendRefused("the compose box is not the staged draft: " + "; ".join(why))
+                raise SendRefused("the compose box is not the staged draft: " + "; ".join(why),
+                                  retry=retryable(why))
             # Your messages that already read as this draft, before the attempt line: a stale copy is not the send.
             before = await own_matches(c, want["markdown"])
             title = await c.ev(ds.op("title", "return document.title"))
@@ -1114,7 +1130,7 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
             # Recheck the attempts after the page checks, immediately before writing one.
             why = await diff()
             if why:
-                raise SendRefused("the compose box changed: " + "; ".join(why))
+                raise SendRefused("the compose box changed: " + "; ".join(why), retry=retryable(why))
             if not await c.ev(ds.op("send_hit", JS_SEND_HIT, x=btn["x"], y=btn["y"], tid=tid)):
                 raise SendRefused("the Send control no longer matches the approved chat or is covered. "
                                   "Check the chat and get fresh approval")
@@ -1273,7 +1289,7 @@ def send_locked(a, attempt: dict) -> dict:
         ws = drafts._stage_ws(a.ws)
         m, why = preflight(a.id, appr, ws, read_log())
         if why:
-            raise SendRefused("not sending: " + "; ".join(why))
+            raise SendRefused("not sending: " + "; ".join(why), retry=retryable(why))
         want = None
     appr["session"] = os.environ.get("CLAUDE_CODE_SESSION_ID") or None
     try:
@@ -1311,7 +1327,8 @@ def main(argv: list[str] | None = None) -> int:
         return exc.code
     except (Exception, KeyboardInterrupt) as exc:
         code = EXIT_UNCONFIRMED if attempt else exc.code if isinstance(exc, SendRefused) else 1
-        out = {**attempt, **drafts.send_error(str(exc) or type(exc).__name__, exit_code=code)}
+        retry = not attempt and isinstance(exc, SendRefused) and exc.retry
+        out = {**attempt, **drafts.send_error(str(exc) or type(exc).__name__, exit_code=code, retry=retry)}
     if out.get("error"):
         print(f"drafts_sender: {out['error']}", file=sys.stderr)
     print(json.dumps(out))

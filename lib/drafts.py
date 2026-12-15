@@ -3722,13 +3722,17 @@ def send_log(draft_id: str | None = None) -> list[dict]:
     return out
 
 
-def send_error(error: str, *, exit_code: int = 1, draft_id: str | None = None) -> dict:
+def send_error(error: str, *, exit_code: int = 1, draft_id: str | None = None, retry: bool = False) -> dict:
+    """A refusal receipt. retry (#291): true only when re-staging the same draft (no new approval) and sending
+    once more can work; false means stop, the same text, approval or setup is refused again. An unconfirmed
+    receipt is never a retry."""
     scope = {"id": draft_id} if draft_id is not None else {}
     if exit_code == 3:
         return {**scope, "ok": False, "sent": None, "result": "unconfirmed",
                 "error": f"{error}. Delivery is unconfirmed. Check the chat before taking any further action",
-                "exit": 3}
-    return {**scope, "ok": False, "sent": False, "result": "not_sent", "error": error, "exit": exit_code}
+                "exit": 3, "retry": False}
+    return {**scope, "ok": False, "sent": False, "result": "not_sent", "error": error, "exit": exit_code,
+            "retry": retry is True}
 
 
 class SendInterrupted(Exception):
@@ -3778,7 +3782,9 @@ def send(draft_id: str, approved_by: str | None = None, approval_words: str | No
         argv.append("--dry-run")
     try:
         acquire_lock(f"send {draft_id}" + (" --dry-run" if dry_run else ""))
-    except (DraftsError, OSError, ValueError) as exc:
+    except DraftsError as exc:  # another stage or send holds the outbox: it frees up
+        return send_error(str(exc), draft_id=draft_id, retry=True)
+    except (OSError, ValueError) as exc:
         return send_error(str(exc), draft_id=draft_id)
 
     try:
@@ -3817,7 +3823,10 @@ def send(draft_id: str, approved_by: str | None = None, approval_words: str | No
         detail = stderr.decode(errors="replace").strip()[-500:]
         return send_error(f"{reason}: {detail}" if detail else reason, exit_code=1 if dry_run else 3,
                           draft_id=draft_id)
-    return {**out, "exit": child.returncode, "id": draft_id}
+    # retry is the sender's own true, never a guess: a sender without the field reads as stop (#291)
+    return {**out, "exit": child.returncode, "id": draft_id,
+            **({"retry": out.get("retry") is True and out["result"] == "not_sent"}
+               if out["result"] in ("not_sent", "unconfirmed") else {})}
 
 
 def edit_match(text: str, chat_text: str, ratio: float = 0.75) -> bool:

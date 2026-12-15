@@ -558,7 +558,15 @@ whosaid drafts html                             # review page of every open draf
   The CLI prints a final JSON line. Confirmed sends return exit 0 and `sent: true`, with `mid` set
   to the posted message's id when exactly one new copy is your last message (else `null`). A press
   that posted two or more copies returns exit 3, `sent: true`, `ok: false` and `posted N copies`. Refusals before
-  any press return exit 1 or 2 and `sent: false`. An error after dispatch begins or a missing
+  any press return exit 1 or 2, `sent: false` and `result: "not_sent"`, with a boolean `retry` (#291)
+  so a caller need not read the `error` prose: `true` means re-stage the same draft (no new approval)
+  and send once more can work, since the page refused and not the draft (the chat is not open, the
+  Teams page is hidden or missing, the box's text, links, mentions or chips no longer match, the draft
+  is verified but not staged, another stage or send holds the lock); `false` means stop, the same
+  text, approval or setup is refused again (sending is off, usage, any approval or send-log problem,
+  an unexpected element, class, formatting or color in the box, an unknown error). A refusal with
+  several reasons is `true` only when every one is, and a retry that comes back refused again means
+  stop. Unconfirmed receipts carry `retry: false`. An error after dispatch begins or a missing
   sender result returns exit 3 with `result: "unconfirmed"` and `sent: null`, including if the
   CLI catches SIGTERM or SIGHUP while delivery is uncertain. Check the chat before taking further
   action. A snapshot receipt additionally binds `app: "teams"`, `destination`,
