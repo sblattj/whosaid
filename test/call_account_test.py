@@ -162,11 +162,14 @@ class Order(Base):
         for bad in (b"not a table" * 20, good[:-9], good[60:], b""):
             (s / "000005.ldb").write_bytes(bad)
             self.only_the_setting("could not be read")
+        (s / "000005.ldb").write_bytes(b"not a table" * 20)
+        self.only_the_setting("changing or damaged")  # which way it failed, so it can be fixed
         (s / "000005.ldb").write_bytes(good)
         for folder in (s, self.idb):
             folder.chmod(0)  # no permission is not "no Teams"
             try:
                 self.only_the_setting("could not be read")
+                self.only_the_setting("macOS denied access")
             finally:
                 folder.chmod(0o700)
         self.assertEqual(ca.resolve(TEAMS), (A1, "teams"))
@@ -335,6 +338,30 @@ class Limits(Base):
         self.assertLess(time.monotonic() - t0, 6)
         self.assertIsNone(v)
         self.assertIn("could not be read", step)
+        self.assertIn("timed out", step)
+
+    def test_a_too_big_store_says_so(self):
+        self.store([db(U1)], log=[(db(U1), 1)] * 20)
+        with patch.object(ca, "MAX_BYTES", 10), patch.object(ca.time, "sleep"):
+            got = ca.read_teams_report()  # what the child prints
+        self.assertEqual(got, {"error": "too big"})
+        with patch.object(ca, "run_limited", lambda *a, **k: json.dumps(got)):
+            v, why = ca.teams_account()
+        self.assertIsNone(v)
+        self.assertIn("could not be read: the store is too big", why)
+        self.assertEqual(ca.read_teams_report()["accounts"], [A1])  # control
+
+    def test_the_cli_json_says_why(self):
+        s = self.store([db(U1)])
+        s.chmod(0)
+        try:
+            r = subprocess.run([str(ROOT / "whosaid"), "live", "account", "--json"], capture_output=True, text=True)
+        finally:
+            s.chmod(0o700)
+        self.assertEqual(r.returncode, 1)
+        got = json.loads(r.stdout)
+        self.assertIsNone(got["account"])
+        self.assertIn("macOS denied access", got["from"])
 
     def test_a_stuck_git_is_cut_off_with_everything_it_started(self):
         fake = self.d / "bin" / "git"
@@ -437,6 +464,37 @@ class LiveFile(Base):
         self.assertTrue(all("account" not in m for m in self.run_live("us.zoom.xos", "whosaid-record-app.Z")))
         self.assertEqual({m.get("account") for m in self.run_live("us.zoom.xos", "whosaid-record-app.Y")}, {"git@example.com"})
         self.assertTrue(all("account" not in m for m in self.run_live(None, "whosaid-record-app.N")))
+
+    def test_a_lookup_that_failed_at_the_start_is_tried_again_during_the_call(self):
+        """The first lookup runs while the call is starting (Teams busy, the Mac loaded): a miss
+        there is tried again on a later write, and the account is in the file from then on."""
+        self.store([db(U1)])
+        real, calls = ca.for_capture, []
+
+        def flaky(c, *a, **k):
+            calls.append(1)
+            return None if len(calls) == 1 else real(c, *a, **k)
+        with patch.object(ca, "for_capture", flaky), patch.object(live, "ACCOUNT_RETRY_SECONDS", 0):
+            metas = self.run_live(TEAMS, during=lambda: time.sleep(0.05))
+        self.assertIsNone(metas[0].get("account"))
+        self.assertEqual(metas[-1].get("account"), A1)
+        self.assertLessEqual(len(calls), 1 + live.ACCOUNT_TRIES)
+        # once known it stays, and a restart keeps what the file says
+        self.assertEqual({m.get("account") for m in self.run_live(TEAMS)}, {A1})
+
+    def test_retries_are_bounded(self):
+        calls = []
+        with patch.object(live, "ACCOUNT_RETRY_SECONDS", 0):
+            self.run_live("us.zoom.xos", "whosaid-record-app.R", during=lambda: time.sleep(0.05))
+            cap = self.d / "whosaid-record-app.Q"
+            cap.mkdir()
+            fmt = struct.pack("<HHIIHH", 1, 1, live.RATE, live.RATE * 2, 2, 16)
+            wav = b"RIFF\0\0\0\0WAVEfmt " + struct.pack("<I", 16) + fmt + b"data\0\0\0\0"
+            for leg in ("mic.wav", "app.wav"):
+                (cap / leg).write_bytes(wav + struct.pack("<h", 8000) * live.RATE * 10)
+            live.follow(cap, self.d / "rec-q", lambda s: [{"start": 0.1, "text": "hi", "no_speech_prob": 0}],
+                        chunk_seconds=1, poll_seconds=0.01, ended_after=0.3, account=lambda c: calls.append(1))
+        self.assertEqual(len(calls), 1 + live.ACCOUNT_TRIES)
 
     def test_a_value_already_in_the_file_is_checked(self):
         jl = self.d / "x.jsonl"
