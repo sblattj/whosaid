@@ -961,16 +961,19 @@ def compare(want: dict, box: dict | None, chips: list[str] | None) -> list[str]:
     if not box:
         return [Retry("no compose box found")]
     why = []
+    # Formatting that differs only because the text changed (the box was cleared or typed in) is the page's,
+    # so a re-stage can clear it; with the same text it is how the box renders the draft, every time (#291).
+    page = Retry if squash(box.get("text")) != squash(want["text"]) else str
     if box.get("unexpected"):
         why.append("the compose box contains unexpected elements or formatting: " + ", ".join(box["unexpected"]))
     if [[tag, squash(text)] for tag, text in box["markup"]] != want["markup"]:
-        why.append("the compose box formatting differs from the staged draft")
+        why.append(page("the compose box formatting differs from the staged draft"))
     got_c, want_c = ds.color_runs(box.get("colors")), want.get("colors") or []
     if got_c != want_c:
         k = next((j for j in range(min(len(got_c), len(want_c))) if got_c[j] != want_c[j]),
                  min(len(got_c), len(want_c)))
-        why.append(f"text colors differ: staged {len(want_c)} colored run(s), box {len(got_c)}, "
-                   f"first difference at run {k + 1}")
+        why.append(page(f"text colors differ: staged {len(want_c)} colored run(s), box {len(got_c)}, "
+                        f"first difference at run {k + 1}"))
     # A refusal reaches logs, an outbox and relays, so it names the mismatch (counts, the first differing
     # position, short hashes of the whitespace-free text) and never the draft's text, links or mentioned people.
     if squash(box.get("text")) != squash(want["text"]):
@@ -1052,7 +1055,7 @@ async def find_chat_page(c: SenderCDP, tid: str, want_tab: str | None) -> tuple[
     if want_tab:
         pages = [t for t in pages if t["targetId"] == want_tab]
         if not pages:
-            raise SendRefused(f"no Teams page {want_tab}", retry=True)
+            raise SendRefused(f"no Teams page {want_tab}")
     if not pages:
         raise SendRefused("no Teams page is open on this DevTools port; stage the draft first", retry=True)
     hits = []
@@ -1110,10 +1113,18 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
                 chips = await c.ev(ds.op("footer_chip_names", ds.JS_FOOTER_CHIP_NAMES))
                 return compare(want, box, chips)
 
+            async def refusal_retry(why: list[str]) -> bool:
+                # A box that differs because the draft already went out (sent by hand) is never a retry:
+                # a re-stage and send would post it twice (#291)
+                if not retryable(why):
+                    return False
+                seen = await own_matches(c, want["markdown"])
+                return not (seen["ids"] or seen["no_id"])
+
             why = await diff()
             if why:
                 raise SendRefused("the compose box is not the staged draft: " + "; ".join(why),
-                                  retry=retryable(why))
+                                  retry=await refusal_retry(why))
             # Your messages that already read as this draft, before the attempt line: a stale copy is not the send.
             before = await own_matches(c, want["markdown"])
             title = await c.ev(ds.op("title", "return document.title"))
@@ -1130,7 +1141,7 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
             # Recheck the attempts after the page checks, immediately before writing one.
             why = await diff()
             if why:
-                raise SendRefused("the compose box changed: " + "; ".join(why), retry=retryable(why))
+                raise SendRefused("the compose box changed: " + "; ".join(why), retry=await refusal_retry(why))
             if not await c.ev(ds.op("send_hit", JS_SEND_HIT, x=btn["x"], y=btn["y"], tid=tid)):
                 raise SendRefused("the Send control no longer matches the approved chat or is covered. "
                                   "Check the chat and get fresh approval")
@@ -1213,7 +1224,8 @@ async def confirm(c: SenderCDP, text: str, compose_state: str, before: dict) -> 
         # Delivered, more than once. Never pressed again: the chat needs a person.
         return {"ok": False, "result": "unconfirmed", "sent": True,
                 "error": f"Send posted {copies} copies of the message. Check the chat before taking any further action",
-                "exit": EXIT_UNCONFIRMED, "box_emptied": emptied, "message_shown": True, "mid": None}
+                "exit": EXIT_UNCONFIRMED, "retry": False, "box_emptied": emptied, "message_shown": True,
+                "mid": None}
     out = {"ok": True, "result": "sent", "sent": True} if emptied and shown else drafts.send_error(
         "The compose box did not empty or the message did not appear", exit_code=EXIT_UNCONFIRMED)
     return {**out, "box_emptied": emptied, "message_shown": shown, "mid": mid if emptied and shown else None}

@@ -62,6 +62,7 @@ class FakeTeams:
         self.chips, self.hidden, self.extra_send, self.sends_ok = list(chips), hidden, extra_send, sends_ok
         self.pages = pages
         self.unexpected: list[str] = []  # unstaged elements or styles the box reports (#291)
+        self.copies = 1  # messages one press posts (#291: two is a delivered-twice receipt)
         self.url = url or "https://teams.cloud.microsoft/v2/"
         self.own: list[dict] = []
         self.calls: list[tuple[str, dict]] = []
@@ -124,7 +125,7 @@ class FakeTeams:
     def press_send(self):
         self.sent += 1
         if self.sends_ok:
-            self.own.append({"text": OWN_TEXT})
+            self.own.extend({"text": OWN_TEXT} for _ in range(self.copies))
             self.text, self.links, self.mentions, self.chips = "", [], [], []
 
     def evaluate(self, expr, session):
@@ -1304,6 +1305,36 @@ class RetryField(SendBase):
     def retry(self, r, want):
         self.assertEqual((r["result"], r["sent"]), ("not_sent", False), r)
         self.assertIs(r.get("retry"), want, r)
+
+    def test_empty_box_already_sent_by_hand_is_stop(self):
+        did = self.staged()
+        f = self.fake(text="", links=(), mentions=(), chips=())
+        f.own.append({"text": OWN_TEXT})
+        r = self.send(f, did)
+        self.assertIn("text differs", r["error"])
+        self.retry(r, False)
+
+    def test_empty_box_not_yet_sent_is_retry(self):
+        did = self.staged()
+        self.retry(self.send(self.fake(text="", links=(), mentions=(), chips=()), did), True)
+
+    def test_unknown_tab_is_stop(self):
+        did = self.staged()
+        self.retry(self.send(self.fake(), did, tab="T99"), False)
+
+    def test_posted_copies_is_never_retry(self):
+        did = self.staged()
+        f = self.fake()
+        f.copies = 2
+        r = self.send(f, did)
+        self.assertEqual((r["result"], r["sent"]), ("unconfirmed", True), r)
+        self.assertIs(r.get("retry"), False, r)
+
+    def test_formatting_with_the_same_text_is_stop_and_with_changed_text_is_retry(self):
+        want = {"text": "Ann Lee bold", "links": [], "mentions": [], "pages": [], "markup": [["strong", "AnnLeebold"]]}
+        box = {"text": "Ann Lee bold", "links": [], "mentions": [], "markup": [], "unexpected": []}
+        self.assertFalse(dsend.retryable(dsend.compare(want, box, [])))
+        self.assertTrue(dsend.retryable(dsend.compare(want, {**box, "text": "Ann Lee"}, [])))
 
     def test_switch_off_is_stop(self):
         did = self.staged()
