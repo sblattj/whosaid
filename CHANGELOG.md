@@ -6,6 +6,13 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.71.4] - 2026-12-14
+
+### Fixed
+- `drafts stage` to a 1:1 whose label is a directory-style name, `Last, First (Org, Role)`, no longer reads it as two or three people and stops with `no person named Last in the To picker` (#292). A comma inside parentheses never splits a name, and `Last` is joined back to `First (...)`, so `Lee, Ann (Org), Chen, Bo (Org)` is still two people.
+- A `--thread-id` ending `@unq.gbl.spaces` is a 1:1 whatever its label says, so it never goes through New message. With a thread id the chat is found by that id first: the rail row carrying it, then, in browser mode only, the Teams deep link `/l/chat/<thread id>/0`, which must show that id and a title naming the chat before anything is typed. When the deep link doesn't open it, search by label follows as before.
+- A `--tab` that the Teams desktop app's port doesn't list now means browser mode (port 9222). The stager used to take the app's port and stop with `no tab <id>`.
+
 ## [1.71.3] - 2026-12-14
 
 ### Fixed
