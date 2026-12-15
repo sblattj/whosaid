@@ -938,7 +938,8 @@ LIVE
   Mac would use and which step it came from (and why not: macOS denied access, timed out,
   too big, changing or damaged), and changes nothing; exit 1: not known. meta.pid and
   meta.boot name the writer: once it has exited without the end marker, the session is
-  not active (MCP whosaid_live, `live show` says stale, `live follow` ends it).
+  not active (MCP whosaid_live, `live show` says stale); `live follow` ends it after 2
+  quiet minutes, so an autorecord restart of a crashed live run rides through.
   serve (#244) runs `run` and also serves this Mac's <into>/.live/ read-only over HTTP to
   another Mac: GET /sessions and GET /sessions/<stem>?cursor=C&wait=S (the follow
   cursors, long-polled). It binds one address (--bind, default 127.0.0.1, never a

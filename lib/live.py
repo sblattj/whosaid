@@ -1034,6 +1034,7 @@ TURN_KEYS = ("n", "t", "clock", "who", "name", "role", "voice", "confidence", "n
              "mixed_why", "change_at", "text")
 HINT_MIN = 0.45     # an unnamed voice this close (cosine) to a known one is worth a `v9 may be B`
 HINT_AFTER = 2      # ...once it has said this many lines
+WRITER_GONE_GRACE = 120.0  # autorecord restarts a crashed live run within 45 s (+ model load): follow waits this long
 STALE_SECONDS = 900.0  # a session not ended and not written for this long: its writer is gone
 
 
@@ -1297,7 +1298,7 @@ def follow_stream(into: Path, keep, fmt: str = "text", once: bool = False, poll:
             for n in notes.see(e, shown):
                 emit(note_text(n), dict(n, session=stem, cursor=c))
         idle = time.time() - max(float(meta.get("updated") or 0), mtime)
-        gone = not meta.get("ended") and not writer_alive(meta)
+        gone = not meta.get("ended") and idle >= WRITER_GONE_GRACE and not writer_alive(meta)
         if meta.get("ended") or idle >= stale_seconds or gone:
             stale = not meta.get("ended")
             why = "the writer exited without ending it" if gone else f"no update for {idle:.0f}s"
