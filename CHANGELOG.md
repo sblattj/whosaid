@@ -6,6 +6,12 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.72.2] - 2026-12-15
+
+### Fixed
+- `drafts send` no longer refuses an approved send in a zoomed Teams window over `content outside the editor (tag i, role none, ...)` (#297). Tabster's focus dummy (#287) has a 1px inline size, but a zoomed window computes it fractional (0.992647px at devicePixelRatio 1.7), and the check wanted exactly `1px`. A computed width and height from 0.9px to 1.1px now pass; every other condition of the dummy stays as strict, and a visible size (0.8px, 1.2px, 2px, 20px) or any text still refuses.
+- `drafts send` no longer refuses over Teams' suggested replies toolbar (#297): a `div` with `data-tid="smart-replies-renderer"` and `role="toolbar"` inside the gutter. A suggestion only goes out when pressed, and the sender presses Send alone after a hit test at its point and sends no keys, while a pressed suggestion's text in the editor fails the text check. Inside the toolbar only Tabster dummies, plain untagged wrapper boxes and buttons holding text-only plain boxes pass; a link, picture, field, card, chip, loose text, any other role, or the same toolbar outside the gutter still refuses. The toolbar's inner shape is modeled, not probed from a live page, so a different live shape still refuses (fails closed).
+
 ## [1.72.1] - 2026-12-15
 
 ### Fixed
