@@ -368,6 +368,14 @@ def css_matches(selector: str, attrs: dict) -> bool:
     return False
 
 
+INVISIBLE_RE = re.compile("[\u200b\u200c\u200d\u2060\ufeff]")
+
+
+def visible_len(text: str) -> int:
+    """What JS_LEN counts: the text with U+200B/200C/200D/2060/FEFF dropped, then trimmed (#295)."""
+    return len(INVISIBLE_RE.sub("", text or "").strip())
+
+
 class FakeTeams:
     """One fake browser: http discovery + websocket CDP over a tiny Teams DOM."""
 
@@ -705,8 +713,8 @@ class FakeTeams:
             return {"len": len(self.edit_text.strip()), "links": getattr(self, "edit_links", 0) if self.edit_text.strip() else 0}
         if name == "editor_ready":
             return self.chat is not None
-        if name == "compose_len":
-            return len(self.compose.strip())
+        if name == "compose_len":  # mirrors JS_LEN: invisible characters dropped, then trimmed (#295)
+            return visible_len(self.compose)
         if name == "editor_select":
             self.selected = True
             return None
@@ -1541,6 +1549,78 @@ class EndToEnd(unittest.TestCase):
         r = self.run_stager(f, "--only-these-attachments")
         self.assertEqual(r.returncode, 2)
         self.assertEqual(f.calls, [])
+
+    def test_compose_box_holding_only_invisible_characters_stages_without_replace(self):  # #295
+        f = self.fake(rail=["Ann Lee"], compose="\u2060")
+        r = self.run_stager(f)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("already holds", r.stderr)
+        self.assertIn("paste", f.ops)
+        f.never_sent(self)
+
+    def test_compose_box_with_invisible_plus_real_text_still_refuses(self):  # #295
+        f = self.fake(rail=["Ann Lee"], compose="\u2060hi")
+        r = self.run_stager(f)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("already holds 2 chars", r.stderr)
+        self.assertNotIn("paste", f.ops)
+        self.assertEqual(f.compose, "\u2060hi")
+        f.never_sent(self)
+
+    def earlier_new_chat(self, to_chips, **kw):
+        """#296: Teams as an earlier --new-chat stage left it: the New message pane open, these people in To."""
+        f = self.fake(**kw)
+        f.newchat_open, f.to_chips = True, list(to_chips)
+        return f
+
+    def test_new_chat_rerun_continues_when_to_holds_exactly_the_person(self):  # #296
+        f = self.earlier_new_chat(["Ann Lee"], people=["Ann Lee"])
+        r = self.run_stager(f, "--new-chat", "--replace")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("already holds", r.stderr)
+        self.assertEqual(f.to_chips, ["Ann Lee"])  # not picked twice
+        self.assertNotIn("people_find", f.ops)  # nothing picked from the To field
+        self.assertTrue(f.compose.startswith("Hi **Ann**"))
+        f.never_sent(self)
+
+    def test_new_chat_rerun_without_replace_continues_too(self):  # #296: the To field alone is not a reason to stop
+        f = self.earlier_new_chat(["Ann Lee"], people=["Ann Lee"])
+        r = self.run_stager(f, "--new-chat")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(f.to_chips, ["Ann Lee"])
+        f.never_sent(self)
+
+    def test_new_chat_rerun_two_people_continues_in_any_order(self):  # #296
+        f = self.earlier_new_chat(["Bob Ray", "Ann Lee"], people=["Ann Lee", "Bob Ray"])
+        r = self.run_stager(f, "--new-chat", chat="Ann Lee, Bob Ray")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(sorted(f.to_chips), ["Ann Lee", "Bob Ray"])
+        f.never_sent(self)
+
+    def test_new_chat_rerun_still_refuses_someone_else(self):  # #296
+        f = self.earlier_new_chat(["Zed Zee"], people=["Ann Lee", "Zed Zee"])
+        r = self.run_stager(f, "--new-chat", "--replace")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("the To field already holds", r.stderr)
+        self.assertEqual(f.to_chips, ["Zed Zee"])
+        self.assertNotIn("paste", f.ops)
+        f.never_sent(self)
+
+    def test_new_chat_rerun_still_refuses_extra_people(self):  # #296
+        f = self.earlier_new_chat(["Ann Lee", "Zed Zee"], people=["Ann Lee", "Zed Zee"])
+        r = self.run_stager(f, "--new-chat", "--replace")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("the To field already holds", r.stderr)
+        self.assertNotIn("paste", f.ops)
+        f.never_sent(self)
+
+    def test_new_chat_rerun_still_refuses_a_missing_person(self):  # #296: Ann in To, draft for Ann and Bob
+        f = self.earlier_new_chat(["Ann Lee"], people=["Ann Lee", "Bob Ray"])
+        r = self.run_stager(f, "--new-chat", chat="Ann Lee, Bob Ray")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("the To field already holds", r.stderr)
+        self.assertNotIn("paste", f.ops)
+        f.never_sent(self)
 
     def test_new_chat(self):
         f = self.fake(people=["Ann Leeson", "Ann Lee"])
@@ -2526,6 +2606,39 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
         self.assertEqual(f.calls, [])
         self.assertEqual(f.compose, "precious")
+
+
+class ComposeLenJs(unittest.TestCase):
+    """#295: JS_LEN and JS_FINAL, the real JavaScript, run under bun against a stub editor."""
+
+    CASES = ["", "\u2060", "\u200b\u200c\u200d\u2060\ufeff", " \u2060\n\u00a0\u200b ", "\u2060hi", "hi",
+             "half-written reply", "a\u2060b", "\u2060 Ann Lee \u200b"]
+
+    def run_js(self, js: str, texts: list[str]) -> list:
+        import shutil
+        if not shutil.which("bun"):
+            self.skipTest("bun is not installed")
+        prog = ("const texts=" + json.dumps(texts) + ";const out=[];for(const t of texts){"
+                "const ED=()=>({innerText:t,querySelectorAll:()=>[]});out.push((function(){" + js + "})());}"
+                "console.log(JSON.stringify(out))")
+        r = subprocess.run(["bun", "-e", prog], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)
+
+    def test_only_invisible_characters_count_as_empty(self):
+        got = self.run_js(ds.JS_LEN, ["\u2060", "\u200b", "\u200c", "\u200d", "\ufeff",
+                                      "\u200b\u200c\u200d\u2060\ufeff", " \u2060\n\u00a0\u200b "])
+        self.assertEqual(got, [0] * 7)
+
+    def test_invisible_plus_real_text_still_counts(self):
+        self.assertEqual(self.run_js(ds.JS_LEN, ["\u2060hi", "a\u2060b", "half-written reply"]), [2, 2, 18])
+
+    def test_final_len_counts_the_same_way(self):
+        got = self.run_js(ds.JS_FINAL, ["\u2060", "\u2060hi"])
+        self.assertEqual([g["len"] for g in got], [0, 2])
+
+    def test_fake_compose_len_mirrors_js_len(self):
+        self.assertEqual(self.run_js(ds.JS_LEN, self.CASES), [visible_len(t) for t in self.CASES])
 
 
 class BuiltInStager(unittest.TestCase):
