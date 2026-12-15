@@ -933,8 +933,12 @@ LIVE
   the app's files on disk), else the line in ~/.config/whosaid/account (an email, a
   +number or a teams: value), else git's user.email, unless that would be a guess (the
   Teams files can't be read or may hold several accounts, say). It stays the same for the
-  whole call and is left out when not known. `live account` prints what this Mac would use
-  and which step it came from, and changes nothing; exit 1: not known.
+  whole call and is left out when not known; a first lookup that came up empty is tried
+  again every 30 s during the call, at most 4 more times. `live account` prints what this
+  Mac would use and which step it came from (and why not: macOS denied access, timed out,
+  too big, changing or damaged), and changes nothing; exit 1: not known. meta.pid and
+  meta.boot name the writer: once it has exited without the end marker, the session is
+  not active (MCP whosaid_live, `live show` says stale, `live follow` ends it).
   serve (#244) runs `run` and also serves this Mac's <into>/.live/ read-only over HTTP to
   another Mac: GET /sessions and GET /sessions/<stem>?cursor=C&wait=S (the follow
   cursors, long-polled). It binds one address (--bind, default 127.0.0.1, never a

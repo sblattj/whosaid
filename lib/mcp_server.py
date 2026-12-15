@@ -1992,7 +1992,7 @@ _DESC_LIVE = (
     "Read the live transcript of the call being recorded right now. Lines look like "
     "'[HH:MM:SS] me: ...' (the user's mic) or '[HH:MM:SS] them: ...' (the meeting app's side), "
     "rough; a known voice shows its live name guess instead of 'them'. `active` is true while the "
-    "call is going, `ended` once it is over. `minutes`: only the last N minutes. To follow a call "
+    "call is going (false at once when the live process exited without ending it), `ended` once it is over. `minutes`: only the last N minutes. To follow a call "
     "cheaply, pass the returned `cursor` back as `since`: you get only newer lines (plus `turns`: "
     "t, who, name, voice, confidence, mixed) and a new cursor, never an overlap; `reset` is true "
     "when a newer call started (all of its lines). `since` may also be a bare t (seconds into the call). Filters: "

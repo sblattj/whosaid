@@ -170,6 +170,7 @@ def db_names(leveldb: Path) -> list[str]:
     def files() -> list[Path]:
         return [f for f in _ls(leveldb) if f.suffix in (".ldb", ".sst", ".log")]
 
+    why = "changing or damaged"
     for attempt in range(3):
         if attempt:
             time.sleep(0.1)
@@ -178,9 +179,13 @@ def db_names(leveldb: Path) -> list[str]:
             names = _read_names(before)
             if files() == before:
                 return names
+        except PermissionError:
+            raise
+        except Unreadable as err:
+            why = "too big" if str(err) == "too big" else why
         except Exception:  # noqa: BLE001  whatever a half-written file makes the reader do
             pass
-    raise Unreadable(leveldb.name)
+    raise Unreadable(why)
 
 
 def teams_stores() -> list[Path]:
@@ -254,15 +259,41 @@ def run_limited(argv: list[str], seconds: float, env: dict | None = None, cwd: s
 
 # ---- the steps ---------------------------------------------------------------------------
 
+UNREAD = "the Teams app's files could not be read"
+UNREAD_WHY = {
+    "denied": "macOS denied access; allow the app running whosaid to access data from other apps "
+              "(System Settings > Privacy & Security > App Management or Full Disk Access)",
+    "too big": "the store is too big to read in place",
+    "changing or damaged": "the files were changing or damaged on every try; try again",
+}
+
+
+def read_teams_report() -> dict:
+    """read_teams(), or {"error": why} for a store that could not be read: never raises."""
+    try:
+        return read_teams()
+    except PermissionError:
+        return {"error": "denied"}
+    except Unreadable as err:
+        return {"error": str(err) if str(err) in UNREAD_WHY else "changing or damaged"}
+    except Exception:  # noqa: BLE001  the caller says it could not be read
+        return {"error": "changing or damaged"}
+
+
 def teams_account() -> tuple[str | None, str]:
     """(account, "") for the one account the Teams app holds; (None, "") when there are no Teams files
     on this Mac; else (None, why not)."""
     out = run_limited([sys.executable, str(_LIB / "call_account.py"), "--read-teams"], TEAMS_SECONDS)
+    if out is None:
+        return None, (f"{UNREAD}: timed out after {TEAMS_SECONDS:g}s; a macOS privacy prompt may be waiting "
+                      "for the app running whosaid")
     try:
-        got = json.loads(out or "")
+        got = json.loads(out)
+        if "error" in got:
+            return None, f"{UNREAD}: {UNREAD_WHY.get(got['error'], UNREAD_WHY['changing or damaged'])}"
         stores, accounts, unknown = got["stores"], got["accounts"], got["unknown"]
     except (ValueError, KeyError, TypeError):
-        return None, "the Teams app's files could not be read"
+        return None, UNREAD
     if len(accounts) == 1 and not unknown:
         return normalize(accounts[0]), ""
     if accounts or unknown:
@@ -344,7 +375,7 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     if a.read_teams:
         signal.alarm(int(TEAMS_SECONDS) + 2)  # ends on its own when the caller is gone
-        print(json.dumps(read_teams()))
+        print(json.dumps(read_teams_report()))
         return 0
     v, step = resolve(a.app)
     if a.json:

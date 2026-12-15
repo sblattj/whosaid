@@ -68,6 +68,8 @@ HALLUCINATIONS = frozenset({"you", "thank you", "thanks", "thank you so much", "
                             "thank you for watching", "the", "bye", "i", "s", "so", "and", "to", "a"})
 ENDED_AFTER = 20.0       # no growth on any leg for this long = the capture is over
 ACTIVE_WINDOW = 90.0     # a session written within this many seconds counts as live
+ACCOUNT_RETRY_SECONDS = 30.0  # a call's account not known yet: look again this often during the call
+ACCOUNT_TRIES = 4             # ... at most this many more times
 LOCAL_MARGIN_DB = 15.0   # same bleed rule as stereo_channels.py (mic this far over the app = you)
 SILENCE_DB = -60.0
 
@@ -729,6 +731,42 @@ def fmt_line(e: dict) -> str:
     return f"[{e['clock']}] {speaker(e)}: {e['text']}"
 
 
+_BOOT: list = []
+
+
+def boot_id() -> str | None:
+    """This boot of this machine, so a session's pid is only checked where it means that process:
+    another Mac (a synced folder) or a reboot has another one. macOS: kern.boottime; Linux: boot_id."""
+    if not _BOOT:
+        v = None
+        try:
+            v = Path("/proc/sys/kernel/random/boot_id").read_text().strip() or None
+        except OSError:
+            try:
+                out = subprocess.run(["sysctl", "-n", "kern.boottime"], capture_output=True, text=True,
+                                     timeout=2).stdout
+                v = "".join(out.split(" } ")[0].split()) or None  # "{ sec = N, usec = M }"
+            except (OSError, subprocess.SubprocessError):
+                pass
+        _BOOT.append(v)
+    return _BOOT[0]
+
+
+def writer_alive(meta: dict) -> bool:
+    """False only when the session's writer is known to be gone: its pid, on this boot of this
+    machine, is no longer running. A file without them (older whosaid, another Mac) says nothing."""
+    pid, boot = meta.get("pid"), meta.get("boot")
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0 or not boot or boot != boot_id():
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:  # EPERM: running, as someone else
+        pass
+    return True
+
+
 def write_session(md: Path, jl: Path, started: float, entries: list[dict], ended: bool,
                   extra: dict | None = None) -> None:
     md.parent.mkdir(parents=True, exist_ok=True)
@@ -740,7 +778,8 @@ def write_session(md: Path, jl: Path, started: float, entries: list[dict], ended
     tmp.write_text(head + "\n".join(fmt_line(e) for e in entries) + "\n")
     os.replace(tmp, md)
     tmp = jl.with_suffix(".jsonl.tmp")
-    meta = {"started": started, "ended": ended, "updated": time.time(), **(extra or {})}
+    meta = {"started": started, "ended": ended, "updated": time.time(), "pid": os.getpid(),
+            "boot": boot_id(), **(extra or {})}
     tmp.write_text(json.dumps({"meta": meta}) + "\n" + "".join(json.dumps(e) + "\n" for e in entries))
     os.replace(tmp, jl)
 
@@ -837,9 +876,17 @@ def follow(capture: Path, into: Path, transcribe, chunk_seconds: float = 20.0,
     log(f"following {label or capture} -> {md}")
     for leg in legs:
         leg.poll()  # hold the audio open before the account lookup, however short the call is
+    restarted = jl.exists()  # live was restarted on this call: what the file says stays
     extra = session_account(jl, label or capture, account)
+    tries, looked = 0, time.monotonic()
     write_session(md, jl, started, entries, ended=False, extra=extra)
     while True:
+        if (account is not None and not restarted and "account" not in extra and tries < ACCOUNT_TRIES
+                and time.monotonic() - looked >= ACCOUNT_RETRY_SECONDS):
+            tries, looked = tries + 1, time.monotonic()
+            extra = session_account(None, label or capture, account)  # the start may just have been busy
+            if extra:
+                write_session(md, jl, started, entries, ended=False, extra=extra)
         grew = sum(leg.poll() for leg in legs)
         quiet_for = time.monotonic() - max(leg.last_growth for leg in legs)
         final = stop() or (grew == 0 and quiet_for >= ended_after)
@@ -863,14 +910,15 @@ def follow(capture: Path, into: Path, transcribe, chunk_seconds: float = 20.0,
         time.sleep(poll_seconds)
 
 
-def session_account(jl: Path, capture: Path, account) -> dict:
+def session_account(jl: Path | None, capture: Path, account) -> dict:
     """{"account": ...} for the session's meta, or {}. Settled once per call: when this call's
-    file is already there (live was restarted), what it says stays, no account included."""
+    file is already there (live was restarted), what it says stays, no account included.
+    jl None: look it up again (follow does, a few times, while this call's is not known yet)."""
     if account is None:
         return {}
     import call_account
     try:
-        value = call_account.normalize(read_entries(jl)[0].get("account") if jl.exists() else account(capture))
+        value = call_account.normalize(read_entries(jl)[0].get("account") if jl and jl.exists() else account(capture))
     except Exception as err:  # noqa: BLE001  the transcript is what matters here
         log(f"call account: not known ({type(err).__name__})")
         return {}
@@ -935,7 +983,8 @@ def latest_session(into: Path, minutes: float | None = None, since: str | float 
     jl = found[-1]
     cur = parse_cursor(since) if since is not None else None
     meta, entries = read_entries(jl)
-    active = not meta.get("ended") and time.time() - float(meta.get("updated") or 0) < ACTIVE_WINDOW
+    active = (not meta.get("ended") and time.time() - float(meta.get("updated") or 0) < ACTIVE_WINDOW
+              and writer_alive(meta))
     new, cursor, reset = turns_after(entries, jl.stem, cur)
     picked = [e for e, _ in new] if cur is not None else entries
     if minutes and picked:
@@ -1248,9 +1297,11 @@ def follow_stream(into: Path, keep, fmt: str = "text", once: bool = False, poll:
             for n in notes.see(e, shown):
                 emit(note_text(n), dict(n, session=stem, cursor=c))
         idle = time.time() - max(float(meta.get("updated") or 0), mtime)
-        if meta.get("ended") or idle >= stale_seconds:
+        gone = not meta.get("ended") and not writer_alive(meta)
+        if meta.get("ended") or idle >= stale_seconds or gone:
             stale = not meta.get("ended")
-            emit(f"ended {stem}" + (f" (stale: no update for {idle:.0f}s)" if stale else ""),
+            why = "the writer exited without ending it" if gone else f"no update for {idle:.0f}s"
+            emit(f"ended {stem}" + (f" (stale: {why})" if stale else ""),
                  {"event": "ended", "session": stem, "cursor": cursor, "stale": stale})
             done = True
             if once:
