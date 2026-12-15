@@ -1011,6 +1011,129 @@ class TabsterDummyInFooterAgainstFixtureDom(LiveTeamsFooterAgainstFixtureDom):
         self.assertEqual(self.inputs(), [])
 
 
+# Teams' suggested replies (#297): a role=toolbar box in the gutter, three text-only suggestion buttons, and Tabster
+# dummies at a fractional computed size (0.992647px: inline 1px, devicePixelRatio 1.7, a zoomed window). Pressing a
+# suggestion puts its text in the editor and flags window.fixtureSuggestionPressed.
+SUGGESTED = (TABSTER_DUMMY + "const sized=w=>{const d=dummy();d.style.width=d.style.height=w;return d;};"
+             "const bar=document.createElement('div');bar.setAttribute('data-tid','smart-replies-renderer');"
+             "bar.setAttribute('role','toolbar');bar.setAttribute('aria-label','Suggested replies');"
+             "window.fixtureSuggestionPressed=false;bar.append(sized('0.992647px'));"
+             "for(const t of ['Sounds good','Thanks!','Will do']){const b=document.createElement('button');"
+             "b.setAttribute('aria-label',t);const s=document.createElement('span');s.textContent=t;b.append(s);"
+             "b.addEventListener('click',()=>{window.fixtureSuggestionPressed=true;ed.innerHTML='<p>'+t+'</p>'});"
+             "bar.append(b);}bar.append(sized('0.992647px'));gutter.append(bar);")
+
+
+class SuggestedRepliesAndZoomedDummiesAgainstFixtureDom(LiveTeamsFooterAgainstFixtureDom):
+    """#297: a zoomed window gives Tabster's 1px dummies a fractional computed size, and Teams' suggested replies
+    toolbar holds them. Both are chrome; a suggestion is never pressed, and its text in the editor still refuses."""
+
+    def pressed(self):
+        return self.f.ask({"eval": "window.fixtureSuggestionPressed"})["value"]
+
+    def fresh(self, edit):
+        case = SuggestedRepliesAndZoomedDummiesAgainstFixtureDom("run")
+        case.setUp()
+        case.edit_fixture(edit)
+        return case
+
+    def test_fractional_dummies_in_the_suggested_replies_toolbar_send(self):
+        self.edit_fixture(SUGGESTED)
+        self.assertEqual(self.send(dry_run=True).get("result"), "dry-run")
+        self.assert_confirmed_send()  # one press, on Send
+        self.assertIs(self.pressed(), False)
+        self.assertFalse([1 for m, _ in self.inputs() if m != "Input.dispatchMouseEvent"], "a non-mouse input")
+
+    def test_a_focused_suggestion_is_never_pressed(self):
+        # Tabster's dummies move focus into the toolbar; the sender sends no keys, so focus there presses nothing
+        self.edit_fixture(SUGGESTED + "bar.querySelector('button').focus()")
+        self.assert_confirmed_send()
+        self.assertIs(self.pressed(), False)
+        self.assertFalse([1 for m, _ in self.inputs() if m != "Input.dispatchMouseEvent"], "a non-mouse input")
+
+    def test_a_suggestion_at_the_send_point_refuses_before_any_press(self):
+        # control: if a suggestion covered Send, the hit test before the press sees it and nothing is pressed
+        self.edit_fixture(SUGGESTED + "const s=bar.querySelector('button span');"
+                          "document.elementFromPoint=()=>s")
+        r = self.send()
+        self.assertEqual((r["exit"], r["sent"]), (1, False), r)
+        self.assertIn("the Send control no longer matches the approved chat or is covered", r["error"])
+        self.assertEqual(sum(p.get("type") == "mousePressed" for _, p in self.inputs()), 0)
+        self.assertIs(self.pressed(), False)
+        self.assertFalse(self.f.state()["sent"])
+        self.edit_fixture("document.querySelector('[data-tid=smart-replies-renderer] button').click()")
+        self.assertIs(self.pressed(), True, "the pressed flag can trip, so the False checks above can fail")
+
+    def test_dummies_just_above_and_below_1px_pass(self):
+        for w in ("0.9px", "0.95px", "0.992647px", "1.007353px", "1.05px", "1.1px"):
+            with self.subTest(w):
+                case = self.fresh(TABSTER_DUMMY + f"const d=dummy();d.style.width=d.style.height='{w}';gutter.prepend(d)")
+                try:
+                    r = case.send(dry_run=True)
+                    self.assertEqual(r.get("result"), "dry-run", r)
+                finally:
+                    case.tearDown()
+
+    def test_a_visible_size_or_text_still_refuses(self):
+        why = "content outside the editor (tag i"
+        cases = {
+            "2px": "const d=dummy();d.style.width=d.style.height='2px';gutter.prepend(d)",
+            "20px": "const d=dummy();d.style.width=d.style.height='20px';gutter.prepend(d)",
+            "1px wide 20px high": "const d=dummy();d.style.height='20px';gutter.prepend(d)",
+            "0.5px": "const d=dummy();d.style.width=d.style.height='0.5px';gutter.prepend(d)",
+            "0.8px": "const d=dummy();d.style.width=d.style.height='0.8px';gutter.prepend(d)",
+            "1.2px": "const d=dummy();d.style.width=d.style.height='1.2px';gutter.prepend(d)",
+            "text": "const d=dummy();d.style.width=d.style.height='0.992647px';d.textContent='Fixture text';"
+                    "gutter.prepend(d)",
+            "text in the toolbar": "const d=bar.querySelector('i');d.textContent='Fixture text'",
+            "20px in the toolbar": "const d=bar.querySelector('i');d.style.width=d.style.height='20px'",
+        }
+        for name, edit in cases.items():
+            with self.subTest(name):
+                case = self.fresh((SUGGESTED if "toolbar" in name else TABSTER_DUMMY) + edit)
+                try:
+                    r = case.send(dry_run=True)
+                    self.assertEqual((r["exit"], r["sent"]), (1, False), r)
+                    self.assertIn(why, r["error"])
+                    self.assertNotIn("Fixture", r["error"])
+                    self.assertEqual(case.inputs(), [])
+                finally:
+                    case.tearDown()
+
+    def test_suggested_replies_look_alikes_still_refuse(self):
+        cases = {
+            "a link in a suggestion": "bar.querySelector('button span').innerHTML='<a href=\"https://example.com\">Fixture</a>'",
+            "a picture in a suggestion": "bar.querySelector('button span').style.backgroundImage='url(\"https://example.com/i.png\")'",
+            "an image": "bar.append(document.createElement('img'))",
+            "a field": "const t=document.createElement('div');t.setAttribute('contenteditable','true');bar.append(t)",
+            "loose text": "bar.append('Fixture loose text')",
+            "a card": "const c=document.createElement('div');c.setAttribute('data-tid','fixture-card');bar.append(c)",
+            "outside the gutter": "document.querySelector('[data-tid=simplified-compose-bottom-toolbar]').append(bar)",
+            "another role": "bar.setAttribute('role','group')",
+        }
+        for name, edit in cases.items():
+            with self.subTest(name):
+                case = self.fresh(SUGGESTED + edit)
+                try:
+                    r = case.send(dry_run=True)
+                    self.assertEqual((r["exit"], r["sent"]), (1, False), r)
+                    self.assertIn("content outside the editor", r["error"])
+                    self.assertNotIn("Fixture", r["error"])
+                    self.assertEqual(case.inputs(), [])
+                finally:
+                    case.tearDown()
+
+    def test_a_suggestion_text_in_the_compose_box_still_refuses(self):
+        self.edit_fixture(SUGGESTED + "ed.innerHTML='<p>Sounds good</p>'")
+        r = self.send()
+        self.assertEqual((r["exit"], r["sent"]), (1, False), r)
+        self.assertIn("the compose box text differs from the staged draft", r["error"])
+        self.assertNotIn("content outside the editor", r["error"])
+        self.assertEqual(self.inputs(), [])
+        self.assertFalse(self.f.state()["sent"])
+        self.assertEqual(drafts.send_log(), [])
+
+
 # A picked @mention as the Teams compose editor holds it (#287, read-only probe of a live compose box on 1.70.2:
 # tags, class names and attribute names only): <readonly class="skipProofing" itemtype=".../Mention"
 # spellcheck="false"> holding one <mention aria-label mri type> per word of the name. The fixture's picker puts
