@@ -6,6 +6,8 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.72.1] - 2026-12-15
+
 ### Fixed
 - `drafts stage` no longer refuses a Teams compose box that holds only invisible characters (#295). The box length (`JS_LEN`, and the `chars` in the stage result) now drops U+200B, U+200C, U+200D, U+2060 and U+FEFF before trimming, the same set the color check already treats as blank, so a box the editor left with a lone U+2060 counts as empty and stages without `--replace`. A box with any real text still refuses without `--replace`.
 - A `drafts stage --new-chat` rerun after an early stop no longer refuses "the To field already holds ..." when the New message pane an earlier run left open holds exactly the people the draft names (#296): it logs that and goes on without picking them again. Every list the field shows (its chips and its label) must pair off one to one with those people (a first-name-only person matches the full name it picked); someone else, an extra person, a missing person, chips and label that disagree, or a collapsed "Selected N users" field with no names to check still refuses as before. A `--group-name` rerun reuses a Group name box that already holds that exact name instead of typing it twice, and refuses one holding another name.
