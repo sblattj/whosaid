@@ -307,6 +307,43 @@ class SendAgainstFixtureDom(FixtureSendCase):
                 self.assertEqual(result.get("result"), "dry-run", result)
         self.check_unstaged_markup(f"{attach}.firstElementChild.style.clip='auto'")
 
+    # Q1169: a zoomed window computes the clipped file input's 1px fractional (0.992647px at devicePixelRatio 1.7),
+    # like the Tabster dummy in #297. Within 0.1px of 1px (0.9px to 1.1px) passes; every other condition stays strict.
+    def clipped_file_input(self, w, h=None, clip=None, position="absolute"):
+        h = h or w
+        clip = clip or f"rect(0px, {w}, {h}, 0px)"
+        html = f'<input type="file" style="position:{position};width:{w};height:{h};clip:{clip}">'
+        return f"document.querySelector('[data-tid=sendMessageCommands-FilePicker]').innerHTML={json.dumps(html)}"
+
+    def test_clipped_file_input_at_a_fractional_size_passes(self):
+        for w in ("0.9px", "0.95px", "0.992647px", "1.007353px", "1.05px", "1.1px"):
+            with self.subTest(w=w):
+                self.edit_fixture(self.clipped_file_input(w))
+                result = self.send(dry_run=True)
+                self.assertEqual(result.get("result"), "dry-run", result)
+        self.edit_fixture(self.clipped_file_input("0.992647px", clip="rect(0px, 0px, 0px, 0px)"))
+        self.assertEqual(self.send(dry_run=True).get("result"), "dry-run")
+
+    def test_clipped_file_input_at_a_visible_size_or_unclipped_still_refuses(self):
+        cases = {
+            "0.5px": self.clipped_file_input("0.5px"),
+            "0.8px": self.clipped_file_input("0.8px"),
+            "1.2px": self.clipped_file_input("1.2px"),
+            "2px": self.clipped_file_input("2px"),
+            "20px": self.clipped_file_input("20px"),
+            "1px wide 20px high": self.clipped_file_input("0.992647px", h="20px"),
+            "clip auto": self.clipped_file_input("0.992647px", clip="auto"),
+            "clip 20px": self.clipped_file_input("0.992647px", clip="rect(0px, 20px, 20px, 0px)"),
+            "clip offset": self.clipped_file_input("0.992647px", clip="rect(1px, 1px, 1px, 0px)"),
+            "static": self.clipped_file_input("0.992647px", position="static"),
+        }
+        for name, edit in cases.items():
+            with self.subTest(name):
+                try:
+                    self.check_unstaged_markup(edit, dry_run=True)
+                finally:
+                    self.edit_fixture("document.querySelector('[data-tid=sendMessageCommands-FilePicker]').innerHTML=''")
+
     def select_fixture_files(self, *groups):
         self.edit_fixture(
             "const button=document.querySelector('[data-tid=sendMessageCommands-FilePicker]');"
