@@ -2928,6 +2928,17 @@ def why_not_joined(m: dict, rivals: list[dict]) -> str:
             "(separate) or the draft predates join; not recorded before #246")
 
 
+def _one_chat(d: dict, m: dict, by_thread: bool = False) -> bool:
+    """d and m go to one chat, one compose box (#303): the same label, unless both thread ids are known and
+    differ (two chats that share a name). by_thread: the same known thread id is one chat whatever the labels."""
+    td, tm = d.get("thread_id"), m.get("thread_id")
+    if td and tm and td != tm:
+        return False
+    if by_thread and td and tm:
+        return True
+    return d["to"] == m["to"]
+
+
 def rival_groups(drafts_: list[dict] | None = None) -> list[dict]:
     """Open drafts grouped by recipient (case and punctuation folded), groups of two or more, each with the
     draft to keep (the newest), why each other one did not join, and the merge call."""
@@ -3551,11 +3562,22 @@ def _devtools_browser(port: int, timeout: float = 1.0) -> str | None:
         return None
 
 
-def stager_info() -> dict:
+def _devtools_target_ids(port: int, timeout: float = 1.0) -> set[str]:
+    """The target ids /json/list shows on port (empty when nothing answers), as drafts_stager.port_target_ids."""
+    import urllib.request
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=timeout) as r:
+            return {str(t.get("id")) for t in json.load(r) if isinstance(t, dict)}
+    except Exception:
+        return set()
+
+
+def stager_info(tab: str | None = None) -> dict:
     """Which stager stage runs and where it lands, the way the built-in stager picks its port: an
     explicit WHOSAID_CDP_PORT is a browser; else the Teams app when its port (WHOSAID_TEAMS_CDP_PORT,
-    default 9333) answers as Edg/; else the browser on 9222. An override that is the browser-only
-    stage.ts while the app answers gets a warning: its drafts would go to the browser, not the app."""
+    default 9333) answers as Edg/ and, with --tab, lists that tab (drafts_stager._resolve_port, Q1109); else
+    the browser on 9222. An override that is the browser-only stage.ts while the app answers gets a
+    warning: its drafts would go to the browser, not the app. #303: --tab is named in the target."""
     cmd = os.environ.get("WHOSAID_DRAFTS_STAGER", "").strip()
     raw_app = os.environ.get("WHOSAID_TEAMS_CDP_PORT") or "9333"
     try:
@@ -3574,11 +3596,14 @@ def stager_info() -> dict:
                                f"built-in stager: env -u WHOSAID_DRAFTS_STAGER whosaid drafts stage ...")
         return info
     if explicit:
-        target = f"browser on port {explicit} (WHOSAID_CDP_PORT)"
+        target = f"browser on port {explicit} (WHOSAID_CDP_PORT)" + (f", tab {tab}" if tab else "")
+    elif app_up and tab and tab not in _devtools_target_ids(app_port):
+        target = f"browser on port 9222, tab {tab} (the Teams app on port {app_port} does not list it)"
     elif app_up:
-        target = f"Teams app on port {app_port}"
+        target = f"Teams app on port {app_port}" + (f", tab {tab}" if tab else "")
     else:
-        target = "browser on port 9222" + (f" (no Teams app on port {app_port})" if app_port is not None else "")
+        target = ("browser on port 9222" + (f", tab {tab}" if tab else "")
+                  + (f" (no Teams app on port {app_port})" if app_port is not None else ""))
     return {"kind": "built-in", "stager": "built-in drafts_stager.py", "target": target}
 
 
@@ -3597,12 +3622,16 @@ def _stage_ws(ws) -> Path | None:
 def stage(ids: list[str] | None = None, all_ready: bool = False, dry_run: bool = False,
           tab: str | None = None, ws: str | os.PathLike | None = None, replace: bool = False,
           queue: bool = False, edit: bool = False, allow_newer: bool = False, allow_longer: bool = False,
-          force: bool = False) -> dict:
+          force: bool = False, siblings_apart: bool = False) -> dict:
     """Stage drafts into their chats; never sends. One per run unless queue: each lands in its own chat's
     compose box, so queue stages them all, oldest first, and stops at the first stager failure.
     A new-chat draft whose text already went out in some chat is refused unless replace or force (#232).
     edit: load a sent draft's verified correction into Teams' Edit box on that message instead (one id;
-    never saves). Returns the usual shape, with the edit in staged[0] (sent_message, warnings)."""
+    never saves). Returns the usual shape, with the edit in staged[0] (sent_message, warnings).
+    Other open drafts to the same chat (same label, unless both thread ids are known and differ) refuse the
+    stage with the merge hint. siblings_apart (#303), for a caller that keeps them apart on purpose (the
+    tmux-agent-fleet-kit outbox approves and sends each one on its own): they don't refuse, and are listed in
+    siblings_apart; one that is staged still refuses, since it holds that chat's compose box."""
     if edit:
         if all_ready or len(ids or []) != 1:
             raise DraftsError("stage --edit takes one draft id")
@@ -3628,7 +3657,7 @@ def stage(ids: list[str] | None = None, all_ready: bool = False, dry_run: bool =
     if not dry_run:
         acquire_lock(" ".join(["stage", *ids]))
     res: dict = {"staged": [], "skipped": [], "failed": [], "would_run": [], "context": {},
-                 "stager_info": stager_info()}
+                 "stager_info": stager_info(tab)}
     if wsp is None:
         res["history_note"] = "no workspace (WHOSAID_WORKSPACE or --ws): the chat history was not checked"
     else:
@@ -3660,8 +3689,19 @@ def stage(ids: list[str] | None = None, all_ready: bool = False, dry_run: bool =
             if errs:
                 res["failed"].append({"id": draft_id, "why": "gate fails: " + "; ".join(errs)})
                 continue
-            rivals = [d["id"] for d in all_drafts() if d["id"] != draft_id and d["to"] == m["to"]
-                      and d["status"] in OPEN and d["id"] != m.get("supersedes")]
+            others = [d for d in all_drafts() if d["id"] != draft_id and d["status"] in OPEN
+                      and d["id"] != m.get("supersedes")]
+            rivals = [d["id"] for d in others if _one_chat(d, m)]
+            if siblings_apart:
+                staged = [d["id"] for d in others if d["status"] == "staged" and _one_chat(d, m, by_thread=True)]
+                if staged:
+                    res["failed"].append({"id": draft_id, "rivals": staged, "why": (
+                        f"sibling draft(s) {', '.join(staged)} staged in {m['to']}: that chat's compose box holds "
+                        "it. Send it, or clear the box and stage it again later, before staging this one")})
+                    continue
+                if rivals:
+                    res.setdefault("siblings_apart", {})[draft_id] = rivals
+                    rivals = []
             if rivals:
                 res["failed"].append({"id": draft_id, "rivals": rivals, "why": rival_hint(m, rivals),
                                       "merge": {"tool": "whosaid_draft_merge",
@@ -4242,6 +4282,9 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--all", action="store_true")
     a.add_argument("--dry-run", action="store_true")
     a.add_argument("--tab")
+    a.add_argument("--siblings-apart", action="store_true",
+                   help="other open drafts to this chat are kept apart on purpose (an outbox that sends each one "
+                        "on its own): they don't refuse the stage; a staged one still does (#303)")
     a.add_argument("--replace", action="store_true",
                    help="overwrite text already in the compose box and drop its old attachments")
     a.add_argument("--ws", help="workspace with the ingested chats (default WHOSAID_WORKSPACE)")
@@ -4562,7 +4605,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise DraftsError("--edit takes one draft id (no --all, --replace, --force)")
             r = stage([args.id] if args.id else None, args.all, args.dry_run, args.tab, args.ws, args.replace,
                       queue=args.queue, edit=args.edit, allow_newer=args.allow_newer, allow_longer=args.allow_longer,
-                      force=args.force)
+                      force=args.force, siblings_apart=args.siblings_apart)
             for w in r.get("warnings") or []:
                 print(f"warning: {w}", file=sys.stderr)
             si = r.get("stager_info")
@@ -4580,6 +4623,9 @@ def main(argv: list[str] | None = None) -> int:
                     print("   they replied after your last message")
             if r.get("history_note"):
                 print(r["history_note"], file=sys.stderr)
+            for did, sib in (r.get("siblings_apart") or {}).items():
+                print(f"{did}: {len(sib)} other open draft(s) to this chat kept apart (--siblings-apart): "
+                      f"{', '.join(sib)}", file=sys.stderr)
             for s in r.get("would_run", []):
                 print(f"{s['id']}: would run {' '.join(shlex.quote(x) for x in s['argv'])}")
             for s in r["staged"]:

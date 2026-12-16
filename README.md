@@ -435,6 +435,8 @@ whosaid drafts stale-check ~/meetings           # stakeholders said something ne
 whosaid drafts stage <id>                       # paste it into the Teams chat; nothing is sent
 whosaid drafts unstage <id> --reason R          # you cleared the compose box by hand: back to verified
 whosaid drafts stage <id> --replace             # the compose box already holds text: overwrite it
+whosaid drafts stage <id> --siblings-apart      # other open drafts to this chat are kept apart on purpose (an outbox
+                                                # sends each on its own): stage anyway; one already staged still refuses
 whosaid drafts stage --all --queue              # every verified draft, oldest first, each in its chat
 whosaid drafts mark-sent --check ~/meetings     # staged drafts you have since sent (and edits you saved)
 whosaid drafts audit --staged-before 48h        # old staged drafts: sent edited, sent in another chat, or not sent?

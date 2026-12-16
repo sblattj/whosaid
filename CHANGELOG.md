@@ -6,6 +6,13 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Added
+- `drafts stage --siblings-apart` (#303). By default `drafts stage` refuses a draft while any other open draft goes to the same chat ("other open draft(s) to ... fold them into one"). A caller that keeps such drafts apart on purpose and sends each on its own (the fleet outbox, which approves per draft) passes `--siblings-apart`: open siblings no longer refuse, and a result lists them under `"siblings_apart"` (the CLI names them on stderr, so stdout stays `ID: staged in ...`). A sibling already staged in that chat (same thread, or the same label when either thread is unknown) still refuses, since its text holds the compose box.
+
+### Fixed
+- Two drafts whose thread ids are both known and differ are no longer rivals for one compose box only because they share a chat label (#303).
+- `drafts stage --tab T` named the endpoint it would use as "Teams app on port 9333" whatever the tab, even when the tab was a browser tab the stager then used on port 9222. The `stager:` line now names the tab and the endpoint it really goes to: "browser on port 9222, tab T (the Teams app on port 9333 does not list it)" or "Teams app on port 9333, tab T" (#303).
+
 ## [1.73.0] - 2026-12-16
 
 ### Added

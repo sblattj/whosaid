@@ -2123,13 +2123,14 @@ class MergeTest(DraftsBase):
 class FakeDevTools:
     """/json/version on a local port, answering like a browser (Browser: Edg/... is the Teams app)."""
 
-    def __init__(self, browser):
+    def __init__(self, browser, targets=()):
         import http.server
         import threading
 
         class H(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
-                body = json.dumps({"Browser": browser}).encode()
+                listed = [{"id": t, "type": "page"} for t in targets]
+                body = json.dumps(listed if self.path.startswith("/json/list") else {"Browser": browser}).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
@@ -3573,6 +3574,106 @@ class StageFileTest(DraftsBase):
         self.fake_stager('{"sent": false, "chat": "Chat | Ann Lee", "chars": 35, "surface": "app", "target": "T7"}')
         out = self.cli(str(self.stage_file()))
         self.assertEqual((out["exit"], out["staged"], out["surface"], out["target"]), (0, True, "app", "T7"), out)
+
+
+class SiblingsApartTest(DraftsBase):
+    """#303: a caller that keeps sibling drafts to one chat apart (tmux-agent-fleet-kit's outbox) stages one of them
+    with --siblings-apart; only a sibling that is staged, and so holds the compose box, still refuses. Rivals are
+    scoped by the exact thread: two known, different thread ids are two chats."""
+
+    T1 = "19:aaaa1111@thread.v2"
+    T2 = "19:bbbb2222@thread.v2"
+
+    def pair(self, t1=T1, t2=T1):
+        a = self.ready(to="Group Chat", thread_id=t1)
+        b = drafts.new("Group Chat", "other", [str(self.page)], separate=True, thread_id=t2)["id"]
+        drafts.write(b, text="A second note for the same chat.", **GOOD_CLAIMS)
+        drafts.verify(b)
+        self.assertNotEqual(a, b)
+        return a, b
+
+    def test_same_thread_sibling_still_refuses_by_default(self):
+        a, b = self.pair()
+        r = drafts.stage([a])
+        self.assertEqual(r["staged"], [])
+        self.assertIn("other open draft", r["failed"][0]["why"])
+        self.assertEqual(self.stager_calls(), [])
+
+    def test_siblings_apart_stages_with_an_open_sibling_in_the_same_exact_thread(self):
+        a, b = self.pair()
+        r = drafts.stage([a], siblings_apart=True)
+        self.assertEqual([x["id"] for x in r["staged"]], [a], r)
+        self.assertEqual(len(self.stager_calls()), 1)
+        self.assertEqual(drafts.load(a)["status"], "staged")
+        self.assertNotEqual(drafts.load(b)["status"], "staged")
+        self.assertEqual(r["siblings_apart"], {a: [b]})
+
+    def test_siblings_apart_still_refuses_a_staged_sibling(self):
+        a, b = self.pair()
+        self.assertEqual(len(drafts.stage([b], siblings_apart=True)["staged"]), 1)
+        n = len(self.stager_calls())
+        r = drafts.stage([a], siblings_apart=True)
+        self.assertEqual(r["staged"], [])
+        self.assertIn(b, r["failed"][0]["why"])
+        self.assertIn("staged", r["failed"][0]["why"])
+        self.assertEqual(len(self.stager_calls()), n)
+
+    def test_cli_siblings_apart_flag(self):
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        a, b = self.pair()
+        with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+            drafts.main(["stage", a, "--siblings-apart"])
+        self.assertIn(f"{a}: staged", out.getvalue())
+        self.assertEqual(drafts.load(a)["status"], "staged")
+
+    def test_two_different_exact_threads_with_one_label_are_not_rivals(self):
+        a, b = self.pair(self.T1, self.T2)
+        r = drafts.stage([a], dry_run=True)
+        self.assertEqual(r["failed"], [], r)
+        self.assertEqual(len(r["would_run"]), 1)
+
+    def test_a_sibling_with_no_thread_id_is_still_a_rival_by_label(self):
+        a = self.ready(to="Group Chat", thread_id=self.T1)
+        b = drafts.new("Group Chat", "other", [str(self.page)], separate=True)["id"]
+        self.assertIn(b, drafts.stage([a], dry_run=True)["failed"][0]["why"])
+
+
+class StagerInfoTabTest(DraftsBase):
+    """#303: with --tab, stage reports the endpoint the stager really uses (drafts_stager._resolve_port, Q1109): the
+    Teams app only when the app lists that tab, else the browser."""
+
+    def app(self, targets):
+        f = FakeDevTools("Edg/150.0.0.0", targets)
+        self.addCleanup(f.close)
+        return f.port
+
+    def test_a_browser_tab_is_reported_as_the_browser_not_the_app(self):
+        did = self.ready()
+        port = self.app(["APPTAB01"])
+        with patch.dict(os.environ, {"WHOSAID_DRAFTS_STAGER": "", "WHOSAID_TEAMS_CDP_PORT": str(port)}):
+            r = drafts.stage([did], dry_run=True, tab="BROWSERTAB9")
+        target = r["stager_info"]["target"]
+        self.assertTrue(target.startswith("browser on port 9222, tab BROWSERTAB9"), target)
+
+    def test_an_app_tab_is_reported_as_the_app(self):
+        did = self.ready()
+        port = self.app(["APPTAB01"])
+        with patch.dict(os.environ, {"WHOSAID_DRAFTS_STAGER": "", "WHOSAID_TEAMS_CDP_PORT": str(port)}):
+            r = drafts.stage([did], dry_run=True, tab="APPTAB01")
+        self.assertIn(f"Teams app on port {port}", r["stager_info"]["target"])
+        self.assertIn("APPTAB01", r["stager_info"]["target"])
+
+    def test_cli_prints_the_browser_for_a_browser_tab(self):
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        did = self.ready()
+        port = self.app(["APPTAB01"])
+        with patch.dict(os.environ, {"WHOSAID_DRAFTS_STAGER": "", "WHOSAID_TEAMS_CDP_PORT": str(port)}):
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+                drafts.main(["stage", did, "--dry-run", "--tab", "BROWSERTAB9"])
+        self.assertNotIn("drafts_stager.py, Teams app on port", err.getvalue())
+        self.assertIn("stager: built-in drafts_stager.py, browser on port 9222, tab BROWSERTAB9", err.getvalue())
 
 
 if __name__ == "__main__":
