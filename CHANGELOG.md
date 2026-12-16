@@ -6,6 +6,9 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Added
+- `drafts stage-file --app-only` and `--replace-if-box PREV` (#302). `--app-only` stages only into the Teams desktop app: no app on its DevTools port, an explicit port that isn't the app's, or a `--tab` the app doesn't list is exit 1 with `"reason": "no_app"`, and nothing is touched (no fallback to the browser). `--replace-if-box PREV` takes the stage file of an earlier stage (its `bodyHash` must match its body, else exit 2) and replaces the compose box only when it still holds that stage: right before clearing, the stager reads the box and compares text, links, mentions and formatting the way `drafts send` does (attachment chips aside). A box holding anything else is exit 1 with `"reason": "box_not_ours"` and is never cleared, even with `--replace`; the error gives only counts and short hashes, never the box text. An empty box just stages. A full box without either replace flag now also says `"reason": "box_not_empty"` (same error text). Every staged result carries `"surface": "app"|"browser"` and `"target"`, the page's DevTools target id, which `drafts send --tab` takes back. The stager prints the reason as a last JSON line (`{"sent": false, "reason": ...}`), so callers never match prose.
+
 ### Fixed
 - `drafts delivered --wait N` no longer ends with `no_id` on its first poll right after a send pressed in a browser tab (#301). A message sent from a Teams page renders before the server gives it an id, so a match without an id is the normal state for the first seconds; `no_id` is no longer final and polling goes on until `--wait` runs out. The verdict is `no_id` only when the last poll still shows a match without an id; a later poll that sees the id is `verified` (source `browser`). `several` and `mid_mismatch` still stop at once.
 

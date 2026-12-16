@@ -17,7 +17,7 @@ when the user stages them.
     whosaid drafts stakeholders [WS] --topic T [--topic T2] [--repo DIR --path P ...] [--json]
     whosaid drafts stale-check [WS] [ID] [--json]         new statements since each draft was verified
     whosaid drafts stage ID|--all [--dry-run] [--tab TARGET] [--ws WS] [--force]
-    whosaid drafts stage-file FILE [--dry-run] [--replace] [--tab TARGET]
+    whosaid drafts stage-file FILE [--dry-run] [--replace | --replace-if-box PREV] [--app-only] [--tab TARGET]
     whosaid drafts posted --thread TID [--since ISO] [--body-file F [--mention NAME ...]] [--json]   read-only: your own posts in a thread
     whosaid drafts arrived (ID | --thread TID --since ISO --body-file F [--mention NAME]) [--mid MID] [--json]
                                                           read-only CDP: did the sent draft arrive (#280)
@@ -3086,7 +3086,7 @@ def _stager_msg(r: subprocess.CompletedProcess) -> str:
     """The stager's error text for a failure record: its stderr and stdout, minus the hands-off heads-up
     (#221), which was news while it ran and would only push the real error out of the 500 chars."""
     lines = [x for x in ((r.stderr or "") + (r.stdout or "")).splitlines()
-             if not x.startswith("drafts_stager: hands off Teams")]
+             if not x.startswith("drafts_stager: hands off Teams") and not _stager_reason(x)]
     return "\n".join(lines).strip()[:500]
 
 
@@ -3407,16 +3407,71 @@ def read_stage_file(path: str | os.PathLike) -> dict:
             "bodyHash": got}
 
 
+def read_prev_stage_file(path: str | os.PathLike) -> dict:
+    """The stage file of an earlier stage of a draft, for --replace-if-box (#302): {body_file, bodyHash,
+    mentions, attachments}. Only what the box compare needs is checked: a readable UTF-8 absolute body_file whose
+    sha256 is its bodyHash (required), mentions as single-line names, attachments as a list of paths (their
+    names only; the files need not exist any more). Raises DraftsError."""
+    try:
+        rec = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise DraftsError(f"--replace-if-box stage file unreadable: {type(exc).__name__}") from None
+    if not isinstance(rec, dict):
+        raise DraftsError("--replace-if-box stage file is not a JSON object")
+    bf, want = rec.get("body_file"), rec.get("bodyHash")
+    if not isinstance(bf, str) or not os.path.isabs(bf):
+        raise DraftsError("--replace-if-box stage file body_file must be an absolute path")
+    if not isinstance(want, str) or not re.fullmatch(r"[0-9a-f]{64}", want):
+        raise DraftsError("--replace-if-box stage file needs its bodyHash (sha256 of body_file)")
+    try:
+        raw = Path(bf).read_bytes()
+        raw.decode("utf-8")
+    except OSError as exc:
+        raise DraftsError(f"--replace-if-box body_file unreadable: {type(exc).__name__}") from None
+    except UnicodeDecodeError:
+        raise DraftsError("--replace-if-box body_file is not valid UTF-8") from None
+    if hashlib.sha256(raw).hexdigest() != want:
+        raise DraftsError("--replace-if-box body_file does not match its bodyHash: it changed after that stage")
+    atts, ments = rec.get("attachments", []), rec.get("mentions", [])
+    if not isinstance(atts, list) or not all(isinstance(a, str) and a.strip() and "\n" not in a for a in atts):
+        raise DraftsError("--replace-if-box stage file attachments must be a list of paths")
+    if not isinstance(ments, list) or not all(isinstance(x, str) and x.strip() and "\n" not in x for x in ments):
+        raise DraftsError("--replace-if-box stage file mentions must be a list of single-line names")
+    return {"body_file": bf, "bodyHash": want, "mentions": list(ments), "attachments": list(atts)}
+
+
+# Machine-readable refusals the built-in stager tags (#302): its last stdout line is {"sent": false, "reason": R}
+STAGER_REASONS = ("no_app", "box_not_empty", "box_not_ours")
+
+
+def _stager_reason(stdout: str) -> str | None:
+    """The reason marker on the stager's last stdout line, or None."""
+    tail = (stdout or "").strip().splitlines()[-1:]
+    try:
+        res = json.loads(tail[0]) if tail else None
+    except ValueError:
+        return None
+    if isinstance(res, dict) and res.get("sent") is False and res.get("reason") in STAGER_REASONS:
+        return res["reason"]
+    return None
+
+
 def stage_file(path: str | os.PathLike, dry_run: bool = False, tab: str | None = None,
-               replace: bool = False) -> dict:
+               replace: bool = False, app_only: bool = False,
+               replace_if_box: str | os.PathLike | None = None) -> dict:
     """Stage one draft that lives outside this store (an outbox's own ledger) from a stage file: open its chat
     by thread id, paste the body, attach the files, under the outbox lock with every stager check (a visible
     tab, the right chat). Never sends and never writes the store. The send that follows is
     `drafts send ID --snapshot --approval-file F` (docs/fleet-snapshot-send.md).
-    Returns {id, staged, exit, bodyHash, ...}: exit 0 staged (staged: true) or dry-run (result "dry-run"),
-    1 refused, failed or not proven staged, 2 bad file."""
+    app_only (#302): stage only in the Teams desktop app; when it does not answer, reason "no_app", nothing
+    touched. replace_if_box (#302): the stage file of an earlier stage of this draft; implies replace, but the
+    stager clears the box only when it is empty or holds that stage (else reason "box_not_ours").
+    Returns {id, staged, exit, bodyHash, ...}: exit 0 staged (staged: true, with surface "app"|"browser" and
+    target, the CDP target id) or dry-run (result "dry-run"), 1 refused, failed or not proven staged (reason
+    no_app, box_not_empty or box_not_ours when the stager names one), 2 bad file."""
     try:
         sf = read_stage_file(path)
+        prev = read_prev_stage_file(replace_if_box) if replace_if_box is not None else None
     except DraftsError as exc:
         return {"id": None, "staged": False, "exit": 2, "error": str(exc)}
     out = {"id": sf["id"], "to": sf["destination"], "thread_id": sf["threadId"], "bodyHash": sf["bodyHash"]}
@@ -3428,8 +3483,16 @@ def stage_file(path: str | os.PathLike, dry_run: bool = False, tab: str | None =
         argv += ["--attach", a]
     for x in sf["mentions"]:
         argv += ["--mention", x]
-    if replace:
+    if replace or prev:
         argv += ["--replace", "--only-these-attachments"]
+    if prev:
+        argv += ["--replace-if-box-md", prev["body_file"]]
+        for x in prev["mentions"]:
+            argv += ["--replace-if-box-mention", x]
+        for x in prev["attachments"]:
+            argv += ["--replace-if-box-attach", x]
+    if app_only:
+        argv += ["--app-only"]
     if tab:
         argv += ["--tab", tab]
     cmd = stager()
@@ -3451,7 +3514,11 @@ def stage_file(path: str | os.PathLike, dry_run: bool = False, tab: str | None =
         release_lock()
     tail = (r.stdout or "").strip().splitlines()[-1:] or [""]
     if r.returncode != 0:
-        return {**out, "staged": False, "exit": 1, "error": f"stager exit {r.returncode}: {_stager_msg(r)}"}
+        fail = {**out, "staged": False, "exit": 1, "error": f"stager exit {r.returncode}: {_stager_msg(r)}"}
+        reason = _stager_reason(r.stdout)
+        if reason:
+            fail["reason"] = reason
+        return fail
     try:  # exit 0 means staged only with the stager's proof: its result line, text in the box, nothing sent
         res = json.loads(tail[0])
     except ValueError:
@@ -3460,7 +3527,9 @@ def stage_file(path: str | os.PathLike, dry_run: bool = False, tab: str | None =
             or res["chars"] <= 0:
         return {**out, "staged": False, "exit": 1, "stager": tail[0],
                 "error": "the stager exited 0 without a result showing the text in the compose box: not staged"}
-    return {**out, "staged": True, "exit": 0, "result": "staged", "stager": tail[0]}
+    # where it staged (#302); a WHOSAID_DRAFTS_STAGER that doesn't say gives null
+    return {**out, "staged": True, "exit": 0, "result": "staged", "surface": res.get("surface"),
+            "target": res.get("target"), "stager": tail[0]}
 
 
 def stager() -> list[str]:
@@ -4193,6 +4262,14 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--tab")
     a.add_argument("--replace", action="store_true",
                    help="overwrite text already in the compose box and drop its old attachments")
+    a.add_argument("--replace-if-box", metavar="PREV",
+                   help="PREV: the stage file of an earlier stage of this draft (same schema, bodyHash required). "
+                        "Like --replace, but in the same stager run the compose box is read right before the "
+                        "clearing: empty or PREV's text, links and mentions (compared as drafts send does) is "
+                        "cleared and staged; anything else is exit 1, reason box_not_ours, nothing cleared")
+    a.add_argument("--app-only", action="store_true",
+                   help="stage only in the Teams desktop app; when it doesn't answer: exit 1, reason no_app, "
+                        "nothing touched (no browser fallback)")
     a = sub.add_parser("posted", help="read-only: your own recent posts in a thread, from the offline Teams cache; "
                                       "with --body-file, which of them are that body (exit 0 one, 1 none, 3 several)")
     a.add_argument("--thread", required=True, help="Teams thread id (19:...@thread.v2)")
@@ -4469,7 +4546,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(r))
             return int(r["exit"])
         elif c == "stage-file":
-            r = stage_file(args.file, args.dry_run, args.tab, args.replace)
+            r = stage_file(args.file, args.dry_run, args.tab, args.replace, args.app_only, args.replace_if_box)
             if r.get("error"):
                 print(f"stage-file: {r['error']}", file=sys.stderr)
             print(json.dumps(r))

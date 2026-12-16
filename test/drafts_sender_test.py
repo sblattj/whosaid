@@ -62,6 +62,7 @@ class FakeTeams:
         self.tid, self.text, self.links, self.mentions = tid, text, list(links), list(mentions)
         self.chips, self.hidden, self.extra_send, self.sends_ok = list(chips), hidden, extra_send, sends_ok
         self.pages = pages
+        self.browser = "Chrome/140"  # "Edg/..." makes it answer as the Teams desktop app (#302)
         self.unexpected: list[str] = []  # unstaged elements or styles the box reports (#291)
         self.copies = 1  # messages one press posts (#291: two is a delivered-twice receipt)
         self.url = url or "https://teams.cloud.microsoft/v2/"
@@ -77,8 +78,12 @@ class FakeTeams:
 
         class H(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
-                body = json.dumps({"webSocketDebuggerUrl": f"ws://127.0.0.1:{fake.ws_port}/devtools/browser/x",
-                                   "Browser": "Chrome/140"}).encode()
+                doc = {"webSocketDebuggerUrl": f"ws://127.0.0.1:{fake.ws_port}/devtools/browser/x",
+                       "Browser": fake.browser}
+                if self.path.startswith("/json/list"):
+                    doc = [{"id": f"T{i + 1}", "type": "page", "url": fake.url,
+                            "title": "Chat | Ann Lee | Microsoft Teams"} for i in range(fake.pages)]
+                body = json.dumps(doc).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
@@ -1527,6 +1532,22 @@ class SnapshotReceipt(SendBase):
         fake.no_input(self)
         self.assertEqual(self.log(), [])
         self.no_store("ob-7f3a")
+
+    def test_dry_run_with_the_app_target_stage_file_gave_stays_in_the_app(self):
+        # #302: stage-file --app-only reports {"surface": "app", "target": <the app page id>}; the kit passes that
+        # id back as `drafts send --tab`. With no explicit port, resolve_port sends a tab the app lists to the app.
+        fake = self.fake(tid=SNAP_TID, pages=2)
+        fake.browser = "Edg/150.0"
+        env = {k: v for k, v in os.environ.items() if k != "WHOSAID_CDP_PORT"}
+        env.update({"WHOSAID_PYTHON": sys.executable, "WHOSAID_TEAMS_CDP_PORT": str(fake.port)})
+        p = subprocess.run([str(ROOT / "whosaid"), "drafts", "send", "ob-7f3a", "--snapshot", "--approval-file",
+                            str(self.snapshot()), "--tab", "T1", "--dry-run"],
+                           env=env, capture_output=True, text=True, timeout=60)
+        out = json.loads(p.stdout.strip().splitlines()[-1])
+        self.assertEqual((p.returncode, out["exit"], out["result"], out.get("target")), (0, 0, "dry-run", "T1"),
+                         (p.stderr, out))
+        self.assertTrue(fake.calls, "the send never reached the app's port")
+        fake.no_input(self)
 
     def test_changed_hash_or_receipt_refuses_before_any_page_read(self):
         cases = {

@@ -3512,6 +3512,68 @@ class StageFileTest(DraftsBase):
         self.assertEqual((out["exit"], out["staged"]), (1, False), out)
         self.assertIn("stager exit 4", out["error"])
 
+    def prev_stage(self, body="the earlier stage\n", **over) -> Path:
+        """An earlier stage's file, as --replace-if-box PREV takes it (#302)."""
+        b = self.root / "prev.md"
+        b.write_text(body, encoding="utf-8")
+        rec = {"id": "ob-3e1d", "destination": "Ann Lee", "threadId": self.TID, "body_file": str(b),
+               "bodyHash": hashlib.sha256(b.read_bytes()).hexdigest(), "attachments": [str(self.page)],
+               "mentions": ["Ann Lee", "Bo Ray"]}
+        rec.update(over)
+        f = self.root / "prev.json"
+        f.write_text(json.dumps(rec))
+        return f
+
+    def test_app_only_and_replace_if_box_reach_the_stager(self):  # #302
+        prev = self.prev_stage()
+        out = self.cli(str(self.stage_file()), "--replace-if-box", str(prev), "--app-only", "--tab", "T7")
+        self.assertEqual((out["exit"], out["staged"]), (0, True), out)
+        [call] = self.calls()
+        argv = call["argv"]
+        tail = argv[argv.index("--replace"):]
+        self.assertEqual(tail, ["--replace", "--only-these-attachments", "--replace-if-box-md", str(self.root / "prev.md"),
+                                "--replace-if-box-mention", "Ann Lee", "--replace-if-box-mention", "Bo Ray",
+                                "--replace-if-box-attach", str(self.page), "--app-only", "--tab", "T7"])
+        out = self.cli(str(self.stage_file()), "--app-only", "--dry-run")
+        self.assertIn("--app-only", out["would_run"])
+        self.assertNotIn("--replace", out["would_run"])
+
+    def test_replace_if_box_prev_must_match_its_body_hash(self):  # #302
+        cases = {"body changed": {"bodyHash": "c" * 64}, "no bodyHash": {"bodyHash": None},
+                 "relative body": {"body_file": "prev.md"}, "bad mention": {"mentions": ["Ann\nLee"]}}
+        for name, over in cases.items():
+            with self.subTest(name):
+                prev = self.prev_stage()
+                rec = json.loads(prev.read_text())
+                rec.update(over)
+                rec = {k: v for k, v in rec.items() if v is not None}
+                prev.write_text(json.dumps(rec))
+                out = self.cli(str(self.stage_file()), "--replace-if-box", str(prev))
+                self.assertEqual((out["exit"], out["staged"]), (2, False), out)
+                self.assertIn("--replace-if-box", out["error"])
+        missing = self.cli(str(self.stage_file()), "--replace-if-box", str(self.root / "gone.json"))
+        self.assertEqual(missing["exit"], 2, missing)
+        self.assertEqual(self.calls(), [])
+
+    def test_a_stager_reason_marker_becomes_the_reason(self):  # #302
+        for reason in ("no_app", "box_not_empty", "box_not_ours"):
+            with self.subTest(reason):
+                self.fake_stager('{"sent": false, "reason": "%s"}' % reason, code=1)
+                out = self.cli(str(self.stage_file()))
+                self.assertEqual((out["exit"], out["staged"], out["reason"]), (1, False, reason), out)
+                self.assertNotIn('"reason"', out["error"])
+        for name, line in (("unknown marker", '{"sent": false, "reason": "other"}'), ("prose only", "box_not_ours")):
+            with self.subTest(name):
+                self.fake_stager(line, code=1)
+                out = self.cli(str(self.stage_file()))
+                self.assertEqual((out["exit"], out["staged"]), (1, False), out)
+                self.assertNotIn("reason", out)
+
+    def test_staged_result_carries_surface_and_target(self):  # #302
+        self.fake_stager('{"sent": false, "chat": "Chat | Ann Lee", "chars": 35, "surface": "app", "target": "T7"}')
+        out = self.cli(str(self.stage_file()))
+        self.assertEqual((out["exit"], out["staged"], out["surface"], out["target"]), (0, True, "app", "T7"), out)
+
 
 if __name__ == "__main__":
     unittest.main()

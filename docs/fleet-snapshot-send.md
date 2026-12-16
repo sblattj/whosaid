@@ -21,7 +21,7 @@ the type `other` that a hidden or background surface reports, is never used. Thi
   Teams page is hidden". It needs exactly one visible Teams page whose Send button carries the chat's
   thread id.
 
-## 1. Stage: `whosaid drafts stage-file FILE [--dry-run] [--replace] [--tab TARGET]`
+## 1. Stage: `whosaid drafts stage-file FILE [--dry-run] [--replace | --replace-if-box PREV] [--app-only] [--tab TARGET]`
 
 `FILE` is JSON:
 
@@ -57,9 +57,31 @@ The command runs the built-in stager (`lib/drafts_stager.py`) under the outbox l
 `--replace` overwrites text already in the compose box and drops old attachments. `--dry-run` checks
 the file and prints the stager command without running it.
 
+`--app-only` stages only into the Teams desktop app: when the app's DevTools port
+(`WHOSAID_TEAMS_CDP_PORT`, default 9333) doesn't answer as the app, an explicit port isn't the app's, or
+`--tab` names a tab the app doesn't list, it exits 1 with `reason: "no_app"` and touches nothing (no
+fallback to the browser port).
+
+`--replace-if-box PREV` replaces only your own earlier stage. `PREV` is that stage's file (same schema; its
+`bodyHash` is required and must match its `body_file`, else exit 2). It implies `--replace`, but
+conditionally: right before clearing, a non-empty compose box is read and compared with `PREV`'s body and
+mentions the way `drafts send` compares a box with its draft (text, links, mentions, formatting; the
+attachment chips need not match). Equal: the box is cleared and the new file staged. Different: exit 1
+with `reason: "box_not_ours"`, nothing cleared; the error gives only counts and short hashes, never the
+box text. An empty box just stages. `--replace` given as well doesn't make it unconditional.
+
 It prints one JSON line:
-`{id, to, thread_id, bodyHash, staged, exit, result?, stager?, would_run?, error?}`. `bodyHash` is the
-SHA-256 of the body file's bytes, the same value the receipt's `bodyHash` must carry. The exit codes are:
+`{id, to, thread_id, bodyHash, staged, exit, result?, surface?, target?, stager?, would_run?, error?, reason?}`.
+`bodyHash` is the SHA-256 of the body file's bytes, the same value the receipt's `bodyHash` must carry.
+A staged result carries `surface` (`"app"` or `"browser"`) and `target`, the DevTools target id of the page
+it staged into (in the app, the app's chat window). Pass that id to `drafts send --tab`: a tab the app lists
+is sent through the app. A refusal the caller acts on carries a stable `reason`:
+
+- `no_app`: `--app-only` and no Teams desktop app (nothing touched).
+- `box_not_empty`: the compose box already holds text and neither `--replace` nor `--replace-if-box` was given.
+- `box_not_ours`: `--replace-if-box PREV` and the box holds something other than `PREV` (nothing cleared).
+
+The exit codes are:
 
 - 0: staged (`staged: true`), or a dry run (`result: "dry-run"`, `staged: false`). A real stage
   exits 0 only when the stager proved it: a result line with `sent: false` and the text in the compose box.

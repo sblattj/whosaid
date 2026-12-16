@@ -782,6 +782,7 @@ class FakeTeams:
                                        for i, n in enumerate(self.mention_options()))
         if name == "paste":
             self.compose += args["plain"]  # at the caret, which is at the end
+            self.box_html = args["html"]  # what compose_state renders from (#302)
             self.root_gone = self.root_flicker
             self.pasted_html = args["html"]
             return {"len": len(self.compose.strip()), "links": args["html"].count("<a ")}
@@ -812,6 +813,16 @@ class FakeTeams:
             return {"len": len(self.compose.strip()), "links": getattr(self, "pasted_html", "").count("<a ")}
         if name == "visibility":
             return "hidden" if self.hidden else "visible"
+        if name == "compose_state":  # the sender's box read (#302 --replace-if-box): the box as Teams renders it
+            if not visible_len(self.compose):
+                return {"text": "", "links": [], "mentions": [], "markup": [], "colors": [], "unexpected": []}
+            h = getattr(self, "box_html", None)
+            if h is None:  # text typed by a person: plain, no links or formatting
+                return {"text": self.compose, "links": [], "mentions": list(self.mentions), "markup": [],
+                        "colors": [], "unexpected": []}
+            return {"text": "".join(self.mentions) + ds._html_text(h),
+                    "links": re.findall(r'<a href="([^"]*)"', h), "mentions": list(self.mentions),
+                    "markup": ds.ComposeMarkup(h).elements, "colors": [], "unexpected": []}
         return None  # editor_focus, caret_end
 
     def handler(self, ws):
@@ -874,6 +885,7 @@ class FakeTeams:
                     self.edit_text, self.edit_selected = "", False
                 if params.get("key") == "Backspace" and params["type"] == "keyDown" and self.selected:
                     self.compose, self.selected = "", False
+                    self.box_html = None
                     self.root_gone = self.root_flicker
                     self.mention_typed, self.mentions = "", []
                 elif params.get("key") == "Backspace" and params["type"] == "keyDown" and self.compose_focused:
@@ -2856,6 +2868,217 @@ class TextColor(unittest.TestCase):
         h = ds.md_to_html('`<span style="color:red">a</span>`\n\n```\n<span style="color:red">b</span>\n```')
         self.assertNotIn("<span", h)
         self.assertEqual(h.count("&lt;span"), 2)
+
+
+
+class AppOnlyPort(unittest.TestCase):
+    """#302: --app-only never falls back to the browser port; every non-app path is reason no_app."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="stager302_port_")
+        self.md = str(Path(self.tmp.name, "d.md"))
+        Path(self.md).write_text("hi")
+        self.fakes: list[FakeTeams] = []
+
+    def tearDown(self):
+        for f in self.fakes:
+            f.close()
+        self.tmp.cleanup()
+
+    def fake(self, **kw):
+        f = FakeTeams(**kw)
+        self.fakes.append(f)
+        return f
+
+    def refused(self, a):
+        with self.assertRaises(ds.StagerError) as cm:
+            ds.resolve_port(a)
+        self.assertEqual((cm.exception.code, cm.exception.reason), (1, "no_app"))
+        self.assertNotEqual(a.cdp_port, 9222, "fell back to the browser port")
+
+    def test_every_non_app_path_refuses(self):
+        app = self.fake(browser="Edg/150.0", targets=[{"id": "T1", "title": "Chat | x", "url": ds.TEAMS_URL}])
+        chrome = self.fake(browser="Chrome/150.0")
+        dead = self.fake(browser="Edg/150.0")
+        dead_port = dead.port
+        dead.close()
+        self.fakes.remove(dead)
+        args = ["--chat", "Ann Lee", "--md", self.md, "--app-only"]
+        with patch.dict(os.environ, {"WHOSAID_CDP_PORT": "", "WHOSAID_TEAMS_CDP_PORT": str(app.port)}):
+            self.refused(ds.parse_args(args + ["--cdp-port", str(chrome.port)]))  # an explicit port, not the app
+            self.refused(ds.parse_args(args + ["--tab", "T99"]))  # a tab the app doesn't list
+            a = ds.parse_args(args + ["--tab", "T1"])  # a tab the app lists: the app
+            self.assertIs(ds.resolve_port(a), True)
+            self.assertEqual(a.cdp_port, app.port)
+        for port in (chrome.port, dead_port):  # a foreign program, or nothing, on the app's port
+            with patch.dict(os.environ, {"WHOSAID_CDP_PORT": "", "WHOSAID_TEAMS_CDP_PORT": str(port)}):
+                self.refused(ds.parse_args(args))
+        with patch.dict(os.environ, {"WHOSAID_CDP_PORT": str(chrome.port), "WHOSAID_TEAMS_CDP_PORT": str(app.port)}):
+            self.refused(ds.parse_args(args))  # WHOSAID_CDP_PORT naming a browser
+        for f in self.fakes:
+            self.assertEqual(f.calls, [], "a DevTools socket was opened")
+
+    def test_without_app_only_the_fallback_is_unchanged(self):
+        chrome = self.fake(browser="Chrome/150.0")
+        with patch.dict(os.environ, {"WHOSAID_CDP_PORT": "", "WHOSAID_TEAMS_CDP_PORT": str(chrome.port)}):
+            a = ds.parse_args(["--chat", "Ann Lee", "--md", self.md])
+            self.assertIs(ds.resolve_port(a), False)
+            self.assertEqual(a.cdp_port, 9222)
+
+
+class StageFile302(unittest.TestCase):
+    """#302 end to end: the real `drafts stage-file`, the real stager, fake CDP. The stager's browser fallback
+    (9222) is swapped for a fake by a wrapper around resolve_port, so no test reaches a real browser."""
+
+    HUMAN = "a reply I am typing by hand"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="stager302_file_")
+        self.d = Path(self.tmp.name)
+        self.lib = str(Path(SCRIPT).parent)
+        self.log = self.d / "stage.log"
+        self.fakes: list[FakeTeams] = []
+        self.n = 0
+
+    def tearDown(self):
+        for f in self.fakes:
+            f.close()
+        self.tmp.cleanup()
+
+    def fake(self, **kw):
+        f = FakeTeams(**kw)
+        self.fakes.append(f)
+        return f
+
+    def stage_json(self, body, mentions=(), attachments=(), with_hash=True, **over) -> Path:
+        self.n += 1
+        md = self.d / f"body{self.n}.md"
+        md.write_text(body, encoding="utf-8")
+        rec = {"id": "ob-302", "destination": "Ann Lee", "threadId": "19:7c0de5a1b2c3d4e5@thread.v2",
+               "body_file": str(md), "attachments": list(attachments), "mentions": list(mentions)}
+        if with_hash:
+            rec["bodyHash"] = __import__("hashlib").sha256(md.read_bytes()).hexdigest()
+        rec.update(over)
+        f = self.d / f"stage{self.n}.json"
+        f.write_text(json.dumps(rec))
+        return f
+
+    def stage_file(self, *argv, app=None, app_port=None, browser=None, cdp=None):
+        """`drafts stage-file` with: app = the Teams app fake (WHOSAID_TEAMS_CDP_PORT), browser = the fake the
+        9222 fallback goes to, cdp = an explicit WHOSAID_CDP_PORT fake."""
+        wrapper = self.d / "stager-wrapper.py"
+        bp = browser.port if browser else 1
+        wrapper.write_text("import sys\n"
+                           f"sys.path.insert(0, {self.lib!r})\n"
+                           "import drafts_stager as d\n"
+                           "o = d.resolve_port\n"
+                           "def w(a):\n"
+                           "    r = o(a)\n"
+                           f"    if a.cdp_port == 9222: a.cdp_port = {bp}\n"
+                           "    return r\n"
+                           "d.resolve_port = w\n"
+                           "sys.exit(d.main(sys.argv[1:]))\n")
+        env = {k: v for k, v in os.environ.items() if k not in ("TEAMS_OUTBOX_LOCK", "WHOSAID_CDP_PORT")}
+        env.update({"WHOSAID_DRAFTS_DIR": str(self.d / "drafts"), "WHOSAID_DRAFTS_NO_HISTORY": "1",
+                    "WHOSAID_TEAMS_CACHE": "off", "WHOSAID_WORKSPACE": "", "WHOSAID_STAGER_TIME_SCALE": "0.01",
+                    "WHOSAID_STAGER_LOG": str(self.log), "WHOSAID_DRAFTS_STAGER": f"{sys.executable} {wrapper}",
+                    "WHOSAID_TEAMS_CDP_PORT": str(app.port if app else (app_port or 1))})
+        if cdp is not None:
+            env["WHOSAID_CDP_PORT"] = str(cdp.port)
+        p = subprocess.run([sys.executable, str(Path(self.lib) / "drafts.py"), "stage-file", *map(str, argv)],
+                           capture_output=True, text=True, env=env, timeout=90)
+        out = json.loads(p.stdout.strip().splitlines()[-1])
+        self.assertEqual(p.returncode, out["exit"], (p.stderr, out))
+        return p, out
+
+    def test_app_only_with_no_app_touches_nothing(self):
+        br = self.fake(rail=["Ann Lee"])
+        chrome = self.fake(rail=["Ann Lee"], browser="Chrome/150.0")
+        sf = self.stage_json("see the **two** records\n")
+        for how in ("dead app port", "foreign app port", "explicit browser port"):
+            with self.subTest(how):
+                kw = {"dead app port": {"app_port": 1}, "foreign app port": {"app": chrome},
+                      "explicit browser port": {"cdp": chrome}}[how]
+                p, out = self.stage_file(sf, "--app-only", browser=br, **kw)
+                self.assertEqual((out["exit"], out["staged"], out.get("reason")), (1, False, "no_app"), out)
+                self.assertNotIn('"reason"', out["error"])  # the marker line is not in the prose
+                self.assertEqual((br.calls, chrome.calls), ([], []), "a browser page was touched")
+        p, out = self.stage_file(sf, browser=br, app_port=1)  # control: without --app-only it falls back and stages
+        self.assertEqual((out["exit"], out["staged"], out["surface"], out["target"]), (0, True, "browser", "T1"), out)
+        self.assertTrue(br.calls)
+
+    def test_app_mode_names_surface_app_and_the_chat_window(self):
+        app = self.fake(rail=["Ann Lee"], browser="Edg/150.0", targets=[
+            {"id": "T0", "title": "Microsoft Teams", "url": "https://teams.microsoft.com/v2/"},
+            {"id": "T1", "title": "Chat | Microsoft Teams", "url": "https://teams.microsoft.com/v2/"}])
+        br = self.fake(rail=["Ann Lee"])
+        p, out = self.stage_file(self.stage_json("see the **two** records\n"), "--app-only", app=app, browser=br)
+        self.assertEqual((out["exit"], out["staged"], out["surface"], out["target"]), (0, True, "app", "T1"), out)
+        self.assertEqual(json.loads(out["stager"])["target"], "T1")
+        self.assertEqual(br.calls, [])
+        app.never_sent(self)
+
+    def test_a_full_box_is_box_not_empty(self):
+        br = self.fake(rail=["Ann Lee"], compose=self.HUMAN)
+        p, out = self.stage_file(self.stage_json("see the **two** records\n"), browser=br)
+        self.assertEqual((out["exit"], out["staged"], out.get("reason")), (1, False, "box_not_empty"), out)
+        self.assertIn("compose box already holds", out["error"])
+        self.assertEqual(br.compose, self.HUMAN)
+        br.never_sent(self)
+
+    def test_replace_if_box_clears_our_earlier_stage(self):
+        br = self.fake(rail=["Ann Lee"], mention_dir=["Ann Lee"])
+        prev = self.stage_json("see [the doc](https://example.com/d) for the **two** records\n",
+                               mentions=["Ann Lee"])
+        p, out = self.stage_file(prev, browser=br)
+        self.assertEqual((out["exit"], out["staged"]), (0, True), (p.stderr, out))
+        self.assertIn("the doc", br.compose)
+        new = self.stage_json("see the doc for the **three** records\n", mentions=["Ann Lee"])
+        p, out = self.stage_file(new, "--replace-if-box", prev, browser=br)
+        self.assertEqual((out["exit"], out["staged"], out["surface"], out["target"]), (0, True, "browser", "T1"),
+                         (p.stderr, out))
+        self.assertIn("three", br.compose)
+        self.assertNotIn("two", br.compose)
+        self.assertIn("compose_state", br.ops)
+        self.assertLess(br.ops.index("compose_state"), br.ops.index("editor_select"))  # read, then cleared
+        br.never_sent(self)
+
+    def test_replace_if_box_on_an_empty_box_just_stages(self):
+        br = self.fake(rail=["Ann Lee"])
+        prev = self.stage_json("the old text\n")
+        p, out = self.stage_file(self.stage_json("the new text\n"), "--replace-if-box", prev, browser=br)
+        self.assertEqual((out["exit"], out["staged"]), (0, True), (p.stderr, out))
+        self.assertNotIn("compose_state", br.ops)
+
+    def test_replace_if_box_leaves_other_text_alone(self):
+        prev = self.stage_json("see the **two** records\n")
+        new = self.stage_json("see the **three** records\n")
+        for extra in ((), ("--replace",)):  # --replace with it stays conditional: PREV's compare decides
+            with self.subTest(extra=extra):
+                br = self.fake(rail=["Ann Lee"], compose=self.HUMAN)
+                self.log.unlink(missing_ok=True)
+                p, out = self.stage_file(new, "--replace-if-box", prev, *extra, browser=br)
+                self.assertEqual((out["exit"], out["staged"], out.get("reason")), (1, False, "box_not_ours"), out)
+                self.assertEqual(br.compose, self.HUMAN)
+                self.assertNotIn("editor_select", br.ops)
+                self.assertNotIn("paste", br.ops)
+                self.assertFalse([q for m, q in br.calls if m == "Input.dispatchKeyEvent"], "a key was pressed")
+                for where, text in (("stdout", p.stdout), ("stderr", p.stderr),
+                                    ("log", self.log.read_text() if self.log.exists() else "")):
+                    self.assertNotIn("typing by hand", text, f"the box text leaked into {where}")
+                self.assertIn("nothing cleared", out["error"])
+                br.never_sent(self)
+
+    def test_replace_if_box_needs_prev_hash(self):
+        br = self.fake(rail=["Ann Lee"])
+        new = self.stage_json("see the **three** records\n")
+        for name, prev in (("no bodyHash", self.stage_json("old\n", with_hash=False)),
+                           ("changed body", self.stage_json("old\n", bodyHash="c" * 64))):
+            with self.subTest(name):
+                p, out = self.stage_file(new, "--replace-if-box", prev, browser=br)
+                self.assertEqual((out["exit"], out["staged"]), (2, False), out)
+                self.assertIn("bodyHash", out["error"])
+        self.assertEqual(br.calls, [])
 
 
 if __name__ == "__main__":

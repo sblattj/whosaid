@@ -11,11 +11,20 @@ hit-tests the point first). Ported from the proven teams-draft stage.ts.
 Usage (the contract in lib/drafts.py):
   drafts_stager.py --chat NAME --md FILE [--attach PAGE ...] [--mention NAME ...]
                    [--replace --only-these-attachments] [--new-chat] [--tab ID]
-                   [--cdp-port N] [--bypass-outbox]
+                   [--cdp-port N] [--bypass-outbox] [--app-only]
+                   [--replace-if-box-md FILE [--replace-if-box-mention NAME ...] [--replace-if-box-attach FILE ...]]
 Port: --cdp-port N, else $WHOSAID_CDP_PORT, else the Teams desktop app's port ($WHOSAID_TEAMS_CDP_PORT,
 default 9333) when it answers as Edg/ (app mode: picks the chat window, never opens a tab) and holds the --tab
 if one is given (Q1109: a --tab the app doesn't list is the browser's), else 9222 (browser mode). Refuses (exit 2) unless $TEAMS_OUTBOX_LOCK
 names an existing path (`drafts stage` sets it), unless --bypass-outbox.
+--app-only (#302): the port must be the Teams desktop app (every fallback to 9222 above, an explicit port
+that is not the app, and a --tab the app doesn't list are exit 1 reason no_app); nothing is touched.
+--replace-if-box-md FILE (#302; implies --replace, not with --edit-sent): the earlier stage's body. Right before
+clearing, a non-empty compose box is read (op compose_state) and compared with FILE as the sender compares a
+box with its draft (text, links, mentions and markup; chips need not match; --replace-if-box-mention names the
+earlier mentions, --replace-if-box-attach its attachment files). Equal: cleared and staged. Different, or the
+read fails: exit 1 reason box_not_ours, nothing cleared, and the message gives only counts and short hashes,
+never the box text. An empty box just stages. --replace together with it stays conditional.
 --only-these-attachments (needs --replace, else exit 2): after clearing the text, every attachment chip
 already in the COMPOSE ROOT is removed (its remove control, a real click, hit-tested to be inside the
 root; at most chips+1 clicks, each must lower the count) and 0 must remain (else exit 1) before the
@@ -92,7 +101,10 @@ compose box". Nothing else is ever pressed by this step.
 MENTIONS NEVER PICK AN "ADD SOMEONE" ROW: a --mention NAME that reads like "Add someone to the chat" is exit 2.
 
 Output: the last stdout line is {"sent": false, "chat": <title>, "chars": n, "links": n,
-"attachments": n, "mentions": n, "previews_removed": n}. Errors go to stderr, exit 1; usage errors exit 2.
+"attachments": n, "mentions": n, "previews_removed": n, "surface": "app"|"browser", "target": <targetId of the
+page staged into>}. Errors go to stderr, exit 1; usage errors exit 2. A refusal the caller acts on also prints a
+last stdout line {"sent": false, "reason": R}, R one of no_app (--app-only and no app), box_not_empty (a full
+box without --replace) and box_not_ours (--replace-if-box-md and a box that is not the earlier stage).
 Runtime dep: websockets (`uv run --with websockets`). Poll intervals scale by
 $WHOSAID_STAGER_TIME_SCALE (float, default 1; tests use a small one).
 
@@ -111,6 +123,8 @@ so it stays valid JSON). A fake dispatches on NAME. Ops and their return values:
   editor_ready {}                 bool, the compose box exists
   compose_len  {}                 int, trimmed innerText length of the compose box, U+200B/200C/200D/2060/FEFF dropped
   editor_focus {}                 null
+  compose_state args {attachmentCounts} the compose box as `drafts send` reads it ({text, links, mentions, markup,
+                                  colors, unexpected}); only with --replace-if-box-md and a non-empty box (#302)
   visibility   {}                 document.visibilityState: a "hidden" tab is activated before the rail
                                   click (#174), then the user's front app is put back
                                   (WHOSAID_STAGER_RESTORE_FRONT=0 turns that off)
@@ -174,6 +188,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import html as htmllib
 import json
 import os
@@ -183,6 +198,7 @@ import sys
 import time
 import urllib.parse
 import urllib.request
+from collections import Counter
 from html.parser import HTMLParser
 
 # Anchored to the URL's host: a Teams URL inside another page's path or query must not match.
@@ -264,9 +280,13 @@ MENTION_SEL = '[itemtype*="Mention" i],[data-itemtype="mention"],span.mention,[d
 
 
 class StagerError(Exception):
-    def __init__(self, msg: str, code: int = 1):
+    """reason: a stable machine-readable tag (#302) for a refusal a caller acts on (no_app, box_not_empty,
+    box_not_ours); main() prints it as the last stdout line {"sent": false, "reason": ...}."""
+
+    def __init__(self, msg: str, code: int = 1, reason: str | None = None):
         super().__init__(msg)
         self.code = code
+        self.reason = reason
 
 
 EMPTIED = "compose box emptied mid-stage; check the chat, it may have been sent"
@@ -2059,6 +2079,525 @@ def strip_mention_literals(md: str, names: list[str]) -> str:
     return "\n".join(out)
 
 
+# ---- the compose box, read-only (#302) ---------------------------------------------------------------
+# How a compose box is read (op compose_state) and compared with what a stage puts there. `drafts send` checks
+# a box with these before its one press, and --replace-if-box-md before clearing. They live here so the stager
+# never imports the sender, the one module that can press Send.
+
+MARKUP_TAGS = {"b": "strong", "strong": "strong", "i": "em", "em": "em", "code": "code", "pre": "pre",
+               "ul": "ul", "ol": "ol", "li": "li", **{f"h{n}": f"h{n}" for n in range(1, 7)}}
+JS_COMPOSE_STATE = (
+    _FOOTER_JS + f"const e=ED();if(!e)return null;const ms={json.dumps(MENTION_SEL)}, tags={json.dumps(MARKUP_TAGS)};"
+    + f"const chips={json.dumps(CHIP_SEL)}, controls={json.dumps(ATTACH_SEL + ',' + SEND_GUARD)};"
+    + f"const remove={json.dumps(CHIP_REMOVE_SEL)}, sendSel={json.dumps(SEND_GUARD)};"
+    + JS_PALETTE
+    + r"""
+    const nodes=[...e.querySelectorAll('*')], ments=nodes.filter(n=>n.matches(ms));
+    const neutral=new Set(['p','div','span','br','a']), markup=[], unexpected=[];
+    // A picked @mention as Teams' compose editor holds it (#287, read-only probe of a live compose box, 2026-12):
+    // <readonly class="skipProofing" itemtype="http://schema.skype.com/Mention" spellcheck="false"> holding one
+    // <mention aria-label mri type> per word of the name, each plain text. Only that shape: any other attribute,
+    // class, style, element or text in either refuses as before. Its name is its words joined by a space.
+    const mentionType='http://schema.skype.com/Mention';
+    const hasOnly=(n,names)=>[...n.attributes].every(a=>names.includes(a.name));
+    const invisibleText=c=>c.nodeType===Node.TEXT_NODE && !c.textContent.replace(/[\s​⁠﻿]/g,'');
+    const pillWord=m=>m.localName==='mention' && m.namespaceURI==='http://www.w3.org/1999/xhtml' &&
+      hasOnly(m,['aria-label','mri','type']) && m.children.length===0 && !m.shadowRoot &&
+      [...m.childNodes].every(c=>c.nodeType===Node.TEXT_NODE) && !!m.textContent.replace(/[\s\u200b\u2060\ufeff]/g,'');
+    const teamsMention=r=>r.localName==='readonly' && r.namespaceURI==='http://www.w3.org/1999/xhtml' &&
+      hasOnly(r,['class','itemtype','spellcheck']) && r.getAttribute('itemtype')===mentionType &&
+      [...r.classList].every(name=>name==='skipProofing') && [null,'false'].includes(r.getAttribute('spellcheck')) &&
+      !r.shadowRoot && !(r.parentElement && r.parentElement.closest(ms)) && r.children.length>0 &&
+      [...r.childNodes].every(c=>invisibleText(c) || (c.nodeType===Node.ELEMENT_NODE && pillWord(c)));
+    const teamsPill=n=>n.localName==='mention' && !!n.parentElement && teamsMention(n.parentElement) && pillWord(n);
+    const mentionText=n=>teamsMention(n) ? [...n.children].map(m=>m.textContent).join(' ') : n.innerText;
+    // The editor's own classes, each only on its tag. CKEditor's ck-link_selected and ck-code_selected mark the link
+    // or inline code holding the caret (a draft that ends in one is staged that way); Teams desktop puts
+    // skipProofing on every inline code span (read from a live compose box, 2026-12). Code gets them only outside
+    // a code block.
+    const editorClasses={span:['ck-list-bogus-paragraph'],a:['ck-link_selected'],p:['ck-placeholder'],
+      code:['ck-code_selected','skipProofing']};
+    const editorClass=(n,name)=>Object.hasOwn(editorClasses,n.localName) && editorClasses[n.localName].includes(name) &&
+      !(n.localName==='code' && n.closest('pre'));
+    const htmlNamespace='http://www.w3.org/1999/xhtml', svgNamespace='http://www.w3.org/2000/svg';
+    const footer=FOOT();
+    const fields=['textbox','searchbox','combobox','listbox','checkbox','radio','slider','spinbutton','switch'];
+    const payload='[contenteditable],' +
+      fields.map(role=>`[role~="${role}" i]`).join(',') + ',' +
+      // "discard-draft" (the formatting toolbar's Discard button, live 2026-12) holds "card" but is no card
+      '[data-tid*="subject" i],[data-tid*="card" i]:not(button[data-tid$="MessageCommands-discard-draft"]),' +
+      '[data-tid*="reply" i]';
+    const button='button,[role~="button" i]';
+    const normalizeLabel=text=>text.trim().replace(/\s+/g,' ').toLowerCase();
+    const labels=n=>[n.getAttribute('aria-label'),n.title,n.textContent].map(
+      label=>normalizeLabel(label||''));
+    const formatLabel='remove formatting';
+    const iconLabels=new Set(['emoji','bold','italic','underline','strikethrough','clear all formatting',
+      'font color','highlight','bulleted list','numbered list','insert link','blockquote','code block']);
+    const formatting=n=>n.matches(button) &&
+      labels(n).find(label=>label)===formatLabel &&
+      !labels(n).slice(0,2).some(label=>/^remove\b/.test(label) && label!==formatLabel) &&
+      !/remove(?![\s_-]*formatting)/i.test(n.getAttribute('data-tid')||'');
+    // The formatting toolbar's own RemoveFormat and RemoveColumnRow buttons (live 2026-12: unlabeled, hidden) clear
+    // formatting or a table row; they are not a chip's remove control. Their content is still checked as an icon.
+    const toolbarRemove=n=>n.matches('button[data-tid$="MessageCommands-RemoveFormat"],' +
+      'button[data-tid$="MessageCommands-RemoveColumnRow"]') && !!n.closest('[data-tid="simplified-formatting-toolbar"]');
+    const removes=n=>!formatting(n) && !toolbarRemove(n) &&
+      (n.matches(remove) || (n.matches(button) && labels(n).some(label=>/^remove\b/.test(label))));
+    const generatedText = (n,pseudo,icons) => {
+      const content=(getComputedStyle(n,pseudo).content||'').trim();
+      if (!content || content==='none' || content==='normal') return false;
+      // Chromium can serialize a quoted string with a separate accessibility label after a slash.
+      const quoted=content.match(/^(['"])(.*?)\1(?:\s*\/\s*(['"]).*?\3)?$/s);
+      if (!quoted) return true;
+      const text=quoted[2].replace(/[\s\p{Cf}]/gu,'');
+      // Private-use glyphs can serve as icons in controls. Other generated text is still content.
+      return !!text && !(icons && /^\p{Co}+$/u.test(text));
+    };
+    const pictured = n => /\b(?:url|image-set)\s*\(/i.test(getComputedStyle(n).backgroundImage||'');
+    const extraBesidesPicture = (n,icons=false,buttonSvg=false) =>
+      !!n.shadowRoot || n.matches(payload) || removes(n) || (!buttonSvg && n.matches('[role~="img" i]')) ||
+      ['::before','::after'].some(pseudo=>generatedText(n,pseudo,icons));
+    const extra = (n,icons=false,buttonSvg=false) => extraBesidesPicture(n,icons,buttonSvg) || pictured(n);
+    const blank = n => n.nodeType === Node.COMMENT_NODE ||
+      (n.nodeType === Node.TEXT_NODE && !n.textContent.trim());
+    // A selection can be present before its chip appears. Count it across all controls.
+    const attachmentCounts=new Map(A.attachmentCounts);
+    const allowedFileInput = n => {
+      if (!n.matches('input[type="file" i]')) return false;
+      const css=getComputedStyle(n);
+      // 1px, but a zoomed window computes it fractional (0.992647px at devicePixelRatio 1.7, Q1169, as #297): within
+      // 0.1px of 1px (0.9px to 1.1px) passes, a visible size never does. The clip's 1px edges get the same tolerance;
+      // its top and left stay exactly 0.
+      const onePx=v=>/^\d*\.?\d+px$/.test(v) && parseFloat(v)>=0.9 && parseFloat(v)<=1.1;
+      const zero=v=>/^0(?:px)?$/.test(v);
+      const rect=/^rect\(([^,()]+),\s*([^,()]+),\s*([^,()]+),\s*([^,()]+)\)$/.exec(css.clip);
+      const clipped=['absolute','fixed'].includes(css.position) && onePx(css.width) && onePx(css.height) &&
+        !!rect && zero(rect[1]) && (zero(rect[2]) || onePx(rect[2])) && (zero(rect[3]) || onePx(rect[3])) &&
+        zero(rect[4]);
+      if (!(css.opacity==='0' || clipped || ['hidden','collapse'].includes(css.visibility) || hiddenByDisplay(n))) {
+        return false;
+      }
+      for (const file of n.files || []) {
+        const count=attachmentCounts.get(file.name);
+        if (!count) return false;
+        attachmentCounts.set(file.name,count-1);
+      }
+      return true;
+    };
+    function hiddenByDisplay(n) {
+      for (let node=n; node; node=node.parentElement) {
+        if (getComputedStyle(node).display==='none') return true;
+      }
+      return false;
+    }
+    const unexpectedChild = (n, inspect) => {
+      for (const child of n.childNodes) {
+        const offender=inspect(child);
+        if (offender) return offender;
+      }
+      return null;
+    };
+    // A button's icon as Teams draws it (live, 2026-12): a text-free span role=img that holds only svg elements.
+    const iconImage = n => n.matches('span[role~="img" i]') && textFree(n) && n.children.length>0 &&
+      [...n.childNodes].every(c => blank(c) || (c.namespaceURI===svgNamespace && c.localName==='svg'));
+    const buttonContent = (n,labeled,icons,formatText) => {
+      if (n.nodeType===Node.COMMENT_NODE) return null;
+      if (n.nodeType===Node.TEXT_NODE) {
+        const parent=n.parentElement;
+        if (parent.matches('svg title,svg desc')) {
+          return formatText && !blank(n) && normalizeLabel(n.textContent)!==formatLabel ? parent : null;
+        }
+        if (icons && parent.matches('span') && /^\p{Co}+$/u.test(n.textContent.trim())) return null;
+        if (formatText) formatText.push(n.textContent);
+        return labeled || blank(n) ? null : parent;
+      }
+      if (n.nodeType!==Node.ELEMENT_NODE) return n.parentElement;
+      if (n.namespaceURI!==htmlNamespace && n.namespaceURI!==svgNamespace) return n;
+      if (extra(n,icons,n.matches('svg') || iconImage(n))) return n;
+      if (n.matches('input,select,textarea')) return labeled && !formatText && allowedFileInput(n) ? null : n;
+      if (n.matches('img,image,iframe,frame,canvas,video,audio,embed,object,svg text,foreignObject,' +
+          'script,style,template,a[href]') || n.localName.toLowerCase()==='feimage') return n;
+      // Teams wraps a button's icon in a plain div; text in it still refuses below, as in a span.
+      if (!labeled && !n.matches('span,div,svg,svg *')) return n;
+      return unexpectedChild(n,child=>buttonContent(child,labeled,icons,formatText));
+    };
+    // Teams chrome around the editor that is never sent (seen on a live compose footer): the bottom toolbar's
+    // hint text ("Shift+Enter starts a new line."), the gutter's avatar picture, and the editor's own helpers
+    // beside it in the viewport (an empty card, a spelling layer, a <style>, a hidden screen-reader region).
+    // Each is allowed only in that exact place and shape; anything else there still refuses.
+    const BOTTOM='[data-tid="simplified-compose-bottom-toolbar"]', GUTTER='[data-tid="chat-pane-gutter-box"]';
+    const VIEWPORT='[data-tid="compose-editor-viewport"]', HINT_PARENT='[data-tid="chat-pane-compose-message-footer"]';
+    const helperTag=/^editor-(?:critique-card|undo-card|aria-handler|squiggler-[0-9a-f-]+)$/;
+    const textFree = n => !n.textContent.trim();
+    const plainBox = n => n.nodeType===Node.ELEMENT_NODE && n.namespaceURI===htmlNamespace &&
+      n.matches('div,span') && !extraBesidesPicture(n);
+    // A helper's own subtree (and its open shadow root, if any): text-free plain boxes only, no picture.
+    const quietTree = root => [...root.querySelectorAll('*')].every(d =>
+      (d.matches('style,slot') && !d.closest('svg')) || (plainBox(d) && !pictured(d))) && textFree(root);
+    const editorHelper = n => {
+      if (!helperTag.test(n.localName) || !n.parentElement || !n.parentElement.matches(VIEWPORT) ||
+          !e.parentElement || e.parentElement!==n.parentElement || n.matches(payload) || removes(n) ||
+          n.matches('[role~="img" i]') || pictured(n)) return false;
+      if (n.shadowRoot && !quietTree(n.shadowRoot)) return false;
+      if (n.localName==='editor-aria-handler') {
+        // Its live regions hold announcement text (never sent): plain boxes with text only, nothing nested.
+        return [...n.childNodes].every(c => blank(c) ||
+          (plainBox(c) && !pictured(c) && !c.shadowRoot && c.children.length===0));
+      }
+      return quietTree(n);
+    };
+    const viewportStyle = n => n.matches('div') && n.parentElement && n.parentElement.matches(VIEWPORT) &&
+      n.parentElement===e.parentElement && !extra(n) && n.children.length>0 &&
+      [...n.childNodes].every(c => blank(c) || (c.nodeType===Node.ELEMENT_NODE && c.localName==='style'));
+    const gutterPicture = n => n.closest(GUTTER) && plainBox(n) && pictured(n) && textFree(n) &&
+      [...n.querySelectorAll('*')].every(plainBox);
+    const childless = n => plainBox(n) && !pictured(n) && n.children.length===0;
+    const sendLabel = n => childless(n) && !!n.parentElement &&
+      [...n.parentElement.children].some(s => s!==n && s.matches(sendSel));
+    // The keyboard hint after the compose column (live, 2026-12): a direct child box of the compose footer whose only
+    // child box holds text-only plain boxes and at most one text-only button (not a control), nothing else.
+    const hintBlock = n => {
+      const box=n.children[0];
+      if (!n.parentElement || !n.parentElement.matches(HINT_PARENT) || n.contains(e) || n.matches(payload) ||
+          !n.matches('div') || !plainBox(n) || pictured(n) || n.children.length!==1 ||
+          ![...n.childNodes].every(c => c===box || blank(c)) ||
+          !box.matches('div') || !plainBox(box) || pictured(box) || box.matches(payload)) return false;
+      const kids=[...box.children], buttons=kids.filter(k => k.matches(button));
+      return kids.length>0 && buttons.length<=1 &&
+        buttons.every(b => b.localName==='button' && b.children.length===0 && !b.matches(controls) && !extra(b)) &&
+        [...box.childNodes].every(c => blank(c) || (c.nodeType===Node.ELEMENT_NODE && kids.includes(c))) &&
+        kids.every(k => buttons.includes(k) || childless(k));
+    };
+    // The Teams desktop app's notice box (probed 2026-12, #278): the compose footer's child right after the gutter and
+    // right before the box holding the editor. It always opens with a notice: a box (no role, or role=alert) > a box
+    // > a text box, plain text plus at most one text-only role=button span. With a draft a group follows it: a
+    // role=group box > one plain button > one text-only span. Only those two, in that order, are let through here;
+    // the rest of the box (its dismiss icon button, anything else) goes through the usual checks.
+    const untagged = n => n.nodeType===Node.ELEMENT_NODE && plainBox(n) && !pictured(n) && !n.shadowRoot &&
+      !n.hasAttribute('data-tid') && !n.matches(controls);
+    const textOnly = n => untagged(n) && n.children.length===0 && !textFree(n);
+    const onlyChild = n => {
+      const kids=[...n.childNodes].filter(c => !blank(c));
+      return kids.length===1 && kids[0].nodeType===Node.ELEMENT_NODE ? kids[0] : null;
+    };
+    const noticeBox = n => n.matches('div') && untagged(n) && n.parentElement && n.parentElement.matches(HINT_PARENT) &&
+      !n.contains(e) && !!n.previousElementSibling && n.previousElementSibling.matches(GUTTER) &&
+      !!n.nextElementSibling && n.nextElementSibling.contains(e);
+    const noticeText = n => n.matches('div') && untagged(n) && !textFree(n) &&
+      [...n.childNodes].filter(c => c.nodeType===Node.ELEMENT_NODE).every((c,i) => i===0 &&
+        c.matches('span[role="button"]') && textOnly(c));
+    const notice = n => {
+      const role=n.getAttribute('role');
+      const inner=n.matches('div') && untagged(n) && (role===null || role==='alert') && onlyChild(n);
+      const text=inner && inner.matches('div') && untagged(inner) && !inner.hasAttribute('role') && onlyChild(inner);
+      return !!text && noticeText(text) && !text.hasAttribute('role');
+    };
+    const noticeGroup = n => {
+      const b=n.matches('div[role="group"]') && untagged(n) && onlyChild(n);
+      const s=b && b.localName==='button' && !b.hasAttribute('role') && !extra(b) && !b.matches(controls) &&
+        !b.hasAttribute('data-tid') && onlyChild(b);
+      return !!s && s.localName==='span' && !s.hasAttribute('role') && textOnly(s);
+    };
+    const noticeItem = n => {
+      if (n.nodeType===Node.ELEMENT_NODE && n.parentElement) {
+        const box=n.parentElement;
+        if (n===box.firstElementChild && notice(n)) return null;
+        if (n.previousElementSibling===box.firstElementChild && notice(box.firstElementChild) && noticeGroup(n)) {
+          return null;
+        }
+      }
+      return outside(n);
+    };
+    // A focus dummy from Fluent's focus library, Tabster (#287): it builds an empty <i> with tabindex, role=none,
+    // data-tabster-dummy, aria-hidden=true and a 1px, near-transparent inline style (microsoft/tabster
+    // src/DummyInput.ts), and moves it next to the focused region, so with a page attached one lands in the gutter.
+    // Only that exact shape, empty and outside the editor, is chrome; any other attribute, a class, a child, text,
+    // a picture or generated content still refuses.
+    const dummyAttrs=new Set(['tabindex','role','data-tabster-dummy','aria-hidden','style']);
+    const tabsterDummy = n => {
+      if (n.localName!=='i' || n.namespaceURI!==htmlNamespace || n.childNodes.length>0 || !!n.shadowRoot ||
+          [...n.attributes].some(a=>!dummyAttrs.has(a.name)) || !n.hasAttribute('data-tabster-dummy') ||
+          n.getAttribute('role')!=='none' || n.getAttribute('aria-hidden')!=='true' ||
+          !/^-?[01]$/.test(n.getAttribute('tabindex')||'') || extra(n)) return false;
+      // 1px inline, but a zoomed window computes it fractional (0.992647px at devicePixelRatio 1.7, #297): within
+      // 0.1px of 1px (0.9px to 1.1px) passes, a visible size never does.
+      const css=getComputedStyle(n), opacity=parseFloat(css.opacity);
+      const onePx=v=>/^\d*\.?\d+px$/.test(v) && parseFloat(v)>=0.9 && parseFloat(v)<=1.1;
+      return opacity>=0 && opacity<=0.01 && onePx(css.width) && onePx(css.height);
+    };
+    // Teams' suggested replies (#297): a role=toolbar box with data-tid smart-replies-renderer, in the gutter. A
+    // suggestion goes out only when pressed: the sender presses Send alone, and a pressed suggestion's text lands in
+    // the editor, where the text check compares it with the draft. Inside the toolbar only Tabster dummies, plain
+    // wrapper boxes and suggestion buttons holding text-only plain boxes pass; a link, picture, field, card, chip,
+    // loose text or any other element still refuses.
+    const smartReplies = n => n.matches('div[data-tid="smart-replies-renderer"][role="toolbar"]') &&
+      !!n.parentElement && !!n.parentElement.closest(GUTTER) && !n.contains(e) && !n.matches(chips) && !extra(n);
+    const suggestion = n => n.matches(button) && !n.matches('a,input,'+controls+','+chips) && !extra(n) &&
+      !!n.textContent.trim() && [...n.querySelectorAll('*')].every(d => plainBox(d) && !pictured(d) &&
+        !d.shadowRoot && !d.matches(button+','+chips) && !d.hasAttribute('data-tid') && !d.hasAttribute('role'));
+    const smartItem = n => {
+      if (blank(n)) return null;
+      if (n.nodeType !== Node.ELEMENT_NODE) return n.parentElement;
+      if (n.namespaceURI!==htmlNamespace) return n;
+      if (tabsterDummy(n) || suggestion(n)) return null;
+      if (n.matches('div,span') && untagged(n) && !n.hasAttribute('role')) return unexpectedChild(n,smartItem);
+      return n;
+    };
+    // Inspect layout containers even beside the compose root. A toolbar can also hold draft content.
+    const outside = n => {
+      if (n === e || blank(n)) return null;
+      if (n.nodeType === Node.TEXT_NODE) {
+        const parent=n.parentElement;
+        // hint text in the bottom toolbar: plain text in a plain box, never in a control
+        if (parent && parent.closest(BOTTOM) && plainBox(parent) && !pictured(parent)) return null;
+        // a text label beside the send button (the collapsed compose has no bottom toolbar)
+        return parent && sendLabel(parent) ? null : parent;
+      }
+      if (n.nodeType !== Node.ELEMENT_NODE) return n.parentElement;
+      if (n.namespaceURI!==htmlNamespace) return n;
+      if (tabsterDummy(n)) return null;
+      if (smartReplies(n)) return unexpectedChild(n,smartItem);
+      if (editorHelper(n) || viewportStyle(n)) return null;
+      if (gutterPicture(n) || hintBlock(n)) return null;
+      if (noticeBox(n)) return unexpectedChild(n,noticeItem);
+      // Chip IDs may include the filename. A standalone attachment control is not a chip.
+      if (n.matches(chips) && !n.matches(button+',input,a')) return null;
+      if (n.matches(button)) {
+        const formatText=formatting(n) ? [] : null;
+        const labeled=n.matches(controls) || formatText!==null;
+        const names=labels(n);
+        const icons=labeled || names.includes('emoji') || iconLabels.has(names.find(label=>label));
+        if (extra(n,icons)) return n;
+        const offender=unexpectedChild(n,child=>buttonContent(child,labeled,icons,formatText));
+        const text=formatText && normalizeLabel(formatText.join(''));
+        return offender || (text && text!==formatLabel ? n : null);
+      }
+      if (extra(n)) return n;
+      if (n.matches('div,span,section,form')) {
+        return unexpectedChild(n,outside);
+      }
+      return n;
+    };
+    const offender=footer && (extra(footer) ? footer : unexpectedChild(footer,outside));
+    const outsideContent=!footer || !!offender;
+    if(!footer){
+      unexpected.push('content outside the editor (footer unavailable)');
+    }else if(offender){
+      // Never echo arbitrary attribute values or custom element names into the refusal.
+      const outsideTags=new Set(['a','audio','button','canvas','circle','defs','desc','div','embed',
+        'feImage','fieldset','filter','foreignObject','form','frame','g','i','iframe','image','img',
+        'input','label','line','math','object','option','p','path','rect','script','section','select',
+        'span','style','svg','symbol','template','text','textarea','title','use','video']);
+      const tag=outsideTags.has(offender.localName) ? offender.localName : 'element';
+      const roles=new Set([...fields,'alert','article','button','dialog','document','form','group',
+        'heading','img','link','list','listitem','menu','menuitem','none','note','option','presentation',
+        'region','status','tab','table','tabpanel','toolbar','tooltip']);
+      const role=(offender.getAttribute('role')||'').toLowerCase().split(/\s+/).find(r=>roles.has(r));
+      // where it sits, from a fixed list of Teams' own compose regions (never the page's own values)
+      const regions=['compose-editor-viewport','simplified-formatting-toolbar','simplified-compose-bottom-toolbar',
+        'chat-pane-gutter-box','chat-pane-compose-message-footer','message-pane-footer'];
+      const where=regions.find(t=>offender.closest('[data-tid="'+t+'"]'));
+      unexpected.push('content outside the editor (tag '+tag+', role '+(role||'none')+
+        (where ? ', in '+where : '')+')');
+    }
+    for(const n of [e,...nodes]){
+      const tag=n.localName, style=getComputedStyle(n), mention=n.closest(ms);
+      const pspan=n===e?null:paletteSpan(n,ms);
+      if((style.textDecorationLine+' '+style.textDecoration).includes('line-through')){
+        unexpected.push('strikethrough');
+      }
+      const inline=(n.getAttribute('style')||'').trim();
+      // Teams sets overflow:hidden on the editor itself; that one style, on that element, is chrome.
+      if(inline && !pspan && !(n===e && inline.toLowerCase().replace(/\s+/g,'').replace(/;$/,'')==='overflow:hidden')){
+        unexpected.push('styled '+tag);
+      }
+      if(n===e)continue;
+      const codeLanguage=tag==='code' && n.parentElement.localName==='pre' &&
+        n.classList.length===1 && /^language-.+$/.test(n.classList[0]);
+      if(!codeLanguage && !pspan && !teamsMention(n) &&
+         [...n.classList].some(name=>!editorClass(n,name) && !(n===mention && name==='mention'))){
+        unexpected.push('class on '+tag);
+      }
+      if(!mention && !pspan && neutral.has(tag) && tag!=='a'){
+        const parentStyle=getComputedStyle(n.parentElement);
+        if(['fontWeight','fontStyle','color'].some(
+            key=>style[key] && parentStyle[key] && style[key]!==parentStyle[key])){
+          unexpected.push('styled '+tag);
+        }
+      }
+      if(!neutral.has(tag)&&!Object.hasOwn(tags,tag)&&!teamsMention(n)&&!teamsPill(n)){
+        unexpected.push(tag);
+      }else if(Object.hasOwn(tags,tag)&&!n.closest(ms)){
+        markup.push([tags[tag],n.textContent]);
+      }
+      if(n.hidden||style.display==='none'||style.visibility==='hidden'||
+         (n.getAttribute('contenteditable')==='false'&&!n.closest(ms))){
+        unexpected.push('hidden or embedded '+tag);
+      }
+    }
+    const leftover=outsideContent || ments.length>0 || nodes.some(n=>n.matches('a[href]') ||
+      (!neutral.has(n.localName) && !Object.hasOwn(tags,n.localName)));
+    const colors=colorRuns(e,ms);
+    return {text:e.innerText,rawText:e.textContent,links:nodes.filter(a=>a.matches('a[href]')&&!a.closest(ms))
+      .map(a=>a.getAttribute('href')),mentions:ments.map(mentionText),markup,colors,unexpected,leftover};
+    """)
+
+
+class Retry(str):
+    """A refusal reason a re-stage can clear. A list of reasons is a retry only when every one is."""
+
+
+def _html_text(h: str) -> str:
+    h = re.sub(r"<br\s*/?>|</(?:p|li|h\d|pre)>", "\n", h)
+    return htmllib.unescape(re.sub(r"<[^>]+>", "", h))
+
+
+# characters Teams' compose box carries that render as nothing: nbsp, zero-width space/non-joiner/joiner,
+# word joiner (Teams puts U+2060 before a mention's name) and BOM
+INVISIBLE = "\u00a0\u200b\u200c\u200d\u2060\ufeff"
+
+
+def squash(t: str) -> str:
+    """Whitespace aside: every whitespace character (and nbsp/zero-width/word joiner) removed."""
+    return re.sub(rf"[\s{INVISIBLE}]+", "", t or "")
+
+
+def mention_name(t: str) -> str:
+    """A mention's name as compared: invisible characters gone, whitespace runs one space, no leading @."""
+    return re.sub(r"\s+", " ", re.sub(f"[{INVISIBLE[1:]}]", "", t or "")).strip().lstrip("@").strip()
+
+
+class ComposeMarkup(HTMLParser):
+    """Canonical formatting from the HTML the stager renders, in document order."""
+
+    def __init__(self, html: str):
+        super().__init__()
+        self.stack: list[tuple[str, list]] = []
+        self.elements: list[list] = []
+        self.feed(html)
+        self.close()
+        for element in self.elements:
+            element[1] = squash(element[1])
+
+    def handle_starttag(self, tag, attrs):
+        if tag in MARKUP_TAGS:
+            element = [MARKUP_TAGS[tag], ""]
+            self.stack.append((tag, element))
+            self.elements.append(element)
+
+    def handle_endtag(self, tag):
+        if self.stack and self.stack[-1][0] == tag:
+            self.stack.pop()
+
+    def handle_data(self, data):
+        for _, element in self.stack:
+            element[1] += data
+
+
+def _short_hash(t: str) -> str:
+    return hashlib.sha256(t.encode("utf-8")).hexdigest()[:12]
+
+
+def compare(want: dict, box: dict | None, chips: list[str] | None) -> list[str]:
+    """Differences between the staged draft and the compose box; [] means identical."""
+    if not box:
+        return [Retry("no compose box found")]
+    why = []
+    # Formatting that differs only because the text changed (the box was cleared or typed in) is the page's,
+    # so a re-stage can clear it; with the same text it is how the box renders the draft, every time (#291).
+    page = Retry if squash(box.get("text")) != squash(want["text"]) else str
+    if box.get("unexpected"):
+        why.append("the compose box contains unexpected elements or formatting: " + ", ".join(box["unexpected"]))
+    if [[tag, squash(text)] for tag, text in box["markup"]] != want["markup"]:
+        why.append(page("the compose box formatting differs from the staged draft"))
+    got_c, want_c = color_runs(box.get("colors")), want.get("colors") or []
+    if got_c != want_c:
+        k = next((j for j in range(min(len(got_c), len(want_c))) if got_c[j] != want_c[j]),
+                 min(len(got_c), len(want_c)))
+        why.append(page(f"text colors differ: staged {len(want_c)} colored run(s), box {len(got_c)}, "
+                        f"first difference at run {k + 1}"))
+    # A refusal reaches logs, an outbox and relays, so it names the mismatch (counts, the first differing
+    # position, short hashes of the whitespace-free text) and never the draft's text, links or mentioned people.
+    if squash(box.get("text")) != squash(want["text"]):
+        a, b = squash(want["text"]), squash(box.get("text"))
+        i = next((k for k in range(min(len(a), len(b))) if a[k] != b[k]), min(len(a), len(b)))
+        why.append(Retry(f"the compose box text differs from the staged draft at character {i} "
+                         f"(staged {len(a)} chars sha256 {_short_hash(a)}, box {len(b)} chars sha256 {_short_hash(b)})"))
+    got_l, want_l = sorted(box.get("links") or []), sorted(want["links"])
+    if got_l != want_l:
+        missing = sum((Counter(want_l) - Counter(got_l)).values())
+        extra = sum((Counter(got_l) - Counter(want_l)).values())
+        why.append(Retry(f"links differ: staged {len(want_l)}, box {len(got_l)} "
+                         f"({missing} staged link(s) not in the box, {extra} box link(s) not staged)"))
+    got_m = [mention_name(x) for x in box.get("mentions") or []]
+    want_m = [mention_name(x) for x in want["mentions"]]
+    if got_m != want_m:
+        k = next((j for j in range(min(len(got_m), len(want_m))) if got_m[j] != want_m[j]),
+                 min(len(got_m), len(want_m)))
+        why.append(Retry(f"mentions differ: staged {len(want_m)}, box {len(got_m)}, "
+                         f"first difference at mention {k + 1}"))
+    if chips is None:
+        if want["pages"]:
+            why.append(Retry("can't find the compose box's attachments"))
+    else:
+        if len(chips) != len(want["pages"]):
+            why.append(Retry(f"attachment chips differ: staged {len(want['pages'])} page(s), "
+                             f"box has {len(chips)} chip(s)"))
+        else:
+            miss = unmatched(want["pages"], chips)
+            if miss:
+                why.append(Retry(f"no chip for {', '.join(os.path.basename(x) for x in miss)}"))
+    return why
+
+
+def compose_want(md: str, mentions: list[str]) -> dict:
+    """What staging md with these picked mentions puts in the compose box, in compare()'s terms: the mentions
+    (in order), then the rendered text, its links, formatting and colors."""
+    plain = strip_mention_literals(md, mentions)
+    h = md_to_html(plain)
+    links = [htmllib.unescape(x) for x in re.findall(r'<a href="([^"]*)"', h)]
+    return {"text": "".join(mentions) + _html_text(h), "links": links, "mentions": list(mentions),
+            "markup": ComposeMarkup(h).elements, "colors": html_color_runs(h)}
+
+
+
+async def box_is_ours(c: CDP, a) -> None:
+    """--replace-if-box-md (#302): the compose box holds text; return only when it is the earlier stage it names
+    (that body as the stager renders it, its --replace-if-box-mention names first), compared the way
+    `drafts send` compares a box with a staged draft (text, links, mentions, markup and colors; attachment chips
+    are not compared). Anything else, a box that can't be read included, raises reason "box_not_ours" before
+    anything is cleared. The message names counts and short hashes only, never the box's text."""
+    n = -1
+    try:
+        with open(a.replace_if_box_md, encoding="utf-8") as fh:
+            prev = fh.read()
+        want = {**compose_want(prev, list(a.replace_if_box_mention)), "pages": []}
+        names = list(Counter(os.path.basename(x) for x in a.replace_if_box_attach).items())
+        box = await c.ev(op("compose_state", JS_COMPOSE_STATE, attachmentCounts=names))
+        if isinstance(box, dict):
+            n = len(squash(box.get("text")))
+        why = compare(want, box, None)
+    except StagerError:
+        raise
+    except Exception as e:  # noqa: BLE001 - fail closed: a box that can't be compared is not ours
+        why = [f"the compose box could not be compared ({type(e).__name__})"]
+    if why:
+        raise StagerError(f"compose box holds {n} chars (whitespace aside) that are not the earlier stage "
+                          "(--replace-if-box): " + "; ".join(_redact_reason(w) for w in why) + "; nothing cleared",
+                          1, reason="box_not_ours")
+    log("replace-if-box: the compose box is the earlier stage; clearing it")
+
+
+def _redact_reason(w: str) -> str:
+    """compare()'s reasons name counts, positions and short hashes, except the 'unexpected elements' one, which
+    lists what the page reports (tags, roles, labels): keep only that it had some, never page text."""
+    w = str(w)
+    if w.startswith("the compose box contains unexpected elements"):
+        return "the compose box contains unexpected elements or formatting"
+    return w
+
+
 async def stage(a) -> dict:
     app = resolve_port(a)
     log(f"port {a.cdp_port}, {'app' if app else 'browser'} mode")
@@ -2153,11 +2692,14 @@ async def stage(a) -> dict:
             else:
                 await check_picked(c, a.chat, picked)
             existing = await c.ev(op("compose_len", JS_LEN))
-            if existing > 0 and not a.replace:
+            if existing > 0 and getattr(a, "replace_if_box_md", None):
+                # #302: clear only our own earlier stage, read in this same run right before the clearing
+                await box_is_ours(c, a)
+            elif existing > 0 and not a.replace:
                 md = getattr(a, "md", None) or ""
                 did = (os.path.basename(os.path.dirname(md)) if os.path.basename(md) == "draft.md" else "") or "<id>"
                 raise StagerError(f"compose box already holds {existing} chars; rerun with "
-                                  f"`whosaid drafts stage {did} --replace` to overwrite")
+                                  f"`whosaid drafts stage {did} --replace` to overwrite", reason="box_not_empty")
             hands_off("Send")  # before the first keystroke in the compose box (#221)
             await clear_compose(c)
             if await c.ev(op("compose_len", JS_LEN)) > 0:
@@ -2228,7 +2770,8 @@ async def stage(a) -> dict:
                 title = await c.ev(op("title", "return document.title")) or title  # "chat": where the text is now
             out = {"sent": False, "chat": title, "chars": fin["len"], "links": fin["links"],
                    "attachments": measured, "mentions": len(a.mention), "focused": bool(a.focus),
-                   "tab": a.tab_state, "previews_removed": previews}
+                   "tab": a.tab_state, "previews_removed": previews,
+                   "surface": "app" if app else "browser", "target": tid}  # #302: where it staged
             if reused:
                 out["existing_chat"] = True  # New message landed in the chat these people already have
             if a.thread_id and known:
@@ -2596,6 +3139,15 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument("--mention", action="append", default=[])
     p.add_argument("--replace", action="store_true")
     p.add_argument("--only-these-attachments", action="store_true")
+    p.add_argument("--app-only", action="store_true",
+                   help="stage only in the Teams desktop app; refuse (exit 1, reason no_app) when it doesn't answer")
+    p.add_argument("--replace-if-box-md", metavar="FILE",
+                   help="replace only when the compose box is empty or holds this earlier stage's body (implies "
+                        "--replace); else exit 1, reason box_not_ours, nothing cleared")
+    p.add_argument("--replace-if-box-mention", metavar="NAME", action="append", default=[],
+                   help="a mention of that earlier stage, in order (repeatable; needs --replace-if-box-md)")
+    p.add_argument("--replace-if-box-attach", metavar="FILE", action="append", default=[],
+                   help="an attachment of that earlier stage: its name may show as a selected file in the box")
     p.add_argument("--new-chat", action="store_true")
     p.add_argument("--group-name", help="start a NEW group chat with this name, even when these people already "
                    "have one (Teams' Add group name)")
@@ -2652,7 +3204,19 @@ def resolve_port(a) -> bool:
     WHOSAID_CDP_PORT) is used as given; it is app mode only when it is the app's port (WHOSAID_TEAMS_CDP_PORT,
     default 9333) and answers as the app (Edg/). --cdp-port 9333 once meant browser mode, so pages weren't copied
     into the app's sandbox and it dropped the chip (#263). Edge itself answers Edg/ too, with the same
-    User-Agent, so any other port stays browser mode."""
+    User-Agent, so any other port stays browser mode.
+    --app-only (#302): every path that would end in browser mode raises StagerError(reason "no_app") instead,
+    before anything connects, so no browser page is ever touched."""
+    app = _resolve_port(a)
+    if not app and getattr(a, "app_only", False):
+        raise StagerError(f"--app-only: the Teams desktop app does not answer as Edg/ on its DevTools port "
+                          f"({os.environ.get('WHOSAID_TEAMS_CDP_PORT') or '9333'}) or does not hold the tab; "
+                          "nothing touched", 1, reason="no_app")
+    return app
+
+
+def _resolve_port(a) -> bool:
+    quiet = getattr(a, "app_only", False)  # --app-only never falls back, so it never says "using the browser port"
     if a.cdp_port is not None:
         try:
             app_port = int(os.environ.get("WHOSAID_TEAMS_CDP_PORT") or "9333")
@@ -2667,11 +3231,15 @@ def resolve_port(a) -> bool:
         tab = getattr(a, "tab", None)
         if tab and tab not in port_target_ids(a.app_port):
             # Q1109: --tab names a tab of another endpoint (the browser): the app's port would say "no tab"
+            if quiet:
+                return False
             print(f"tab {tab} is not in the Teams app on port {a.app_port}; using the browser port", file=sys.stderr)
             a.cdp_port = 9222
             return False
         a.cdp_port = a.app_port
         return True
+    if quiet:
+        return False
     if b is not None:
         print(f"port {a.app_port} is held by {b or 'an unknown program'}, not the Teams app; using the browser port",
               file=sys.stderr)
@@ -2721,6 +3289,22 @@ def check_args(a: argparse.Namespace, env=os.environ) -> None:
             raise StagerError("--group-name needs a name and two or more people in --chat", 2)
         if a.edit_sent:
             raise StagerError("--edit-sent can't be combined with --group-name", 2)
+    if a.replace_if_box_md is not None:
+        if not os.path.isfile(a.replace_if_box_md):
+            raise StagerError(f"--replace-if-box-md file not found: {a.replace_if_box_md}", 2)
+        try:
+            with open(a.replace_if_box_md, encoding="utf-8") as fh:
+                fh.read()
+        except UnicodeDecodeError:
+            raise StagerError(f"--replace-if-box-md file is not valid UTF-8: {a.replace_if_box_md}", 2)
+        if a.edit_sent:
+            raise StagerError("--edit-sent can't be combined with --replace-if-box-md", 2)
+        for m in a.replace_if_box_mention:
+            if not m.strip() or "\n" in m or "\r" in m:
+                raise StagerError("--replace-if-box-mention must be a single-line name", 2)
+        a.replace = True  # it is a guarded --replace
+    elif a.replace_if_box_mention or a.replace_if_box_attach:
+        raise StagerError("--replace-if-box-mention/--replace-if-box-attach need --replace-if-box-md", 2)
     if a.only_these_attachments and not a.replace:
         raise StagerError("--only-these-attachments requires --replace", 2)
 
@@ -2736,7 +3320,7 @@ def main(argv: list[str] | None = None) -> int:
             staged_text = fh.read()
         res = asyncio.run(stage_with_deadline(a))
     except StagerError as e:
-        return fail(str(e), e.code)
+        return fail(str(e), e.code, e.reason)
     except (asyncio.TimeoutError, TimeoutError) as e:
         return fail(f"timed out: {e}")
     except OSError as e:
@@ -2758,12 +3342,16 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-def fail(msg: str, code: int = 1) -> int:
-    """Print the error (and where the log is) to stderr and log it; returns CODE."""
+def fail(msg: str, code: int = 1, reason: str | None = None) -> int:
+    """Print the error (and where the log is) to stderr and log it; returns CODE. A refusal with a reason
+    (#302) also prints {"sent": false, "reason": REASON} as the last stdout line, the stable marker
+    `drafts stage-file` maps (the prose stays on stderr)."""
     log(f"failed (exit {code}) during {STEP[0]}: {msg}")
     print(f"drafts_stager: {msg}", file=sys.stderr)
     if LOG[0]:
         print(f"drafts_stager: log: {LOG[0]}", file=sys.stderr)
+    if reason:
+        print(json.dumps({"sent": False, "reason": reason}), flush=True)
     return code
 
 

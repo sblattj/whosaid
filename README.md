@@ -582,7 +582,11 @@ whosaid drafts html                             # review page of every open draf
   `whosaid drafts stage-file FILE` (JSON `{id, destination, threadId, body_file, attachments, mentions}`;
   stages only) and sends with `whosaid drafts send ID --snapshot --approval-file RECEIPT`, which reads the
   outbox's snapshot receipt, checks the body and attachment hashes again before the press, and never
-  touches `~/.drafts`. `whosaid drafts posted --thread T [--since ISO] [--body-file F [--mention NAME ...]]` checks, read-only
+  touches `~/.drafts`. `stage-file --app-only` stages only into the Teams desktop app (else exit 1,
+  `reason: "no_app"`, nothing touched), and `stage-file --replace-if-box PREV` replaces the compose box only
+  when it still holds the earlier stage `PREV` (else exit 1, `reason: "box_not_ours"`, nothing cleared; a full
+  box without either replace flag is `reason: "box_not_empty"`). A staged result names its `surface` (`app` or
+  `browser`) and `target` page id, which `drafts send --tab` takes (#302). `whosaid drafts posted --thread T [--since ISO] [--body-file F [--mention NAME ...]]` checks, read-only
   from the Teams cache, whether your own post with that body is in the chat (`--mention` for a post
   staged with picker mentions, which the stager types first, #284). The contract and the
   output are in [docs/fleet-snapshot-send.md](docs/fleet-snapshot-send.md). `whosaid drafts arrived --thread T --since ISO --body-file F`
