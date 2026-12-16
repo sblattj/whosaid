@@ -6,6 +6,9 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Fixed
+- `whosaid teams launch` (and `whosaid_teams_launch`) starts the Teams desktop app in the background with `open -g`, so launching it for the drafts stager no longer brings Teams to the front and takes your focus (#298). The stager only needs the DevTools port, not the front window. The SwiftBar menu's unattended SwiftBar relaunch gets `-g` too. Opens that show you something to act on (the System Settings privacy panes, the Shortcuts import, `whosaid app open`, a log or file you clicked) still come to the front on purpose.
+
 ## [1.72.2] - 2026-12-15
 
 ### Fixed

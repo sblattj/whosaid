@@ -4,7 +4,7 @@
     whosaid teams launch [--port N] [--check] [--force] [--wait S]
 
 The new Teams app is a WebView2 (Edge) shell. WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS passed in
-the environment of `open -a` makes it listen for DevTools on 127.0.0.1:N, so the drafts stager
+the environment of `open -g -a` (background, never takes focus) makes it listen for DevTools on 127.0.0.1:N, so the drafts stager
 can drive the real app instead of the Teams web app.
 
 Port: --port, else $WHOSAID_TEAMS_CDP_PORT, else 9333.
@@ -76,7 +76,8 @@ def quit_teams():
 
 def open_teams(port):
     env = f"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port={port}"
-    subprocess.run(["open", "-a", APP_NAME, "--env", env], capture_output=True, timeout=30)
+    # -g: start in the background, so launching Teams for the stager never takes the user's focus (#298)
+    subprocess.run(["open", "-g", "-a", APP_NAME, "--env", env], capture_output=True, timeout=30)
 
 
 def watch_call_state(timeout=10.0):

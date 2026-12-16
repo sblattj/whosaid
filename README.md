@@ -665,13 +665,13 @@ whosaid drafts html                             # review page of every open draf
 - **Staging into the Teams desktop app.** The app is a WebView2 (Edge) host, and it only speaks CDP
   when it is started with a debugging port. `whosaid teams launch [--port N] [--check] [--force]
   [--wait S]` quits Teams and relaunches it with `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=N`
-  (default 9333), and refuses while the mic is open (you may be in a call); `--check` only reports
+  (default 9333) in the background (`open -g`, so it never takes your focus), and refuses while the mic is open (you may be in a call); `--check` only reports
   whether the port answers, `--force` skips the mic check, `--wait S` is how long to wait for the port.
   The same by hand:
 
   ```bash
   osascript -e 'quit app "Microsoft Teams"'
-  open -a "Microsoft Teams" --env WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--remote-debugging-port=9333"
+  open -g -a "Microsoft Teams" --env WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--remote-debugging-port=9333"
   ```
 
   MCP: `whosaid_teams_launch` (params `port`, `check_only`, `force`). Two ports, so the app and your

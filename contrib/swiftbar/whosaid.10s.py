@@ -381,9 +381,9 @@ def perform_action(kind: str, arg: str) -> None:
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     elif kind == "relaunch":
         # a fresh Full Disk Access grant only applies after SwiftBar restarts,
-        # and this plugin hides SwiftBar's own menu, so it must be relaunched
+        # and this plugin hides SwiftBar's own menu, so it must be relaunched (in the background, #298)
         subprocess.run(["killall", "SwiftBar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        subprocess.run(["open", "-a", "SwiftBar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["open", "-g", "-a", "SwiftBar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def action_line(label: str, kind: str, arg: str = "", refresh: bool = False,
