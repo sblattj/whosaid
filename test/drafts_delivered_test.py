@@ -80,6 +80,7 @@ class Base(unittest.TestCase):
         self.stores: list[dict] = []
         self.reads = 0
         self.fakes: list[FakeTeams] = []
+        self.between_polls = None  # a callable the sleep runs: a page that changes between two polls
 
     def tearDown(self):
         for f in self.fakes:
@@ -95,6 +96,8 @@ class Base(unittest.TestCase):
     def tick(self, _seconds):
         """The sleep between polls: Teams writes to the cache meanwhile (a new file changes the fingerprint)."""
         (self.ldb / f"{self.reads + 2:06d}.log").write_text(str(self.reads))
+        if self.between_polls:
+            self.between_polls()
 
     def fake(self, *pages) -> FakeTeams:
         f = FakeTeams(list(pages))
@@ -189,9 +192,29 @@ class Delivered(Base):
         self.assertTrue(r["verified"], r)
 
     def test_a_message_without_an_id_needs_a_person(self):
+        """A match that never gets an id still ends no_id, but only once the wait has run out (#301)."""
         f = self.fake(page(tid=NOTES, own=[(OWN_TEXT, None)], rendered=[T0 - 60_000]))
-        r = self.delivered(raw_store(), ports=[f.port])
+        r = self.delivered(raw_store(), ports=[f.port], wait=2)
         self.assertEqual((r["verified"], r["reason"], r["exit"]), (False, "no_id", 3))
+        self.assertGreaterEqual(r["attempts"], 2, r)  # it kept polling: main stopped at 1
+        f.read_only(self)
+
+    def test_no_id_on_the_first_poll_waits_for_the_id(self):
+        """A message just sent from a Teams page renders before the server gives it an id (#301)."""
+        f = self.fake(page(tid=NOTES, own=[(OWN_TEXT, None)], rendered=[T0 - 60_000]))
+        self.between_polls = lambda: f.pages.__setitem__(0, page(tid=NOTES, own=[(OWN_TEXT, T0 + 7_000)]))
+        r = self.delivered(raw_store(), ports=[f.port])
+        self.assertEqual((r["verified"], r["source"], r["attempts"], r["message_id"], r["exit"]),
+                         (True, "browser", 2, str(T0 + 7_000), 0), r)
+        f.read_only(self)
+
+    def test_an_id_that_vanishes_again_is_not_no_id(self):
+        """no_id is reported only when the LAST poll still saw a match without an id (#301)."""
+        f = self.fake(page(tid=NOTES, own=[(OWN_TEXT, None)], rendered=[T0 - 60_000]))
+        self.between_polls = lambda: f.pages.__setitem__(0, page(tid=NOTES, own=[("something else", T0 + 7_000)]))
+        r = self.delivered(raw_store(), ports=[f.port], wait=2)
+        self.assertEqual((r["verified"], r["reason"]), (False, "not_found"), r)
+        self.assertGreaterEqual(r["attempts"], 2, r)
 
     def test_cannot_tell_with_no_cache_and_no_page(self):
         os.environ["WHOSAID_TEAMS_CACHE"] = str(self.root / "nowhere")

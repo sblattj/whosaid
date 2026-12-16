@@ -24,8 +24,8 @@ Output (the last stdout line, JSON):
   server_time   ISO UTC on the server's clock (its arrival time, else the id it assigned), null unless verified
   source        "app" (desktop cache) or "browser" (rendered page over CDP), null unless verified
   reason        null when verified, else one of: not_found (a source read the chat and the post is not there),
-                several (two or more matching copies), no_id (a match without a message id), mid_mismatch (the
-                match is not --mid), cannot_tell (no cache and no open page could be read), usage
+                several (two or more matching copies), no_id (the last poll still saw a match without a message
+                id: polling goes on through --wait first, #301), mid_mismatch (the match is not --mid), cannot_tell (no cache and no open page could be read), usage
   app, browser  the last `drafts posted` / `drafts arrived` result from each source (browser null when unread)
 
     exit 0  verified
@@ -164,7 +164,10 @@ def delivered(draft_id: str | None = None, thread: str | None = None, since: str
     want_mid = str(x["mid"]) if x["mid"] else None
     max_attempts = 1 + math.ceil(wait / interval)
     start = clock()
-    final = None  # a state no later poll can change: verified, several, no_id, mid_mismatch
+    final = None  # a state no later poll can change: verified, several, mid_mismatch
+    # no_id is not final (#301): a message sent from a Teams page renders before the server gives it an id, so a
+    # match without an id on one poll is the normal state for the first seconds; it is the verdict only when the
+    # last poll still shows it.
     while True:
         out["attempts"] += 1
         read = []  # what each source said this poll
@@ -197,7 +200,7 @@ def delivered(draft_id: str | None = None, thread: str | None = None, since: str
                     out.update(verified=True, message_id=str(mm), server_time=_iso(mm), source="browser")
                     break
                 if bstate != "unread":
-                    if bstate != "not_found":
+                    if bstate not in ("not_found", "no_id"):
                         final = bstate
                     break
         if final or out["attempts"] >= max_attempts or clock() - start >= wait:
@@ -206,7 +209,7 @@ def delivered(draft_id: str | None = None, thread: str | None = None, since: str
     out["waited_seconds"] = round(clock() - start, 1)
     if out["verified"]:
         return {**out, "exit": EXIT_VERIFIED}
-    reason = final or ("not_found" if "not_found" in read else "cannot_tell")
+    reason = final or ("no_id" if "no_id" in read else "not_found" if "not_found" in read else "cannot_tell")
     why = {"not_found": "the chat was read and the post is not there",
            "several": "two or more of your messages since then are this body; check the chat",
            "no_id": "a message of yours reads as this body but carries no message id; check the chat",

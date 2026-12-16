@@ -6,6 +6,9 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Fixed
+- `drafts delivered --wait N` no longer ends with `no_id` on its first poll right after a send pressed in a browser tab (#301). A message sent from a Teams page renders before the server gives it an id, so a match without an id is the normal state for the first seconds; `no_id` is no longer final and polling goes on until `--wait` runs out. The verdict is `no_id` only when the last poll still shows a match without an id; a later poll that sees the id is `verified` (source `browser`). `several` and `mid_mismatch` still stop at once.
+
 ## [1.72.4] - 2026-12-15
 
 ### Fixed

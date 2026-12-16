@@ -240,7 +240,7 @@ Output (the last stdout line):
   else the id it assigned, which is epoch ms), never the client's; `source`: `app` or `browser`. All three
   are null unless verified.
 - `reason`: null when verified, else `not_found` (a source read the chat and the post is not there),
-  `several` (two or more copies), `no_id` (a match with no message id), `mid_mismatch`, `cannot_tell`
+  `several` (two or more copies), `no_id` (the last poll still saw a match with no message id), `mid_mismatch`, `cannot_tell`
   (no cache and no open page could be read) or `usage`.
 - `app` and `browser`: the evidence from each source: the last `posted` result, and the most telling
   `arrived` result across the ports (a match beats an unread port; `browser` is null when the cache
@@ -250,7 +250,7 @@ Output (the last stdout line):
 | exit | means |
 |---|---|
 | 0 | verified |
-| 3 | unconfirmed: `reason` says why (`several`, `no_id` and `mid_mismatch` stop at once; the others wait out `--wait`) |
+| 3 | unconfirmed: `reason` says why (`several` and `mid_mismatch` stop at once; the others, `no_id` included, wait out `--wait`) |
 | 2 | usage: a draft id and `--thread`, neither, a bad thread id, `--since` or body file, an unknown draft |
 
 `--since` is required with `--thread`. With a draft id the thread, body, mentions, `since` and expected
