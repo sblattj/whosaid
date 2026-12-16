@@ -1554,6 +1554,33 @@ class DesktopComposeFooterAgainstFixtureDom(FixtureSendCase):
         finally:
             case.tearDown()
 
+    def test_out_of_office_banner_in_the_notice_box_passes(self):
+        # A group chat's out-of-office banner, reported from 1.67.0 with the #278 refusal word for word. It sits in
+        # the notice box, so it passes since 1.67.1 in every form the box takes: with its action and group, without
+        # its action, without the group, or with neither. The check is structural; the words don't matter to it.
+        banner = "3 or more chat members are out of office and may not respond."
+        text = f"const box={NOTICE};const t=box.querySelector('[role=alert] > div > div');t.firstChild.textContent={json.dumps(banner)};"
+        forms = {
+            "with its action and group": text,
+            "without its action": text + "t.querySelector('[role=button]').remove()",
+            "without the group": text + "box.querySelector('[role=group]').remove()",
+            "text only": text + "t.querySelector('[role=button]').remove();box.querySelector('[role=group]').remove()",
+        }
+        for name, edit in forms.items():
+            with self.subTest(name):
+                case = self.fresh(self.footer)
+                try:
+                    case.edit_fixture(edit)
+                    r = case.send(dry_run=True)
+                    self.assertEqual(r.get("result"), "dry-run", r)
+                    self.assertEqual(case.inputs(), [])
+                finally:
+                    case.tearDown()
+        # The same words in a plain box after the icon button are still content outside the editor, with the error
+        # 1.67.0 gave.
+        r = self.refuses(f"{NOTICE}.insertAdjacentHTML('beforeend','<div>'+{json.dumps(banner)}+'</div>')")
+        self.assertIn("content outside the editor (tag div, role none, in chat-pane-compose-message-footer)", r["error"])
+
 
 # #283: Teams text color. The draft marks palette spans; the stager pastes Teams' canonical palette hex; the
 # compose editor may show the slot in its theme's picker color (light/dark), with recolor classes and CSS
