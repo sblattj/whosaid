@@ -185,8 +185,15 @@ JS_COMPOSE_STATE = (
     const allowedFileInput = n => {
       if (!n.matches('input[type="file" i]')) return false;
       const css=getComputedStyle(n);
-      const clipped=['absolute','fixed'].includes(css.position) && css.width==='1px' && css.height==='1px' &&
-        /^rect\(0(?:px)?,\s*(?:0(?:px)?|1px),\s*(?:0(?:px)?|1px),\s*0(?:px)?\)$/.test(css.clip);
+      // 1px, but a zoomed window computes it fractional (0.992647px at devicePixelRatio 1.7, Q1169, as #297): within
+      // 0.1px of 1px (0.9px to 1.1px) passes, a visible size never does. The clip's 1px edges get the same tolerance;
+      // its top and left stay exactly 0.
+      const onePx=v=>/^\d*\.?\d+px$/.test(v) && parseFloat(v)>=0.9 && parseFloat(v)<=1.1;
+      const zero=v=>/^0(?:px)?$/.test(v);
+      const rect=/^rect\(([^,()]+),\s*([^,()]+),\s*([^,()]+),\s*([^,()]+)\)$/.exec(css.clip);
+      const clipped=['absolute','fixed'].includes(css.position) && onePx(css.width) && onePx(css.height) &&
+        !!rect && zero(rect[1]) && (zero(rect[2]) || onePx(rect[2])) && (zero(rect[3]) || onePx(rect[3])) &&
+        zero(rect[4]);
       if (!(css.opacity==='0' || clipped || ['hidden','collapse'].includes(css.visibility) || hiddenByDisplay(n))) {
         return false;
       }
