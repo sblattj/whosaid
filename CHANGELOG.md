@@ -6,6 +6,8 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.74.1] - 2026-12-16
+
 ### Fixed
 - `whosaid drafts stage --help` (the drafts usage page) and the `lib/drafts.py` usage now list `drafts stage --siblings-apart`, which 1.74.0 added without either (#303).
 
