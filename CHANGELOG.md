@@ -6,6 +6,8 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.75.0] - 2026-12-16
+
 ### Fixed
 - `record --browser` recorded silence on the right channel (call audio) for Teams web calls: Teams plays call audio through a Web Audio graph, not a media element. The recorder now taps the page's remote call mix (a `MediaStreamAudioDestinationNode`; never the mic, echo-canceller or outgoing graphs) when no element carries audio or the right channel stays silent, re-scans for rebuilt graphs, and walks again at once after a reconnect. Audio a page sends only to `AudioContext.destination` never passes through a MediaStream and still cannot be tapped (#304).
 - `record --browser` stopped for good when the tab reloaded or the CDP browser restarted. It re-injects after a reload and reconnects (`--reconnect-seconds`, default 180) to the same tab, else the tab that shows call UI; segments are joined into one file. `live` keeps following while the recorder reconnects.
