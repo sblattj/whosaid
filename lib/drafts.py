@@ -16,7 +16,7 @@ when the user stages them.
     whosaid drafts show ID [--json]
     whosaid drafts stakeholders [WS] --topic T [--topic T2] [--repo DIR --path P ...] [--json]
     whosaid drafts stale-check [WS] [ID] [--json]         new statements since each draft was verified
-    whosaid drafts stage ID|--all [--dry-run] [--tab TARGET] [--ws WS] [--force]
+    whosaid drafts stage ID|--all [--dry-run] [--tab TARGET] [--ws WS] [--force] [--siblings-apart]
     whosaid drafts stage-file FILE [--dry-run] [--replace | --replace-if-box PREV] [--app-only] [--tab TARGET]
     whosaid drafts posted --thread TID [--since ISO] [--body-file F [--mention NAME ...]] [--json]   read-only: your own posts in a thread
     whosaid drafts arrived (ID | --thread TID --since ISO --body-file F [--mention NAME]) [--mid MID] [--json]

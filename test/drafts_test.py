@@ -3639,6 +3639,20 @@ class SiblingsApartTest(DraftsBase):
         self.assertIn(b, drafts.stage([a], dry_run=True)["failed"][0]["why"])
 
 
+    def test_usage_pages_list_siblings_apart(self):
+        """#303: the drafts usage page (`whosaid drafts stage --help`) and the module docstring list every stage
+        flag; v1.74.0 shipped --siblings-apart without either."""
+        import subprocess
+        root = Path(__file__).resolve().parent.parent
+        out = subprocess.run([str(root / "whosaid"), "drafts", "stage", "--help"], capture_output=True, text=True,
+                             timeout=60).stdout
+        stage = [l for l in out.splitlines() if "whosaid drafts stage ID|--all" in l]
+        self.assertEqual(len(stage), 1, out)
+        self.assertIn("[--siblings-apart]", stage[0])
+        doc = [l for l in drafts.__doc__.splitlines() if "whosaid drafts stage ID|--all" in l]
+        self.assertTrue(doc and "[--siblings-apart]" in doc[0], doc)
+
+
 class StagerInfoTabTest(DraftsBase):
     """#303: with --tab, stage reports the endpoint the stager really uses (drafts_stager._resolve_port, Q1109): the
     Teams app only when the app lists that tab, else the browser."""

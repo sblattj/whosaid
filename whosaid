@@ -1062,7 +1062,7 @@ DRAFTS
   whosaid drafts diff ID [--from N --to M] | html [--out PATH] [--all]
   whosaid drafts stakeholders [WS] --topic T [--topic T2] [--repo DIR --path P] [--exclude NAME] [--json]
   whosaid drafts stale-check [WS] [ID] [--json]
-  whosaid drafts stage ID|--all [--queue] [--dry-run] [--replace] [--force] [--tab TARGET] [--ws WS] | stage ID --edit [--allow-newer] [--allow-longer] [--dry-run] | edit-sent ID [--dry-run] [--match-file F] [--allow-longer] [--allow-newer] | mark-sent ID [--ws WS] [--message MID] | mark-sent --check [WS] [--backfill] | drop ID [--reason R]
+  whosaid drafts stage ID|--all [--queue] [--dry-run] [--replace] [--force] [--siblings-apart] [--tab TARGET] [--ws WS] | stage ID --edit [--allow-newer] [--allow-longer] [--dry-run] | edit-sent ID [--dry-run] [--match-file F] [--allow-longer] [--allow-newer] | mark-sent ID [--ws WS] [--message MID] | mark-sent --check [WS] [--backfill] | drop ID [--reason R]
   whosaid drafts audit [ID|--staged-before 48h] [--ws WS] [--json]
   whosaid drafts stage-file FILE [--dry-run] [--replace | --replace-if-box PREV] [--app-only] [--tab TARGET]   stage a draft kept outside this store (docs/fleet-snapshot-send.md); never sends
   whosaid drafts posted --thread TID [--since ISO] [--body-file F [--mention NAME ...]] [--json]   read-only: your own posts in a thread from the Teams cache; with a body, exit 0 one match, 1 none, 3 several
