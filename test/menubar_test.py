@@ -486,6 +486,18 @@ def test_cli() -> None:
     check("whosaid watch menubar install" in src, "watch install suggests the menu bar plugin")
 
 
+def test_relaunch_background(plugin) -> None:
+    # the unattended SwiftBar relaunch starts it in the background (-g), never taking focus (#298)
+    seen = []
+    real = plugin.subprocess.run
+    plugin.subprocess.run = lambda argv, **kw: seen.append(argv)
+    try:
+        plugin.perform_action("relaunch", "")
+    finally:
+        plugin.subprocess.run = real
+    check(["open", "-g", "-a", "SwiftBar"] in seen, f"relaunch opens SwiftBar with -g: {seen}")
+
+
 def main() -> None:
     global TMP, FAKE_BIN
     if not PLUGIN.is_file():
@@ -520,6 +532,7 @@ def main() -> None:
         test_rec_rows(plugin)
         test_latest_meeting(plugin, TMP)
         test_action_tokens(plugin)
+        test_relaunch_background(plugin)
         test_notify_once(plugin, TMP)
         test_fda_url_drift_guard()
         test_cli()

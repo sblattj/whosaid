@@ -210,7 +210,8 @@ class LaunchTest(Base):
             tl.open_teams(9444)
         finally:
             tl.subprocess.run = real_run
-        self.assertEqual(seen[0][:3], ["open", "-a", "Microsoft Teams"])
+        # -g: Teams starts in the background and never takes the user's focus (#298)
+        self.assertEqual(seen[0][:4], ["open", "-g", "-a", "Microsoft Teams"])
         self.assertIn("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9444", seen[0])
 
     def test_running_mic_true_refused(self):
