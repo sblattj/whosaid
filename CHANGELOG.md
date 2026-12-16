@@ -6,6 +6,8 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.74.0] - 2026-12-16
+
 ### Added
 - `drafts stage --siblings-apart` (#303). By default `drafts stage` refuses a draft while any other open draft goes to the same chat ("other open draft(s) to ... fold them into one"). A caller that keeps such drafts apart on purpose and sends each on its own (the fleet outbox, which approves per draft) passes `--siblings-apart`: open siblings no longer refuse, and a result lists them under `"siblings_apart"` (the CLI names them on stderr, so stdout stays `ID: staged in ...`). A sibling already staged in that chat (same thread, or the same label when either thread is unknown) still refuses, since its text holds the compose box.
 
