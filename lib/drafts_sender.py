@@ -72,6 +72,7 @@ import html as htmllib
 import json
 import os
 import re
+import signal
 import sys
 import time
 import unicodedata
@@ -1186,6 +1187,7 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
             try:
                 if not snapshot:
                     drafts.save(m)
+                check_signalled()  # a signal in the sync steps above only recorded itself: stop before the press
             except (OSError, drafts.SendInterrupted) as exc:
                 try:
                     append_log({"event": "aborted", "id": m["id"], "attempt_id": rec["attempt_id"],
@@ -1322,6 +1324,54 @@ def snapshot_inputs(a) -> tuple[dict, dict, dict]:
     return m, want, appr
 
 
+_signalled: list[signal.Signals] = []
+_signal_raised: list[bool] = []
+
+
+def check_signalled() -> None:
+    """Raise the SendInterrupted a signal stands for, once interruptible() has seen one (#300). Raising it here
+    stands in for the task cancel, so the cancel no longer lands on the abort that follows."""
+    if _signalled:
+        _signal_raised.append(True)
+        raise drafts.SendInterrupted(f"Interrupted by {_signalled[0].name}")
+
+
+async def interruptible(coro):
+    """Await coro so SIGTERM and SIGHUP stop the send wherever they land (#300). drafts.send_signal_handlers raises
+    from the signal handler, which runs in whatever frame is current: inside websockets' data_received (a protocol
+    callback) the exception was caught there, so the signal became "browser connection closed" or "sent 1011" or was
+    lost and the send went on. Here the handler raises nothing: it records the signal, which run() checks right
+    before the press, and cancels the task from the loop (unless that check already raised), which then raises the
+    same SendInterrupted. The sender's
+    own handlers are put back afterwards."""
+    loop, task = asyncio.get_running_loop(), asyncio.current_task()
+    sigs = (signal.SIGTERM, signal.SIGHUP)
+    before = {sig: signal.getsignal(sig) for sig in sigs}
+    _signalled.clear()
+    _signal_raised.clear()
+
+    def cancel():
+        if not _signal_raised:
+            task.cancel()
+
+    def on_signal(signum, _frame):
+        if not _signalled:
+            _signalled.append(signal.Signals(signum))
+            loop.call_soon_threadsafe(cancel)
+
+    for sig in sigs:
+        signal.signal(sig, on_signal)
+    try:
+        return await coro
+    except asyncio.CancelledError:
+        if _signalled:
+            raise drafts.SendInterrupted(f"Interrupted by {_signalled[0].name}") from None
+        raise
+    finally:
+        for sig in sigs:
+            signal.signal(sig, before[sig])
+
+
 def send_locked(a, attempt: dict) -> dict:
     if a.snapshot:
         m, want, appr = snapshot_inputs(a)
@@ -1334,7 +1384,7 @@ def send_locked(a, attempt: dict) -> dict:
         want = None
     appr["session"] = os.environ.get("CLAUDE_CODE_SESSION_ID") or None
     try:
-        out = asyncio.run(run(a, m, want if want is not None else expected(m, appr), appr, attempt))
+        out = asyncio.run(interruptible(run(a, m, want if want is not None else expected(m, appr), appr, attempt)))
         if not a.dry_run:
             finish(m, out, appr)
         return out
