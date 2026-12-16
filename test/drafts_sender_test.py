@@ -8,6 +8,7 @@ WebSocket server). The fake keeps compose-box state keyed on /*op:NAME*/ markers
 Input.* call. Tests point WHOSAID_DRAFTS_DIR at a temp dir and all sends target local fake endpoints.
 """
 
+import asyncio
 import hashlib
 import http.server
 import json
@@ -792,6 +793,29 @@ sender.drafts.save = fail_save
         self.assertIn("back up .send-log.jsonl", out["error"])
         self.assertNotIn("check the chat", out["error"])
         fake.no_input(self)
+
+    def test_signal_during_save_aborts_before_press(self):
+        # #300: a real SIGTERM or SIGHUP while the draft saves (sync code inside the loop) stops the send before the
+        # press, records the abort and says nothing was pressed, as a save error does.
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(sig=sig.name):
+                did = self.staged(to=f"Fixture {sig.name}")
+                fake = self.fake()
+                before = len(self.log())
+                with self.fault_in_sender(f"""
+import os, signal
+def signal_save(draft):
+    os.kill(os.getpid(), signal.{sig.name})
+sender.drafts.save = signal_save
+"""):
+                    out = self.send(fake, did, decision=f"D-{sig.name}")
+                self.assertEqual((out["exit"], out["sent"]), (1, False), out)
+                self.assertIn(f"Interrupted by {sig.name}", out["error"])
+                self.assertIn("Nothing was pressed. The attempt was cleared", out["error"])
+                fake.no_input(self)
+                attempt, abort = self.log()[before:]
+                self.assertEqual((attempt["event"], abort["event"]), ("attempt", "aborted"))
+                self.assertEqual(attempt["attempt_id"], abort["attempt_id"])
 
     def test_term_and_hup_emit_json_for_wrapper_and_child(self):
         for direct in (False, True):
@@ -1720,6 +1744,55 @@ class CompareKeepsMessageTextOut(unittest.TestCase):
     def test_identical_box_still_passes(self):
         b = self.box(text=self.want()["text"], links=[self.URL], mentions=[self.NAME])
         self.assertEqual(dsend.compare(self.want(), b, []), [])
+
+
+class SignalInsideALoopCallback(unittest.TestCase):
+    """#300: SIGTERM or SIGHUP during the send must end it as "Interrupted by SIG...", wherever it lands. A Python
+    signal handler that raises runs in whatever frame is current; inside websockets' data_received (an asyncio
+    protocol callback) the exception was caught there, so the signal was lost or became "browser connection
+    closed" / "sent 1011 (internal error)". Here a loop callback delivers the signal and swallows any exception,
+    as that callback does, so the case is the same every run."""
+
+    def interrupted_send(self, sig):
+        async def fake_run(a, m, want, appr, attempt):
+            loop = asyncio.get_running_loop()
+
+            def callback_that_swallows():  # like a protocol callback catching what runs inside it
+                try:
+                    os.kill(os.getpid(), sig)
+                except BaseException:
+                    pass
+
+            loop.call_soon(callback_that_swallows)
+            await asyncio.sleep(2)
+            return {"ok": True, "result": "sent", "sent": True}
+
+        a = type("A", (), {"snapshot": False, "ws": None, "id": "D-1", "dry_run": False})()
+        attempt = {"id": "D-1", "attempt_id": "at-1"}
+        finished = []
+        with patch.object(dsend, "approval_from", return_value={}), \
+                patch.object(dsend, "preflight", return_value=({"id": "D-1"}, [])), \
+                patch.object(dsend, "expected", return_value={}), \
+                patch.object(dsend.drafts, "_stage_ws", return_value=None), \
+                patch.object(dsend, "read_log", return_value=[]), \
+                patch.object(dsend, "finish", side_effect=lambda m, out, appr: finished.append(out)), \
+                patch.object(dsend, "run", fake_run):
+            before = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGHUP)}
+            with drafts.send_signal_handlers():
+                out = dsend.send_locked(a, attempt)
+                # the sender's own handlers are back once the loop is gone, so a signal in finish() still reports
+                self.assertNotIn(signal.getsignal(signal.SIGTERM), (signal.SIG_DFL, signal.SIG_IGN, None))
+            self.assertEqual({s: signal.getsignal(s) for s in before}, before)
+        return out, finished
+
+    def test_a_signal_inside_a_loop_callback_interrupts_the_send(self):
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(sig=sig.name):
+                out, finished = self.interrupted_send(sig)
+                self.assertEqual(out.get("exit"), dsend.EXIT_UNCONFIRMED, out)
+                self.assertFalse(out.get("ok"), out)
+                self.assertIn(f"Interrupted by {sig.name}", out.get("error", ""), out)
+                self.assertEqual(finished, [out], "the unconfirmed outcome is recorded once")
 
 
 if __name__ == "__main__":
