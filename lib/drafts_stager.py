@@ -20,7 +20,7 @@ names an existing path (`drafts stage` sets it), unless --bypass-outbox.
 --app-only (#302): the port must be the Teams desktop app (every fallback to 9222 above, an explicit port
 that is not the app, and a --tab the app doesn't list are exit 1 reason no_app); nothing is touched.
 --replace-if-box-md FILE (#302; implies --replace, not with --edit-sent): the earlier stage's body. Right before
-clearing, a non-empty compose box is read (op compose_state) and compared with FILE as the sender compares a
+clearing, a compose box holding text or chips is read (op compose_state) and compared with FILE as the sender compares a
 box with its draft (text, links, mentions and markup; chips need not match; --replace-if-box-mention names the
 earlier mentions, --replace-if-box-attach its attachment files). Equal: cleared and staged. Different, or the
 read fails: exit 1 reason box_not_ours, nothing cleared, and the message gives only counts and short hashes,
@@ -2692,8 +2692,10 @@ async def stage(a) -> dict:
             else:
                 await check_picked(c, a.chat, picked)
             existing = await c.ev(op("compose_len", JS_LEN))
-            if existing > 0 and getattr(a, "replace_if_box_md", None):
-                # #302: clear only our own earlier stage, read in this same run right before the clearing
+            if getattr(a, "replace_if_box_md", None) and (existing > 0 or await settled_chip_names(c)):
+                # #302: clear only our own earlier stage, read in this same run right before the clearing. A box
+                # with no text but attachment chips is compared too: the implied --only-these-attachments would
+                # otherwise remove someone's attachments unchecked
                 await box_is_ours(c, a)
             elif existing > 0 and not a.replace:
                 md = getattr(a, "md", None) or ""

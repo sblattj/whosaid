@@ -3050,24 +3050,36 @@ class StageFile302(unittest.TestCase):
         self.assertEqual((out["exit"], out["staged"]), (0, True), (p.stderr, out))
         self.assertNotIn("compose_state", br.ops)
 
-    def test_replace_if_box_leaves_other_text_alone(self):
+    def not_ours(self, *extra, compose=HUMAN, old_chips=()):
+        """--replace-if-box over a box that is not the earlier stage: refused, and the box is left as it was."""
         prev = self.stage_json("see the **two** records\n")
         new = self.stage_json("see the **three** records\n")
-        for extra in ((), ("--replace",)):  # --replace with it stays conditional: PREV's compare decides
-            with self.subTest(extra=extra):
-                br = self.fake(rail=["Ann Lee"], compose=self.HUMAN)
-                self.log.unlink(missing_ok=True)
-                p, out = self.stage_file(new, "--replace-if-box", prev, *extra, browser=br)
-                self.assertEqual((out["exit"], out["staged"], out.get("reason")), (1, False, "box_not_ours"), out)
-                self.assertEqual(br.compose, self.HUMAN)
-                self.assertNotIn("editor_select", br.ops)
-                self.assertNotIn("paste", br.ops)
-                self.assertFalse([q for m, q in br.calls if m == "Input.dispatchKeyEvent"], "a key was pressed")
-                for where, text in (("stdout", p.stdout), ("stderr", p.stderr),
-                                    ("log", self.log.read_text() if self.log.exists() else "")):
-                    self.assertNotIn("typing by hand", text, f"the box text leaked into {where}")
-                self.assertIn("nothing cleared", out["error"])
-                br.never_sent(self)
+        br = self.fake(rail=["Ann Lee"], compose=compose, old_chips=old_chips)
+        self.log.unlink(missing_ok=True)
+        p, out = self.stage_file(new, "--replace-if-box", prev, *extra, browser=br)
+        self.assertEqual((out["exit"], out["staged"], out.get("reason")), (1, False, "box_not_ours"), out)
+        self.assertEqual((br.compose, br.chips), (compose, list(old_chips)))
+        self.assertNotIn("editor_select", br.ops)
+        self.assertNotIn("paste", br.ops)
+        self.assertNotIn("root_chip_removers", br.ops)
+        self.assertFalse([q for m, q in br.calls if m == "Input.dispatchKeyEvent"], "a key was pressed")
+        for where, text in (("stdout", p.stdout), ("stderr", p.stderr),
+                            ("log", self.log.read_text() if self.log.exists() else "")):
+            self.assertNotIn("typing by hand", text, f"the box text leaked into {where}")
+        self.assertIn("nothing cleared", out["error"])
+        br.never_sent(self)
+
+    def test_replace_if_box_leaves_other_text_alone(self):
+        self.not_ours()
+
+    def test_replace_given_with_replace_if_box_stays_conditional(self):
+        # --replace does not make --replace-if-box unconditional: PREV's compare still decides
+        self.not_ours("--replace")
+
+    def test_replace_if_box_leaves_attachments_in_a_box_without_text_alone(self):
+        # no text but someone's attachment chips: still compared (the implied --only-these-attachments
+        # would otherwise remove them unchecked)
+        self.not_ours(compose="", old_chips=["old-notes.html"])
 
     def test_replace_if_box_needs_prev_hash(self):
         br = self.fake(rail=["Ann Lee"])

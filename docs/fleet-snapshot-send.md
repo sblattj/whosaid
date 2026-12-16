@@ -64,7 +64,7 @@ fallback to the browser port).
 
 `--replace-if-box PREV` replaces only your own earlier stage. `PREV` is that stage's file (same schema; its
 `bodyHash` is required and must match its `body_file`, else exit 2). It implies `--replace`, but
-conditionally: right before clearing, a non-empty compose box is read and compared with `PREV`'s body and
+conditionally: right before clearing, a compose box holding text or attachment chips is read and compared with `PREV`'s body and
 mentions the way `drafts send` compares a box with its draft (text, links, mentions, formatting; the
 attachment chips need not match). Equal: the box is cleared and the new file staged. Different: exit 1
 with `reason: "box_not_ours"`, nothing cleared; the error gives only counts and short hashes, never the
