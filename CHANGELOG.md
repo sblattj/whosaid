@@ -6,6 +6,8 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.73.0] - 2026-12-16
+
 ### Added
 - `drafts stage-file --app-only` and `--replace-if-box PREV` (#302). `--app-only` stages only into the Teams desktop app: no app on its DevTools port, an explicit port that isn't the app's, or a `--tab` the app doesn't list is exit 1 with `"reason": "no_app"`, and nothing is touched (no fallback to the browser). `--replace-if-box PREV` takes the stage file of an earlier stage (its `bodyHash` must match its body, else exit 2) and replaces the compose box only when it still holds that stage: right before clearing, the stager reads the box and compares text, links, mentions and formatting the way `drafts send` does (attachment chips aside). A box holding anything else (attachment chips under an empty text included) is exit 1 with `"reason": "box_not_ours"` and is never cleared, even with `--replace`; the error gives only counts and short hashes, never the box text. An empty box just stages. A full box without either replace flag now also says `"reason": "box_not_empty"` (same error text). Every staged result carries `"surface": "app"|"browser"` and `"target"`, the page's DevTools target id, which `drafts send --tab` takes back. The stager prints the reason as a last JSON line (`{"sent": false, "reason": ...}`), so callers never match prose.
 
