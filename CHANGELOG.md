@@ -6,6 +6,11 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.72.4] - 2026-12-15
+
+### Fixed
+- `drafts send` stopped by SIGTERM or SIGHUP now always ends as `Interrupted by SIGTERM` (or `SIGHUP`) with exit 3 once Send was pressed (#300). The signal handler used to raise in whatever code was running, and when that was a websockets callback the exception was caught there: the send reported `browser connection closed` or `sent 1011 (internal error)`, or the signal was lost and the send carried on. The handler now only records the signal and cancels the send from the event loop, and a check right before the press keeps the old abort: a signal while the draft saves still ends with `Nothing was pressed. The attempt was cleared`.
+
 ## [1.72.3] - 2026-12-15
 
 ### Fixed
