@@ -6,6 +6,8 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.72.3] - 2026-12-15
+
 ### Fixed
 - `whosaid teams launch` (and `whosaid_teams_launch`) starts the Teams desktop app in the background with `open -g`, so launching it for the drafts stager no longer brings Teams to the front and takes your focus (#298). The stager only needs the DevTools port, not the front window. The SwiftBar menu's unattended SwiftBar relaunch gets `-g` too. Opens that show you something to act on (the System Settings privacy panes, the Shortcuts import, `whosaid app open`, a log or file you clicked) still come to the front on purpose.
 - `drafts send` no longer refuses an approved send in a zoomed Teams window over the attach button's hidden file input (#299). A clipped file input is 1px wide and high, but a zoomed window computes it fractional (0.992647px at devicePixelRatio 1.7), and the check wanted exactly `1px`. The same tolerance as the #297 Tabster dummy now applies: a computed width, height and clip right and bottom edge from 0.9px to 1.1px pass. Position must still be absolute or fixed, the clip's top and left still exactly 0, and a selected file still needs its staged attachment; a visible size (0.8px, 1.2px, 2px, 20px), `clip: auto` or a static input still refuses.
