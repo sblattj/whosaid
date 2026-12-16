@@ -6,6 +6,17 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Fixed
+- `record --browser` recorded silence on the right channel (call audio) for Teams web calls: Teams plays call audio through a Web Audio graph, not a media element. The recorder now taps the page's remote call mix (a `MediaStreamAudioDestinationNode`; never the mic, echo-canceller or outgoing graphs) when no element carries audio or the right channel stays silent, re-scans for rebuilt graphs, and walks again at once after a reconnect. Audio a page sends only to `AudioContext.destination` never passes through a MediaStream and still cannot be tapped (#304).
+- `record --browser` stopped for good when the tab reloaded or the CDP browser restarted. It re-injects after a reload and reconnects (`--reconnect-seconds`, default 180) to the same tab, else the tab that shows call UI; segments are joined into one file. `live` keeps following while the recorder reconnects.
+- `autorecord install --app` wrote the same launchd label (`com.whosaid.autorecord`) as the browser agent, so installing one mode replaced the other. `--app` now installs `com.whosaid.autorecord.app`; an older app-mode install under the shared label is moved to the new label on `install --app`, and installing both modes into the same `--into` folder is refused (exit 2). `uninstall` takes `--app` or `--browser` (bare `uninstall` removes both), and `status` lists every installed agent (#305).
+
+### Added
+- Silent-right check: a `record --browser` capture of at least 5 s taken during a call whose right channel peaks at or below -80 dB logs `CHECK FAILED silent-right <path>`. The file is kept and the exit code stays 0, so `whosaid record` still reports the path; `autorecord status` shows it as `last_check` and the app warns next to the last recording (#304).
+- Silence alert: right channel below -80 dB for 60 s during a call (`--silence-alert-seconds`) alerts once per stretch via `WHOSAID_ALERT_HOOKS` (default: desks urgent-notify + desk-send DECISIONS when present).
+- No-join guard: the recorder refuses navigation, new-tab and input CDP calls, Join/Call selectors and meeting-join URLs.
+- `whosaid live tabs [--json]`: browser tabs that show call UI (hang-up / call stage). The account-wide "In a call" presence does not count.
+
 ## [1.74.1] - 2026-12-16
 
 ### Fixed
