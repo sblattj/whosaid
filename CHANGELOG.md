@@ -6,6 +6,11 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.75.4] - 2026-12-16
+
+### Fixed
+- A staged message could end in a blank last line: `drafts write` and `drafts merge` stored `draft.md` with an added final newline, and the stager pasted it as the clipboard's plain text. Drafts now hold their text with no final newline (one given is trimmed), and the stager trims a final newline before it pastes, so drafts written before the fix stage clean too. Those older drafts keep their bytes and their verified or staged hash: writing the same text again is a no-op, and `drafts send` compares the box the same way with or without the newline (#308).
+
 ## [1.75.3] - 2026-12-16
 
 ### Fixed
