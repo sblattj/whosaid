@@ -402,6 +402,11 @@ class FakeTeams:
         # empty_on_key=k: it empties right after the k-th @query's last letter is keyed (picker dead after)
         self.empty_on_key = empty_on_key
         self.queries, self.picker_dead, self.emptied_at, self.stub = 0, False, None, None
+        # #310: blind_queries: the @ list lists nobody for these exact queries, though the people are there.
+        # lost_keys: (q, k) pairs, the k-th letter keyed in the q-th @query never lands (k=2, 3: the re-keys).
+        # lost_backspaces: the same for the k-th Backspace.
+        self.blind_queries, self.lost_keys, self.keyed = set(), set(), 0
+        self.lost_backspaces, self.backspaced = set(), 0
         # #221: the edit box shows a pasted text only after edit_lag reads of it (-1: never); None = at once
         self.edit_lag, self.edit_pending, self.edit_reads = edit_lag, None, 0
         self.targets, self.browser = targets, browser  # targets: dicts of id/title/url; browser: /json/version Browser
@@ -562,6 +567,8 @@ class FakeTeams:
         if self.picker_dead:
             return []
         t = self.mention_typed
+        if t[1:] in self.blind_queries:
+            return []
         return [n for n in self.mention_dir if self.mention_keyed and t.startswith("@") and t[1:] in n]
 
     def click(self, x, y):
@@ -720,6 +727,10 @@ class FakeTeams:
             return self.chat is not None
         if name == "compose_len":  # mirrors JS_LEN: invisible characters dropped, then trimmed (#295)
             return visible_len(self.compose)
+        if name == "compose_text":
+            return self.compose
+        if name == "last_mention":
+            return self.mentions[-1] if self.mentions else ""
         if name == "editor_select":
             self.selected = True
             return None
@@ -894,9 +905,15 @@ class FakeTeams:
                     self.root_gone = self.root_flicker
                     self.mention_typed, self.mentions = "", []
                 elif params.get("key") == "Backspace" and params["type"] == "keyDown" and self.compose_focused:
-                    self.compose = self.compose[:-1]
-                    self.mention_typed = self.mention_typed[:-1]
-                if params["type"] == "keyDown" and params.get("text") and self.compose_focused:
+                    self.backspaced += 1
+                    if (self.queries, self.backspaced) not in self.lost_backspaces:
+                        self.compose = self.compose[:-1]
+                        self.mention_typed = self.mention_typed[:-1]
+                lost = False
+                if params["type"] == "keyDown" and params.get("text") and self.compose_focused and self.mention_typed:
+                    self.keyed += 1
+                    lost = (self.queries, self.keyed) in self.lost_keys
+                if params["type"] == "keyDown" and params.get("text") and self.compose_focused and not lost:
                     self.compose += params["text"]
                     if (self.empty_on_key and self.mention_typed and self.emptied_at is None
                             and self.queries == self.empty_on_key):
@@ -919,7 +936,7 @@ class FakeTeams:
                         if self.empty_on_query and self.queries == self.empty_on_query:
                             self.stub_sent()
                             self.picker_dead = True
-                        self.mention_typed, self.mention_keyed, self.mention_keys = t, False, 0
+                        self.mention_typed, self.mention_keyed, self.mention_keys, self.keyed, self.backspaced = t, False, 0, 0, 0
                     self.compose += t  # the typed text is in the box until a suggestion replaces it
                     if (t == " " and self.empty_after_mention and self.emptied_at is None
                             and len(self.mentions) == self.empty_after_mention):
@@ -2222,6 +2239,344 @@ class EndToEnd(unittest.TestCase):
         self.assertNotIn("paste", f.ops)
         self.assertEqual((f.compose, f.mention_typed), ("", ""))  # the half-typed @ was cleaned up
         f.never_sent(self)
+
+    # ---- #310: a person the @ list shows only for their first name, and a letter Teams drops --------
+
+    def test_a_person_listed_only_by_first_name_is_mentioned(self):
+        """Seen live: the @ list had nobody for a full name and listed the person for a shorter query."""
+        names = ["Ann One", "Bea Two", "Cy Three", "Dee Fourth"]
+        for blind in (set(), {"Dee Fourth"}):  # the control: the same four, listed by full name
+            with self.subTest(blind=blind):
+                f = self.fake(rail=["Ann Lee"], mention_dir=["Dee Other", *names])
+                f.blind_queries = blind
+                r = self.run_stager(f, *[a for n in names for a in ("--mention", n)])
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(f.mentions, names)
+                self.assertTrue(f.compose.startswith("Ann One Bea Two Cy Three Dee Fourth Hi **Ann**"), f.compose)
+                self.assertNotIn("@", f.compose)
+                f.never_sent(self)
+
+    def test_a_dropped_letter_does_not_cost_the_space_after_the_previous_mention(self):
+        """The query's last letter is keyed again when no list opens; when Teams drops that key the box holds one
+        letter less than was typed, and one Backspace per typed letter ate the space before the @."""
+        for lost in (set(), {(2, 3)}):  # the control: every letter lands
+            with self.subTest(lost=lost):
+                f = self.fake(rail=["Ann Lee"], mention_dir=["Cy Three", "Dee F"])
+                f.blind_queries, f.lost_keys = {"Dee F", "Dee "}, lost  # nor for the text short of its letter
+                r = self.run_stager(f, "--mention", "Cy Three", "--mention", "Dee F")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(f.mentions, ["Cy Three", "Dee F"])
+                self.assertTrue(f.compose.startswith("Cy Three Dee F Hi **Ann**"), f.compose)
+                f.never_sent(self)
+
+    def test_a_dropped_backspace_is_pressed_again(self):
+        f = self.fake(rail=["Ann Lee"], mention_dir=["Cy Three", "Dee Fourth"])
+        f.blind_queries = {"Dee Fourth"}
+        f.lost_backspaces = {(2, 4), (2, 6)}  # the first two are the re-keys'
+        r = self.run_stager(f, "--mention", "Cy Three", "--mention", "Dee Fourth")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(f.compose.startswith("Cy Three Dee Fourth Hi **Ann**"), f.compose)
+        f.never_sent(self)
+
+    def assert_nobody_mentioned(self, f, r, why):
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn(why, r.stderr)
+        self.assertEqual((f.mentions, f.compose), ([], ""))
+        self.assertFalse([c for c in f.clicks for i in range(6) if tuple(c) == tuple(f.mention_xy(i))], "clicked a row")
+        self.assertNotIn("paste", f.ops)
+        f.never_sent(self)
+
+    def test_two_people_with_the_same_full_name_are_never_guessed_between(self):
+        """Both stop: listed by the full name, and listed only by the first name."""
+        for blind in (set(), {"Dee Fourth"}):
+            with self.subTest(blind=blind):
+                f = self.fake(rail=["Ann Lee"], mention_dir=["Dee Fourth", "Dee Other", "Dee Fourth"])
+                f.blind_queries = blind
+                r = self.run_stager(f, "--mention", "Dee Fourth")
+                self.assert_nobody_mentioned(f, r, "ambiguous: 2 mention suggestions named Dee Fourth")
+
+    def test_a_namesake_listed_late_still_stops_it(self):
+        """The first-name list fills in: the second Dee Fourth comes after the first one settled."""
+        f = self.fake(rail=["Ann Lee"], mention_dir=["Dee Fourth"])
+        f.blind_queries = {"Dee Fourth"}
+        real, reads = f.evaluate, []
+
+        def evaluate(expr):
+            if "op:mention_hit" in expr:
+                reads.append(1)
+                f.mention_dir.append("Dee Fourth")
+            return real(expr)
+        f.evaluate = evaluate
+        r = self.run_stager(f, "--mention", "Dee Fourth")
+        self.assertTrue(reads)
+        self.assert_nobody_mentioned(f, r, "ambiguous: 2 mention suggestions named Dee Fourth")
+
+    def test_someone_else_with_that_first_name_is_never_picked(self):
+        f = self.fake(rail=["Ann Lee"], mention_dir=["Dee Other", "Dee Fourthly", "dee fourth"])
+        r = self.run_stager(f, "--mention", "Dee Fourth")
+        self.assert_nobody_mentioned(f, r, "no mention suggestion for Dee Fourth")
+        self.assertIn("@De", [p["text"] for m, p in f.calls if m == "Input.insertText"])  # the first name was tried
+
+    def test_a_list_that_moves_under_the_click_stops_it(self):
+        """The click lands on the row that took the place of the right one: the new mention's name gives it away."""
+        f = self.fake(rail=["Ann Lee"], mention_dir=["Dee Fourth", "Dee Other"])
+        real = f.click
+
+        def click(x, y):
+            if (x, y) == tuple(f.mention_xy(0)):
+                f.mention_dir.reverse()
+                f.mention_typed = "@Dee"
+                f.compose = "@Dee"
+            real(x, y)
+        f.click = click
+        r = self.run_stager(f, "--mention", "Dee Fourth")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("Teams inserted a mention of someone other than Dee Fourth", r.stderr)
+        self.assertNotIn("Dee Other", r.stderr)
+        self.assertEqual((f.mentions, f.compose), ([], ""))
+        self.assertNotIn("paste", f.ops)
+        f.never_sent(self)
+
+    def test_text_someone_types_during_a_query_is_never_erased(self):
+        f = self.fake(rail=["Ann Lee"], mention_dir=["Cy Three"])
+        real = f.evaluate
+
+        def evaluate(expr):
+            if "op:mention_find" in expr and f.queries == 2 and "wait" not in f.compose:
+                f.compose += " wait"
+            return real(expr)
+        f.evaluate = evaluate
+        r = self.run_stager(f, "--mention", "Cy Three", "--mention", "Dee Fourth")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("the compose box changed while a mention was being typed", r.stderr)
+        self.assertEqual(f.compose, "Cy Three @Dee Fourth wait")
+        self.assertNotIn("paste", f.ops)
+        f.never_sent(self)
+
+    def hook(self, f, fn):
+        """Run FN(op name, real) in place of each evaluate of F; real() is the fake's own answer."""
+        real = f.evaluate
+        f.evaluate = lambda expr: fn(OP_RE.match(expr).group(1), lambda: real(expr))
+
+    def two_mentions(self, f):
+        return self.run_stager(f, "--mention", "Cy Three", "--mention", "Dee Fourth")
+
+    def first_name_fake(self, *people, **kw):
+        f = self.fake(rail=["Ann Lee"], mention_dir=list(people), **kw)
+        f.blind_queries = {"Dee Fourth"}
+        return f
+
+    def test_a_name_that_starts_the_right_one_is_not_it(self):
+        """The row of "Dee" takes the place of "Dee Fourth" under the click."""
+        f = self.first_name_fake("Dee Fourth", "Dee")
+        real = f.click
+
+        def click(x, y):
+            if (x, y) == tuple(f.mention_xy(0)) and f.mention_options():
+                f.mention_dir.reverse()
+            real(x, y)
+        f.click = click
+        r = self.run_stager(f, "--mention", "Dee Fourth")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("someone other than Dee Fourth", r.stderr)
+        self.assertEqual((f.mentions, f.compose), ([], ""))
+        f.never_sent(self)
+
+    def test_a_person_found_by_first_name_alone_is_named_to_check(self):
+        """A list that leaves a namesake out can't be told from one person: the output says so."""
+        f = self.first_name_fake("Cy Three", "Dee Fourth")
+        r = self.two_mentions(f)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout.strip().splitlines()[-1])["mentions_by_shorter_name"], ["Dee Fourth"])
+        self.assertIn("check it is the right person before you send", r.stderr)
+        f = self.fake(rail=["Ann Lee"], mention_dir=["Cy Three", "Dee Fourth"])
+        r = self.two_mentions(f)
+        self.assertNotIn("mentions_by_shorter_name", r.stdout)
+        self.assertNotIn("right person", r.stderr)
+
+    def test_a_namesake_that_loads_after_the_list_settled_stops_it(self):
+        """No pause before the click would miss it: it shows up on the 6th read of the first-name list."""
+        f = self.first_name_fake("Dee Fourth")
+        reads = []
+
+        def late(name, real):
+            if name == "mention_find" and f.mention_typed == "@Dee":
+                reads.append(1)
+                if len(reads) == 6:
+                    f.mention_dir.append("Dee Fourth")
+            return real()
+        self.hook(f, late)
+        r = self.run_stager(f, "--mention", "Dee Fourth")
+        self.assertGreaterEqual(len(reads), 6)
+        self.assert_nobody_mentioned(f, r, "ambiguous: 2 mention suggestions named Dee Fourth")
+
+    def test_a_list_that_goes_away_before_the_click_is_not_clicked(self):
+        f = self.first_name_fake("Dee Fourth")
+
+        def gone(name, real):
+            out = real()
+            if name == "mention_hit":
+                f.mention_dir.clear()
+            return out
+        self.hook(f, gone)
+        r = self.run_stager(f, "--mention", "Dee Fourth")
+        self.assert_nobody_mentioned(f, r, "the suggestion for Dee Fourth went away; nothing clicked")
+
+    def test_a_dropped_backspace_before_the_re_keyed_letter_is_not_someone_typing(self):
+        for lost in ({(2, 1)}, {(2, 1), (2, 2)}):
+            with self.subTest(lost=lost):
+                f = self.first_name_fake("Cy Three", "Dee Fourth")
+                f.lost_backspaces = lost
+                r = self.two_mentions(f)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertTrue(f.compose.startswith("Cy Three Dee Fourth Hi **Ann**"), f.compose)
+                f.never_sent(self)
+
+    def test_a_lost_last_letter_is_keyed_again_without_a_backspace(self):
+        """The list never opened because the letter never landed: one more key, and the full name is found."""
+        f = self.fake(rail=["Ann Lee"], mention_dir=["Cy Three", "Dee Fourth"])
+        f.lost_keys = {(2, 1)}
+        r = self.two_mentions(f)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(f.compose.startswith("Cy Three Dee Fourth Hi **Ann**"), f.compose)
+        self.assertNotIn("mentions_by_shorter_name", r.stdout)
+
+    def test_a_name_with_an_at_sign_is_mentioned(self):
+        f = self.fake(rail=["Ann Lee"], mention_dir=["@Dee Fourth", "Cy Three"])
+        r = self.run_stager(f, "--mention", "@Dee Fourth", "--mention", "Cy Three")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(f.mentions, ["@Dee Fourth", "Cy Three"])
+
+    def test_text_typed_just_before_the_take_back_is_kept(self):
+        f = self.first_name_fake("Cy Three", "Dee Fourth")
+        done = []
+
+        def typing(name, real):
+            out = real()
+            if name == "mention_count" and f.queries == 2 and f.compose.endswith("@Dee Fourth") and not done:
+                done.append(1)
+                f.compose += " wait"
+            return out
+        self.hook(f, typing)
+        r = self.two_mentions(f)
+        self.assertTrue(done)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertEqual(f.compose, "Cy Three @Dee Fourth wait")
+
+    def test_a_box_read_that_lags_never_costs_a_character(self):
+        for lag in (1, 2, 3):
+            with self.subTest(lag=lag):
+                f = self.first_name_fake("Cy Three", "Dee Fourth")
+                st = {"shown": "", "left": 0}
+
+                def stale(name, real, f=f, st=st, lag=lag):
+                    now = real()
+                    if name != "compose_text":
+                        return now
+                    if now != st["shown"] and len(now) < len(st["shown"]) and st["left"] < lag:
+                        st["left"] += 1
+                        return st["shown"]
+                    st.update(shown=now, left=0)
+                    return now
+                self.hook(f, stale)
+                r = self.two_mentions(f)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertTrue(f.compose.startswith("Cy Three Dee Fourth Hi **Ann**"), f.compose)
+
+    def test_text_typed_while_a_query_is_taken_back_is_kept(self):
+        f = self.first_name_fake("Cy Three", "Dee Fourth")
+        done = []
+
+        def typing(name, real):
+            if name == "compose_text" and f.queries == 2 and f.compose.endswith("@Dee Fo") and not done:
+                done.append(1)
+                f.compose += " wait"
+            return real()
+        self.hook(f, typing)
+        r = self.two_mentions(f)
+        self.assertTrue(done)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("the compose box changed while a mention was being typed", r.stderr)
+        self.assertEqual(f.compose, "Cy Three @Dee Fo wait")
+        f.never_sent(self)
+
+    def test_text_typed_between_two_mentions_is_kept(self):
+        for people in (["Cy Three"], ["Cy Three", "Dee Fourth"]):
+            with self.subTest(people=people):
+                f = self.fake(rail=["Ann Lee"], mention_dir=people)
+                done = []
+
+                def typing(name, real, f=f, done=done):
+                    if name == "caret_end" and f.compose == "Cy Three " and not done:
+                        done.append(1)
+                        f.compose += "my own words "
+                    return real()
+                self.hook(f, typing)
+                r = self.two_mentions(f)
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn("the compose box changed while a mention was being typed", r.stderr)
+                self.assertEqual(f.compose, "Cy Three my own words ")
+                self.assertNotIn("paste", f.ops)
+                f.never_sent(self)
+
+    def test_a_message_sent_between_two_queries_says_so(self):
+        f = self.first_name_fake("Cy Three", "Dee Fourth")
+        done = []
+
+        def sent(name, real):
+            if name == "caret_end" and f.queries == 2 and f.compose == "Cy Three " and not done:
+                done.append(1)
+                f.stub_sent()
+            return real()
+        self.hook(f, sent)
+        r = self.two_mentions(f)
+        self.assertTrue(done)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("compose box emptied mid-stage", r.stderr)
+        self.assertNotIn("paste", f.ops)
+
+    def test_a_mention_whose_name_shows_late_is_waited_for(self):
+        f = self.fake(rail=["Ann Lee"], mention_dir=["Cy Three"])
+        reads = []
+
+        def late(name, real):
+            if name == "last_mention":
+                reads.append(1)
+                if len(reads) < 3:
+                    return ""
+            return real()
+        self.hook(f, late)
+        r = self.run_stager(f, "--mention", "Cy Three")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(reads), 3)
+
+    def test_an_empty_box_may_read_as_any_blank(self):
+        for before, after in (("\u00a0", "\n"), ("\n", "\u00a0"), ("\u2060", "\n\n")):
+            with self.subTest(before=before, after=after):
+                f = self.first_name_fake("Dee Fourth")
+
+                def blank(name, real, f=f, before=before, after=after):
+                    now = real()
+                    return now if name != "compose_text" or now else after if f.queries else before
+                self.hook(f, blank)
+                r = self.run_stager(f, "--mention", "Dee Fourth")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertTrue(f.compose.startswith("Dee Fourth Hi **Ann**"), f.compose)
+
+    def test_mention_queries(self):
+        for name, want in (("Dee Fourth", ["Dee Fourth", "Dee"]), ("Ana B", ["Ana B", "Ana"]), ("Bob", ["Bob"]),
+                           ("Ana B Cole", ["Ana B Cole", "Ana Cole", "Ana"]), ("J. Doe", ["J. Doe", "Doe"]),
+                           ("Fourth, Dee", ["Fourth, Dee", "Fourth"]), ("A B", ["A B"])):
+            self.assertEqual(ds.mention_queries(name), want)
+
+    def test_typed_query_counts_only_what_the_box_holds(self):
+        tq = lambda now, base, q="Dee Fourth": ds.typed_query(ds.box_text(now), ds.box_text(base), q)  # noqa: E731
+        self.assertEqual(tq("\u2060Cy\u00a0Three\u00a0@Dee\u00a0Fourt", "\u2060Cy\u00a0Three\u00a0\u2060"), "@Dee Fourt")
+        self.assertEqual(tq("@Dee Fourth", "\n"), "@Dee Fourth")  # an empty box can read as a lone newline
+        self.assertEqual(tq("@Dee Fourth\n", "\n"), "@Dee Fourth")
+        self.assertEqual(tq("Cy Three\u00a0", "Cy Three "), "")
+        for now in ("", "Cy Three", "h", "Cy Three @Dee Fourth!", "Bo @Dee Fourth", "Cy Three @Eed"):
+            self.assertIsNone(tq(now, "Cy Three "), now)
 
     def test_covered_mention_option_is_never_clicked(self):
         """#277: the point at the option's centre is not that option (mention_hit false): no click, the

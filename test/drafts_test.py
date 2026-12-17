@@ -2497,6 +2497,26 @@ class McpStageTest(DraftsBase):
         self.assertEqual(self.stager_calls(), [])
         self.assertEqual(drafts.state(drafts.load(did)), "verified")
 
+    def test_a_mention_found_by_a_shorter_name_is_a_warning(self):
+        """The stager's stderr is dropped when it succeeds, so its check-this-person line must come back as a
+        warning from every way in (#310); a stage with every full name found has none."""
+        line = {"sent": False, "chars": 9, "mentions_by_shorter_name": ["Dee Fourth"]}
+        f = self.root / "loose-stager.py"
+        f.write_text(f"print({json.dumps(line)!r})\n")
+        self.assertNotIn("warnings", self.call(id=self.ready()))
+        with patch.dict(os.environ, {"WHOSAID_DRAFTS_STAGER": f"{sys.executable} {f}"}):
+            did = self.ready(to="Second Person", topic="other")
+            r = self.call(id=did)
+            self.assertEqual([s["id"] for s in r["staged"]], [did])
+            [w] = r["warnings"]
+            self.assertIn("Dee Fourth", w)
+            self.assertIn("check it is the right person", w)
+            did = self.ready(to="Third Person", topic="third")
+            p = subprocess.run([sys.executable, str(Path(drafts.__file__)), "stage", did],
+                               capture_output=True, text=True, timeout=60, env=os.environ.copy())
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn(f"warning: {did}: Teams' @ list had nobody for the full name of Dee Fourth", p.stderr)
+
     def test_stages_one_verified_draft_and_refuses_a_stale_one(self):
         did = self.ready()
         r = self.call(id=did)
@@ -3460,6 +3480,12 @@ class StageFileTest(DraftsBase):
         self.assertNotIn("--bypass-outbox", call["argv"])
         self.assertFalse(drafts.ddir("ob-3e1d").exists())
         self.assertFalse(drafts._lock_path().exists(), "the lock was left behind")
+
+    def test_a_mention_found_by_a_shorter_name_is_a_warning(self):
+        self.assertNotIn("warnings", self.cli(str(self.stage_file())))
+        self.fake_stager('{"sent": false, "chars": 35, "mentions_by_shorter_name": ["Ann Lee"]}')
+        [w] = self.cli(str(self.stage_file()))["warnings"]
+        self.assertIn("full name of Ann Lee", w)
 
     def test_bad_stage_files_refuse_before_the_stager(self):
         missing = self.root / "gone.md"

@@ -237,6 +237,14 @@
   // ?addsome=1: the @ list also offers an "Add someone to the chat" row; clicking it must never happen
   if (new URLSearchParams(location.search).get("addsome") === "1") people.push("Add someone to the chat");
   const box = document.querySelector('#compose [data-tid="ckeditor"]');
+  // ?firstonly=1 (#310): the Dees are listed for their first name only, a mention is held the way Teams holds one
+  // (U+2060, then one <mention> per word), and the third "h" keyed (the last letter's second re-key) never lands
+  const firstonly = new URLSearchParams(location.search).get("firstonly") === "1";
+  if (firstonly) {
+    people.push("Dee Other", "Dee Fourth");
+    let hs = 0;
+    box.addEventListener("keydown", e => { if (e.key === "h" && ++hs === 3) { fx.lost_key = true; e.preventDefault(); } });
+  }
   let list = null;
   const close = () => { if (list) { list.remove(); list = null; } };
   const refresh = () => {
@@ -245,6 +253,7 @@
     if (at < 0) return;
     const q = t.slice(at + 1);
     if (!q || q.split(" ").some(w => w.length === 1)) return;
+    if (firstonly && /^Dee ./.test(q)) return;
     const hits = people.filter(p => p.toLowerCase().startsWith(q.toLowerCase()));
     if (!hits.length) return;
     // the live @ list's shape (#277): ul#autocomplete-picker-list[role=listbox] > li[role=option]
@@ -260,9 +269,12 @@
         if (p.startsWith("Add someone")) fx.add_someone_clicks = (fx.add_someone_clicks || 0) + 1;
         const last = [...box.childNodes].reverse().find(n => n.nodeType === 3 && n.data.includes("@"));
         last.data = last.data.slice(0, last.data.lastIndexOf("@"));
-        const m = document.createElement("span");
+        const m = document.createElement(firstonly ? "readonly" : "span");
         m.setAttribute("itemtype", "http://schema.skype.com/Mention");
-        m.textContent = p;
+        if (firstonly) {
+          box.appendChild(document.createTextNode("\u2060"));
+          p.split(" ").forEach(w => { const e = document.createElement("mention"); e.textContent = w; m.appendChild(e); });
+        } else m.textContent = p;
         box.appendChild(m);
         fx.mentions = (fx.mentions || []).concat([p]);
         close();

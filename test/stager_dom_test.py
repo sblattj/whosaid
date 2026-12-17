@@ -13,6 +13,7 @@ them every case is skipped, loudly (WHOSAID_REQUIRE_DOM_TEST=1 turns the skip in
 import http.server
 import json
 import os
+import re
 os.environ["WHOSAID_TEAMS_RELAUNCH"] = "0"  # Q849: no test may start or quit the real Teams app
 import shutil
 import subprocess
@@ -314,6 +315,22 @@ class MentionAgainstFixtureDom(unittest.TestCase):
         finally:
             f.close()
         return r, st
+
+    def test_a_person_listed_by_first_name_only_after_another_mention(self):
+        """#310: the list has nobody for "@Dee Fourth" and a re-keyed letter is lost; "@Dee" lists two Dees. The
+        right one is picked and the space after the mention before it stays."""
+        f = DomTeams(mode="firstonly=1")
+        try:
+            r = self.run_stager(f, "--mention", "Ana B", "--mention", "Dee Fourth")
+            st = f.state()
+        finally:
+            f.close()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(st.get("lost_key"), "the fixture never dropped the letter")
+        self.assertEqual(st.get("mentions"), ["Ana B", "Dee Fourth"])
+        text = re.sub(r"<[^>]+>", "", st["compose"]).replace("\u2060", "")
+        self.assertTrue(text.startswith("AnaB DeeFourth the staging hosts"), text)
+        self.assertFalse(st["sent"])
 
     def test_a_stale_option_outside_the_list_is_never_clicked(self):
         """#277: a listbox option left outside the @ list by an earlier pick (data-agent-pick), and the only

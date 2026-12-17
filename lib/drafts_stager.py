@@ -73,9 +73,12 @@ option whose first line is NAME exactly (whitespace normalised; several: exit 1 
 looking only inside the @ list (#autocomplete-picker-list), never at an option elsewhere on the page, and
 clicking only once the point it clicks hits that option (else exit 1 "... is covered", the query taken
 back, nothing clicked; #277), then check the compose box gained one mention element. A NAME with a one-letter word ("Ana B") gets a
-second query without it ("@Ana") when the full one lists nobody, still picking "Ana B" exactly. A query
-that finds nobody is taken back (Escape, one Backspace per typed character) before the next; none
-left: exit 1 "no mention suggestion for NAME", after clearing the compose box (and saying so if it
+second query without it ("@Ana") when the full one lists nobody, still picking "Ana B" exactly; the last query
+is the first word alone (the first name; one-letter words skipped), since the list can show a person only for
+that (#310). Only rows the list shows can be told apart: a NAME found by a shorter query is named on stderr and in the output's
+mentions_by_shorter_name, to check before sending. A query that finds nobody is taken back before the next (Escape,
+then one Backspace at a time, only while the box still holds some of the query: Teams can drop a key), and the box must then
+read as it did before it. The new mention must read NAME. None left: exit 1 "no mention suggestion for NAME", after clearing the compose box (and saying so if it
 didn't clear). Mentions are inserted after any --replace clearing and before the paste (why not body
 first: the "Why mentions go before the body (#221)" comment in stage()).
 HANDS OFF (#221): before its first keystroke in the compose box (or the edit box) the stager prints
@@ -84,7 +87,8 @@ best effort; WHOSAID_STAGER_NOTIFY=0 turns it off). Typing mentions takes second
 Send meanwhile sends what is in the box so far. Between mention steps, before a "no mention suggestion",
 and before the paste it re-reads the box: fewer mention elements than it inserted, an empty box after
 it typed, or a box shorter than the @query just typed into it, stops it with exit 1 "compose box emptied mid-stage; check the chat, it may have been sent",
-with no clean-up and no retry hint (staging again would build on top of a sent stub).
+with no clean-up and no retry hint (staging again would build on top of a sent stub). A box that holds something
+else than the stage's own text and @query (someone typed in it) stops it with exit 1 and is left as it is (#310).
 
 --edit-sent --match-file F (#176): edit one of YOUR messages already in the chat instead of composing.
 Finds the own message whose text matches F (same rule as `drafts mark-sent --check`; none: exit 1, several:
@@ -110,6 +114,7 @@ Output: the last stdout line is {"sent": false, "chat": <title>, "chars": n, "li
 page staged into>}. Errors go to stderr, exit 1; usage errors exit 2. A refusal the caller acts on also prints a
 last stdout line {"sent": false, "reason": R}, R one of no_app (--app-only and no app), box_not_empty (a full
 box without --replace) and box_not_ours (--replace-if-box-md and a box that is not the earlier stage).
+"mentions_by_shorter_name": [NAME] is added when the @ list had a mentioned person only for a shorter query (#310).
 Runtime dep: websockets (`uv run --with websockets`). Poll intervals scale by
 $WHOSAID_STAGER_TIME_SCALE (float, default 1; tests use a small one).
 
@@ -127,6 +132,7 @@ so it stays valid JSON). A fake dispatches on NAME. Ops and their return values:
   title        {}                 document.title (string)
   editor_ready {}                 bool, the compose box exists
   compose_len  {}                 int, trimmed innerText length of the compose box, U+200B/200C/200D/2060/FEFF dropped
+  compose_text {}                 string, the compose box's innerText (read around each @query, #310)
   editor_focus {}                 null
   compose_state args {attachmentCounts} the compose box as `drafts send` reads it ({text, links, mentions, markup,
                                   colors, unexpected}); only with --replace-if-box-md and a non-empty box (#302)
@@ -163,6 +169,7 @@ Wave 2 ops:
   group_name_box {}               {x,y} of the Group name input, or null
   group_name_value {}             the Group name input's value, or null
   mention_count {}                int, mention elements in the compose box
+  last_mention {}                 string, the name of the compose box's last mention ("": none)
   mention_find {name}             {"total": n, "matches": [{x,y}]} like people_find, options inside
                                   #autocomplete-picker-list only (#277)
   mention_hit  {x, y, name}       bool, the element at x,y is (inside) that list's option named name
@@ -295,6 +302,8 @@ class StagerError(Exception):
 
 
 EMPTIED = "compose box emptied mid-stage; check the chat, it may have been sent"
+CHANGED = ("the compose box changed while a mention was being typed; it was left as it is, so check it in Teams "
+           "before anything else")
 
 
 class ChatNotFound(StagerError):
@@ -311,6 +320,14 @@ class ComposeEmptied(StagerError):
 
     def __init__(self):
         super().__init__(EMPTIED)
+
+
+class ComposeChanged(ComposeEmptied):
+    """The compose box holds something other than what this stage put there plus its own @query (#310): someone
+    typed in it. Left alone like an emptied one, since a clean-up would erase their text."""
+
+    def __init__(self):
+        StagerError.__init__(self, CHANGED)
 
 
 def notify(msg: str) -> None:
@@ -917,6 +934,7 @@ _VISIBLE_LEN = "(t=>(t||'').replace(/[\\u200b\\u200c\\u200d\\u2060\\ufeff]/g,'')
 JS_FINAL = "const e=ED();return {len:" + _VISIBLE_LEN + "(e.innerText),links:e.querySelectorAll('a').length}"
 JS_COLOR_RUNS = JS_PALETTE + f"return colorRuns(ED(),{json.dumps(MENTION_SEL)})"
 JS_LEN = "return " + _VISIBLE_LEN + "(ED()?.innerText)"
+JS_TEXT = "return ED()?.innerText||''"
 _XY = "const xy=e=>{const r=e.getBoundingClientRect();return r.width?{x:r.x+r.width/2,y:r.y+r.height/2}:null};"
 _OPTS = ("const o=[...document.querySelectorAll(" + json.dumps(SUGGEST_SEL) + ")];"
          "const nm=t=>(t||'').replace(/\\s+/g,' ').trim();"
@@ -976,6 +994,11 @@ JS_PREVIEW_FIND = (_XY + _PREVIEWS + "if(!foot)return {total:0,xy:[]};const l=[.
 JS_PREVIEW_HIT = (_PREVIEWS + "const e=document.elementFromPoint(A.x,A.y);const b=e&&e.closest("
                   + json.dumps(PREVIEW_REMOVE_SEL) + ");return !!(foot&&b&&prev(b)&&foot.contains(b))")
 JS_MENTION_COUNT = f"return (ED()?.querySelectorAll({json.dumps(MENTION_SEL)}).length)||0"
+# The last mention's name, read as the sender reads one (mentionText in JS_COMPOSE_STATE): Teams holds one <mention>
+# per word of the name.
+JS_LAST_MENTION = (f"const n=[...(ED()?.querySelectorAll({json.dumps(MENTION_SEL)})||[])].pop();if(!n)return '';"
+                   "const w=[...n.children];return w.length&&w.every(m=>m.localName==='mention')"
+                   "?w.map(m=>m.textContent).join(' '):n.innerText")
 JS_MENTION_FIND = _XY + _OPTS.replace(json.dumps(SUGGEST_SEL), json.dumps(MENTION_OPT_SEL), 1)
 assert json.dumps(MENTION_OPT_SEL) in JS_MENTION_FIND  # the lookup really was scoped to the @ list
 # mention_hit: the element at x,y is the @ list option named A.name, or inside it (#277). Anything else there
@@ -1875,16 +1898,56 @@ async def remove_link_previews(c: CDP, expect: bool) -> int:
 
 
 def mention_queries(name: str) -> list[str]:
-    """What to type after @ for NAME: the full name, then (when it has a one-letter token, like "Ana B")
-    the name without those tokens, since the picker finds nothing for a one-letter word. The pick is
-    always the suggestion named NAME exactly."""
+    """What to type after @ for NAME, in order: the full name; when it has a one-letter token, like "Ana B", the
+    name without those tokens, since the picker finds nothing for a one-letter word; then the first name alone,
+    since the picker can list nobody for a full name and still list the person for less of it (#310). The pick
+    is always the suggestion named NAME exactly."""
     full = " ".join(name.split())
     short = " ".join(t for t in full.split(" ") if len(t.rstrip(".")) > 1)
-    return [full] + ([short] if short and short != full else [])
+    first = (short or full).split(" ")[0].rstrip(",")
+    out = [full]
+    for q in (short, first if len(first.rstrip(".")) > 1 else ""):
+        if q and q not in out:
+            out.append(q)
+    return out
 
 
-async def type_mention_query(c: CDP, query: str, name: str) -> list[dict]:
-    """Type @QUERY at the caret and return the exact matches for NAME once the list settles ([] if none)."""
+def box_text(text: str | None) -> str:
+    """The compose box's text as the @query steps compare it: invisible characters and final newlines dropped,
+    every other whitespace character (Teams writes nbsp after a mention) one plain space."""
+    return re.sub(r"\s", " ", re.sub("[\u200b\u200c\u200d\u2060\ufeff]", "", text or "").rstrip("\r\n"))
+
+
+def typed_query(now: str, base: str, query: str) -> str | None:
+    """What of "@"+QUERY the box text NOW holds after BASE, the text before it was typed (both from box_text). Teams
+    can drop a key, so "@" plus QUERY with letters missing counts, and so does its last letter up to twice more: it
+    is keyed again (type_mention_query), and the Backspace before that can be the dropped one. "": NOW is BASE
+    again. None: the box holds something else."""
+    if now == base or not (now.strip() or base.strip()):  # an empty box can read as a newline or an nbsp
+        return ""
+    query = box_text(query)
+    for i, ch in enumerate(now):
+        if ch == "@" and squash(now[:i]) == squash(base):
+            rest = iter(query + query[-1:] * 2)
+            return now[i:] if all(x in rest for x in now[i + 1:]) else None
+    return None
+
+
+async def read_box_text(c: CDP) -> str:
+    """box_text once two reads in a row agree: a Backspace is counted from it, so never from a stale read."""
+    last = None
+    for _ in range(10):
+        now = box_text(await c.ev(op("compose_text", JS_TEXT)))
+        if now == last:
+            break
+        last = now
+        await nap(0.1)
+    return now
+
+
+async def type_mention_query(c: CDP, query: str, name: str, base: str) -> list[dict]:
+    """Type @QUERY at the caret and return the exact matches for NAME once the list settles ([] if none). BASE is
+    the box's text before it."""
     # The picker only filters on real key events (#183): insert all but the last letter, then key it.
     await c.s("Input.insertText", {"text": "@" + query[:-1]})
     await c.type_char(query[-1])
@@ -1893,8 +1956,13 @@ async def type_mention_query(c: CDP, query: str, name: str) -> list[dict]:
     for _ in range(2):
         if await mention_list_open(c, name):
             break
-        await c.key("Backspace", "Backspace", 8)
-        await nap(0.3)
+        typed = typed_query(await read_box_text(c), base, query)
+        if not typed:
+            break  # the box isn't what was typed: no more keys, take_back_query says why
+        # A last letter that never landed has nothing to take back (#310). rstrip: a final space can go unread.
+        if typed.rstrip() != ("@" + box_text(query[:-1])).rstrip():
+            await c.key("Backspace", "Backspace", 8)
+            await nap(0.3)
         await c.type_char(query[-1])
     try:
         return [await pick_exact(c, "mention_find", JS_MENTION_FIND, name, "", "mention suggestions")]
@@ -1920,15 +1988,6 @@ async def mention_hit_point(c: CDP, m: dict, name: str, tries: int = 4) -> dict 
     return None
 
 
-async def erase_typed(c: CDP, n: int):
-    """Take back n typed characters (an @query that found no suggestion) and close the list."""
-    for typ in ("keyDown", "keyUp"):
-        await c.s("Input.dispatchKeyEvent", {"type": typ, "key": "Escape", "code": "Escape",
-                                              "windowsVirtualKeyCode": 27})
-    for _ in range(n):
-        await c.key("Backspace", "Backspace", 8)
-
-
 async def box_intact(c: CDP, inserted: int, typed: bool, min_len: int = 0) -> bool:
     """False when the compose box lost what this stage put in it (#221): fewer mention elements than were
     inserted, an empty box although something was typed, or (min_len) a box shorter than the text typed
@@ -1946,7 +2005,88 @@ async def watch_box(c: CDP, inserted: int, typed: bool = True, min_len: int = 0)
         raise ComposeEmptied()
 
 
-async def insert_mentions(c: CDP, names: list[str]):
+async def take_back_query(c: CDP, query: str, base: str, inserted: int, min_len: int):
+    """Take back the "@"+QUERY this stage typed after BASE, and close the list. One Backspace at a time, each only
+    while the box still holds some of the query: Teams can drop a letter, and a Backspace for it ate the space after
+    the previous mention (#310). Raises unless the box holds BASE again at the end."""
+    now = await read_box_text(c)
+    typed = typed_query(now, base, query)
+    # First make sure the box still holds what was typed. A box emptied mid-stage (a stub sent) also lists nobody,
+    # and blaming the picker would invite a retry on top of it (#221).
+    if typed is None or not (typed or base.strip()):
+        await watch_box(c, inserted, min_len=min_len)
+        raise ComposeChanged()
+    await watch_box(c, inserted)
+    for typ in ("keyDown", "keyUp"):
+        await c.s("Input.dispatchKeyEvent", {"type": typ, "key": "Escape", "code": "Escape",
+                                              "windowsVirtualKeyCode": 27})
+    now = box_text(await c.ev(op("compose_text", JS_TEXT)))  # the last thing before a Backspace is always a read
+    typed = typed_query(now, base, query)
+    if typed is None:
+        raise ComposeChanged()
+    for _ in range(2 * len(query) + 6):  # room for a Backspace Teams dropped
+        if not typed:
+            return
+        await c.key("Backspace", "Backspace", 8)
+        was = now
+        for _ in range(20):  # wait until it shows: a second one sent on an old read would take one too many
+            now = box_text(await c.ev(op("compose_text", JS_TEXT)))
+            if now != was:
+                break
+            await nap(0.1)
+        typed = typed_query(now, base, query)
+        if typed is None:  # look again before blaming someone: the editor may be half way through a change
+            now = await read_box_text(c)
+            typed = typed_query(now, base, query)
+        if typed is None:
+            await watch_box(c, inserted, typed=bool(base.strip()))
+            raise ComposeChanged()
+    if typed:
+        raise StagerError("couldn't take back the typed @ text")
+
+
+def is_mention_of(pill: str | None, name: str) -> bool:
+    """The mention Teams put in reads NAME, exactly as the list lookup matched it."""
+    return bool(squash(pill)) and mention_name(pill) == mention_name(name)
+
+
+async def inserted_mention(c: CDP, name: str) -> str:
+    """The text of the mention just put in, once it reads NAME; raises when it reads something else."""
+    for _ in range(10):
+        pill = await c.ev(op("last_mention", JS_LAST_MENTION)) or ""
+        if is_mention_of(pill, name):
+            return pill
+        await nap(0.2)  # its name can show a moment after the element
+    raise StagerError(f"Teams inserted a mention of someone other than {name}" if squash(pill) else
+                      f"couldn't read whose mention Teams inserted for {name}")
+
+
+async def one_match(c: CDP, name: str, reads: int) -> int:
+    """How many suggestions are named NAME: the first count that isn't 1, else 1 after READS reads 0.2 s apart."""
+    for i in range(reads):
+        if i:
+            await nap(0.2)
+        n = len((await c.ev(op("mention_find", JS_MENTION_FIND, name=name)))["matches"])
+        if n != 1:
+            break
+    return n
+
+
+async def same_box(c: CDP, inserted: int, expect: str | None) -> str:
+    """The box's text, after checking it still holds EXPECT (None: not known yet) and the mentions put in. Text
+    someone typed between two steps must not become part of what a later clean-up erases (#310)."""
+    await watch_box(c, inserted, typed=inserted > 0)
+    base = await read_box_text(c)
+    if expect is not None and squash(base) != squash(expect):
+        await watch_box(c, inserted, typed=inserted > 0)
+        raise ComposeChanged()
+    return base
+
+
+async def insert_mentions(c: CDP, names: list[str]) -> list[str]:
+    """Put a real @mention of each name in the box, in order. Returns the names found only by a shorter query."""
+    loose: list[str] = []
+    expect = None  # what the box must hold between steps, once this stage put something in it
     inserted = 0  # mentions this stage put in the box; a drop below it means the box was emptied (sent?)
     for name in names:
         if ADD_SOMEONE_RE.match(name):
@@ -1959,26 +2099,29 @@ async def insert_mentions(c: CDP, names: list[str]):
             # "@" + q goes in now: the box must then hold at least base + len(q) chars (one of slack). A stub
             # sent while the query is typed leaves only the retyped last letter, even for the first mention.
             want = await c.ev(op("compose_len", JS_LEN)) + len(q)
+            expect = base = await same_box(c, inserted, expect)
             try:
-                hits = await type_mention_query(c, q, name)
+                hits = await type_mention_query(c, q, name, base)
             except StagerError:
-                await watch_box(c, inserted, min_len=want)
-                await erase_typed(c, len(q) + 1)
+                await take_back_query(c, q, base, inserted, want)
                 raise
             if hits:
                 m = hits[0]
                 break
-            # Nobody listed: first make sure the box still holds what was typed. A box emptied mid-stage
-            # (a stub sent) also lists nobody, and blaming the picker would invite a retry on top of it.
-            await watch_box(c, inserted, min_len=want)
-            await erase_typed(c, len(q) + 1)  # never leave "@Name" behind as plain text
+            await take_back_query(c, q, base, inserted, want)  # never leave "@Name" behind as plain text
         if m is None:
             raise StagerError(f"no mention suggestion for {name}")
-        m = await mention_hit_point(c, m, name)
-        if m is None:  # never click a point that would land on something else (#277)
-            await watch_box(c, inserted, min_len=want)
-            await erase_typed(c, len(q) + 1)
-            raise StagerError(f"the suggestion for {name} is covered at its centre; nothing clicked")
+        # A shorter query lists more people and fills in later, so a namesake may still come: keep looking (#310).
+        shorter = q != " ".join(name.split())
+        same = await one_match(c, name, 6 if shorter else 1)
+        if same == 1:
+            m = await mention_hit_point(c, m, name)
+            same = await one_match(c, name, 1)
+        if m is None or same != 1:  # never click a point that would land on something else (#277), or a guess
+            await take_back_query(c, q, base, inserted, want)
+            raise StagerError(f"ambiguous: {same} mention suggestions named {name}" if same > 1 else
+                              f"the suggestion for {name} is covered at its centre; nothing clicked" if same else
+                              f"the suggestion for {name} went away; nothing clicked")
         await c.click(m["x"], m["y"])
         for _ in range(20):
             if await c.ev(op("mention_count", JS_MENTION_COUNT)) == before + 1:
@@ -1987,10 +2130,16 @@ async def insert_mentions(c: CDP, names: list[str]):
         else:
             await watch_box(c, inserted)
             raise StagerError(f"picking the suggestion for {name} did not insert a mention")
+        pill = await inserted_mention(c, name)  # the list can move under the click (#310)
         await c.ev(op("caret_end", JS_CARET))
         await c.s("Input.insertText", {"text": " "})
         inserted += 1
         await watch_box(c, inserted)  # after each step (#221)
+        expect = base + pill + " "
+        if shorter:
+            loose.append(name)
+    await same_box(c, inserted, expect)
+    return loose
 
 
 def _prose_spans(md: str):
@@ -2720,16 +2869,17 @@ async def stage(a) -> dict:
             # Enter during the slow mention picks sends less. Not done, for three reasons. (1) The PLACEMENT RULE
             # puts the mentions at the START, and the only caret move proven on the real app is "caret at the
             # end" (JS_CARET); typing "@query" at the start of a pasted rich body, then the space, the retype
-            # Backspace and the erase_typed clean-up all at that spot, is unverified, and the mention path
+            # Backspace and the take_back_query clean-up all at that spot, is unverified, and the mention path
             # already took three live-found fixes (#183, the lazy first key, one-letter names). (2) The body's
             # first block can be a heading, list or code fence, so a mention typed at its start would land
             # inside that block. (3) It wouldn't make Enter harmless: an Enter mid-mention would send the whole
             # body plus a half mention, a stub that looks finished. Instead: the hands-off warning above, and
             # watch_box after every mention step and before the paste, which stops on an emptied box.
+            loose = []
             if a.mention:  # after the clearing, so the mentions lead the message
                 step("inserting mentions")
                 try:
-                    await insert_mentions(c, a.mention)
+                    loose = await insert_mentions(c, a.mention)
                 except ComposeEmptied:
                     raise  # touch nothing: the box may hold what the user typed since, and no retry hint
                 except StagerError as exc:
@@ -2780,6 +2930,11 @@ async def stage(a) -> dict:
                    "attachments": measured, "mentions": len(a.mention), "focused": bool(a.focus),
                    "tab": a.tab_state, "previews_removed": previews,
                    "surface": "app" if app else "browser", "target": tid}  # #302: where it staged
+            if loose:
+                out["mentions_by_shorter_name"] = loose
+                print(f"drafts_stager: Teams' @ list had nobody for the full name of {', '.join(loose)}, only for a "
+                      "shorter one, and a long list can leave a namesake out; check it is the right person before "
+                      "you send", file=sys.stderr)
             if reused:
                 out["existing_chat"] = True  # New message landed in the chat these people already have
             if a.thread_id and known:

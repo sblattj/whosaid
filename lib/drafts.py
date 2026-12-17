@@ -3544,9 +3544,20 @@ def stage_file(path: str | os.PathLike, dry_run: bool = False, tab: str | None =
             or res["chars"] <= 0:
         return {**out, "staged": False, "exit": 1, "stager": tail[0],
                 "error": "the stager exited 0 without a result showing the text in the compose box: not staged"}
+    warn = mention_warning(sf["id"], res)
     # where it staged (#302); a WHOSAID_DRAFTS_STAGER that doesn't say gives null
     return {**out, "staged": True, "exit": 0, "result": "staged", "surface": res.get("surface"),
-            "target": res.get("target"), "stager": tail[0]}
+            "target": res.get("target"), "stager": tail[0], **({"warnings": [warn]} if warn else {})}
+
+
+def mention_warning(draft_id: str, res: object) -> str | None:
+    """The check-this-person line for a stager result with mentions_by_shorter_name (#310), or None. The
+    stager's own stderr is captured and dropped when it succeeds, so the warning goes out from here."""
+    names = res.get("mentions_by_shorter_name") if isinstance(res, dict) else None
+    if not isinstance(names, list) or not names:
+        return None
+    return (f"{draft_id}: Teams' @ list had nobody for the full name of {', '.join(map(str, names))}, only for a "
+            "shorter one, and it can leave a namesake out: check it is the right person before you send")
 
 
 def stager() -> list[str]:
@@ -3787,9 +3798,13 @@ def stage(ids: list[str] | None = None, all_ready: bool = False, dry_run: bool =
                 break
             m["status"], m["staged_hash"], m["staged_at"] = "staged", staged_hash, now()
             try:  # the stager proved this id is the chat it typed into: keep it for the next stage (#219)
-                got = (json.loads(tail[0]) or {}).get("thread_id") if tail[0].startswith("{") else None
+                out = json.loads(tail[0]) if tail[0].startswith("{") else {}
             except ValueError:
-                got = None
+                out = {}
+            got = out.get("thread_id")
+            warn = mention_warning(draft_id, out)
+            if warn:
+                res.setdefault("warnings", []).append(warn)
             if got and not is_preview_id(got) and not m.get("new_chat") and not m.get("group_name") \
                     and m.get("thread_id_source") != "given":
                 m["thread_id"], m["thread_id_source"] = str(got), "staged"
@@ -4603,6 +4618,8 @@ def main(argv: list[str] | None = None) -> int:
             r = stage_file(args.file, args.dry_run, args.tab, args.replace, args.app_only, args.replace_if_box)
             if r.get("error"):
                 print(f"stage-file: {r['error']}", file=sys.stderr)
+            for w in r.get("warnings") or []:
+                print(f"warning: {w}", file=sys.stderr)
             print(json.dumps(r))
             return int(r["exit"])
         elif c == "stage":

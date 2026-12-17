@@ -6,6 +6,10 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Fixed
+- `drafts stage` stopped with `no mention suggestion for NAME` when Teams' @ list showed nobody for the full name, although it lists the person for the first name. The first word of the name alone is now the last query tried. The pick is still only the suggestion named exactly NAME: two people listed under that name stop the stage, also when the second one shows up late, and the new mention must read NAME after the click. The list can leave a namesake out, so a person found by a shorter name comes back as a warning (from `drafts stage`, `drafts stage-file` and `whosaid_draft_stage`) and in the stager's `mentions_by_shorter_name`, to check before sending (#310).
+- A mention query that found nobody was taken back with one Backspace per typed letter. When Teams had dropped a letter, that erased the space after the previous mention ("Cy ThreeDee F"). The stager now presses one Backspace at a time, only while the box still holds some of its query, and checks that the box reads as it did before. Text someone types in the box while mentions go in stops the stage, and the box is left as it is (#310).
+
 ## [1.75.4] - 2026-12-16
 
 ### Fixed
