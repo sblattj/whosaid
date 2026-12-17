@@ -6,6 +6,15 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.75.1] - 2026-12-16
+
+### Fixed
+- The read-back after `drafts stage --tab ID` (`drafts send --dry-run --tab ID`) failed with "no Teams page ID" when the port it was given (`--cdp-port`, or `WHOSAID_CDP_PORT`) was the Teams app's while the tab was in the browser: an explicit port was never checked against `--tab`. Stage, send, the read-back and `drafts arrived` now use the endpoint that lists the tab, with a stderr note when that moves them off the given port. A `--tab` that is open but not a Teams page now says so with its port, type and host (#306).
+- Stage and send fell to the browser on 9222 as soon as the Teams app's DevTools port was down. The order is now: the app on its port, else start or relaunch the app with its DevTools port (never while Teams has its mic in use, so never during a call), else the browser, with a stderr line saying why. `--app-only` tries the relaunch too before `no_app` (#306).
+
+### Added
+- `WHOSAID_TEAMS_RELAUNCH=0` turns the automatic app start/relaunch off; `WHOSAID_TEAMS_RELAUNCH_WAIT` (seconds, default 30) bounds the wait for the app's port; `WHOSAID_BROWSER_CDP_PORT` (default 9222) names the browser fallback port.
+
 ## [1.75.0] - 2026-12-16
 
 ### Fixed
