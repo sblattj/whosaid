@@ -6,6 +6,11 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.75.3] - 2026-12-16
+
+### Fixed
+- `whosaid --version` printed 1.75.1 on v1.75.2: the CLI script's own `WHOSAID_VERSION` was not bumped with `lib/__init__.py` and `server.json`. `test/version_test.sh` now fails when the three disagree (#307).
+
 ## [1.75.2] - 2026-12-16
 
 ### Fixed

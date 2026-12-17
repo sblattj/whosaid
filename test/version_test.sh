@@ -94,6 +94,14 @@ SHORTOPT_TOKENS="$(printf '%s\n' "$OUT" | awk '{print $1, $2}')"
 assert_eq "$SHORTOPT_TOKENS" "$LONGOPT_TOKENS" \
   "'whosaid -V' first token pair matches 'whosaid --version'"
 
+# --- one version everywhere (#307: v1.75.2 shipped with the script's WHOSAID_VERSION left at 1.75.1) ---
+PKG_VERSION="$(sed -n 's/^__version__ = "\(.*\)"/\1/p' "$REPO/lib/__init__.py")"
+assert_eq "$(printf '%s\n' "$VERSION_TOKENS" | awk '{print $2}')" "$PKG_VERSION" \
+  "'whosaid version' matches lib/__init__.py __version__"
+SERVER_VERSIONS="$(grep -oE '"version": "[^"]+"|whosaid==[0-9][^"]*' "$REPO/server.json" \
+  | sed -E 's/.*"version": "//; s/"$//; s/whosaid==//' | sort -u)"
+assert_eq "$SERVER_VERSIONS" "$PKG_VERSION" "every version in server.json matches lib/__init__.py"
+
 # --- whosaid <audio> --version (transcribe parser must accept it too) ---
 run_v nonexistent-file.m4a --version
 assert_eq "$RC" "0" "'whosaid <audio> --version' exits 0"
