@@ -85,21 +85,32 @@ run_case
 eq "$RC" 2 "empty test group: exit code"
 has "run_all: no test dependencies read from pyproject.toml" "$CASE/err" "empty test group: message"
 
+# Cases 3 and 4 use a fixed group, not the repo's own, so a dependency bump can't break them.
+cat > "$TMP/deps.toml" <<'EOF'
+[project]
+name = "sandbox"
+version = "0.0.0"
+requires-python = ">=3.11"
+
+[dependency-groups]
+test = ["alpha>=1.2", "beta[cli]>=2,<3", "gamma>=12"]
+EOF
+
 # 3. The first python3 on PATH has no tomllib: the deps are still read (through uv's python) and
 #    every suite gets them.
-make_case old_python3 "$ROOT/pyproject.toml"
+make_case old_python3 "$TMP/deps.toml"
 old_python3
 run_case
 eq "$RC" 0 "old python3: exit code ($(cat "$CASE/err"))"
 has "PASS  zz_dummy_suite_test.py" "$CASE/out" "old python3: suite line"
-has "--with numpy>=1.26 --with mcp[cli]>=2,<3 --with websockets>=12 python test/zz_dummy_suite_test.py" \
+has "--with alpha>=1.2 --with beta[cli]>=2,<3 --with gamma>=12 python test/zz_dummy_suite_test.py" \
   "$CASE/uv.log" "old python3: suite ran with every test dep"
 
 # 4. Normal case, real python3: the suite gets the deps, in pyproject order.
-make_case normal "$ROOT/pyproject.toml"
+make_case normal "$TMP/deps.toml"
 run_case
 eq "$RC" 0 "normal: exit code ($(cat "$CASE/err"))"
-has "--with numpy>=1.26 --with mcp[cli]>=2,<3 --with websockets>=12 python test/zz_dummy_suite_test.py" \
+has "--with alpha>=1.2 --with beta[cli]>=2,<3 --with gamma>=12 python test/zz_dummy_suite_test.py" \
   "$CASE/uv.log" "normal: suite ran with every test dep"
 
 echo "run_all_test: $PASS checks passed"
