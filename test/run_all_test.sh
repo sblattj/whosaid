@@ -3,7 +3,7 @@
 #
 # Each case runs a copy of run_all.sh in a sandbox repo (its REPO is the copy's parent dir) with
 # one dummy suite, a filter that picks only that suite, and a `uv` shim first on PATH. The shim
-# logs every call; it hands the pyproject read to the real uv and answers suite runs with exit 0,
+# logs every call, arguments joined by |; it hands the pyproject read to the real uv and answers suite runs with exit 0,
 # so no real suite ever runs from here and run_all never recurses into this file.
 set -euo pipefail
 
@@ -27,7 +27,7 @@ make_case() {
   echo 'print("dummy")' > "$CASE/repo/test/zz_dummy_suite_test.py"
   cat > "$CASE/bin/uv" <<EOF
 #!/bin/bash
-printf '%s\n' "\$*" >> "$CASE/uv.log"
+(IFS='|'; printf '%s\n' "\$*") >> "$CASE/uv.log"
 case " \$* " in *" -c "*) exec "$REAL_UV" "\$@" ;; esac
 exit 0
 EOF
@@ -103,14 +103,14 @@ old_python3
 run_case
 eq "$RC" 0 "old python3: exit code ($(cat "$CASE/err"))"
 has "PASS  zz_dummy_suite_test.py" "$CASE/out" "old python3: suite line"
-has "--with alpha>=1.2 --with beta[cli]>=2,<3 --with gamma>=12 python test/zz_dummy_suite_test.py" \
+has "--with|alpha>=1.2|--with|beta[cli]>=2,<3|--with|gamma>=12|python|test/zz_dummy_suite_test.py" \
   "$CASE/uv.log" "old python3: suite ran with every test dep"
 
 # 4. Normal case, real python3: the suite gets the deps, in pyproject order.
 make_case normal "$TMP/deps.toml"
 run_case
 eq "$RC" 0 "normal: exit code ($(cat "$CASE/err"))"
-has "--with alpha>=1.2 --with beta[cli]>=2,<3 --with gamma>=12 python test/zz_dummy_suite_test.py" \
+has "--with|alpha>=1.2|--with|beta[cli]>=2,<3|--with|gamma>=12|python|test/zz_dummy_suite_test.py" \
   "$CASE/uv.log" "normal: suite ran with every test dep"
 
 echo "run_all_test: $PASS checks passed"
