@@ -22,12 +22,15 @@ LIMIT="${WHOSAID_TEST_FILE_TIMEOUT:-900}"
 LOGS="${WHOSAID_TEST_LOGS:-$(mktemp -d -t whosaid-tests)}"
 mkdir -p "$LOGS"
 
-# The test dependency group in pyproject.toml, as --with flags (one source for the list).
+# The test dependency group in pyproject.toml, as --with flags (one source for the list). uv's own
+# python >= 3.11 reads it (tomllib), not whatever python3 is first on PATH. No dep read (no group,
+# an empty one, or a failed read) stops here, instead of running every suite without its deps.
 PY=(uv run --quiet)
+ndeps=0
 while IFS= read -r dep; do
-  [ -n "$dep" ] && PY+=(--with "$dep")
-done < <(python3 -c 'import sys, tomllib; print("\n".join(tomllib.load(open(sys.argv[1], "rb"))["dependency-groups"]["test"]))' "$REPO/pyproject.toml")
-[ "${#PY[@]}" -gt 2 ] || { echo "run_all: no [dependency-groups] test in pyproject.toml" >&2; exit 2; }
+  [ -n "$dep" ] && { PY+=(--with "$dep"); ndeps=$((ndeps + 1)); }
+done < <(uv run --quiet --no-project --python '>=3.11' python -c 'import sys, tomllib; print("\n".join(tomllib.load(open(sys.argv[1], "rb"))["dependency-groups"]["test"]))' "$REPO/pyproject.toml")
+[ "$ndeps" -gt 0 ] || { echo "run_all: no test dependencies read from pyproject.toml ([dependency-groups] test, read with uv's python >= 3.11)" >&2; exit 2; }
 PY+=(python)
 
 with_deadline() {  # macOS has no GNU timeout
