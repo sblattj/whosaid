@@ -30,6 +30,10 @@ jobs:
     steps:
       - name: Install uv
         uses: astral-sh/setup-uv@v5
+        env:
+          # The self-hosted runner keeps the last run's .venv, and uv venv
+          # exits 2 when one is already there; this makes it replace it.
+          UV_VENV_CLEAR: "1"
         with:
           python-version: "3.12"
 
