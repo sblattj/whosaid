@@ -7,8 +7,10 @@ drafts_delivered.py: did a send land? One verdict from a read-back, waiting up t
 
 Each poll reads the Teams desktop app's offline cache first (`drafts posted`, the self-chat 48:notes included),
 then, when the cache did not confirm it, the chat as rendered on a Teams page that is already open, over the
-read-only CDP reader of `drafts arrived` (#280): the Teams app's DevTools port, then the browser's. The first
-confirmed read wins. Polls repeat every --interval (default 3 s) until --wait (default 60 s) runs out, since the
+read-only CDP reader of `drafts arrived` (#280): the Teams app's DevTools port, then the browser's (the same
+app-first order as stage and send, Q849; a read-back never starts or relaunches the app: a fresh app has no chat
+open and this reader never opens one). The first confirmed read wins. Polls repeat every --interval (default
+3 s) until --wait (default 60 s) runs out, since the
 cache syncs lazily. With a draft ID the thread, body, mentions, since and the expected mid come from the draft,
 which is never written.
 
@@ -16,13 +18,17 @@ READ-ONLY: nothing is typed, clicked, opened, navigated, activated or scrolled. 
 Teams page cannot be confirmed from the browser; that is "cannot_tell", never "not_found".
 
 Output (the last stdout line, JSON):
-    {verified, message_id, server_time, source, reason, thread_id, since, id?, waited_seconds, attempts,
-     app, browser, exit, error?}
+    {verified, message_id, server_time, source, via, port, reason, thread_id, since, id?, waited_seconds,
+     attempts, app, browser, exit, error?}
   verified      true only when exactly one of your own posts at or after since is the body, with a real id (and
                 it is --mid, when given)
   message_id    the Teams message id (digits), null unless verified
   server_time   ISO UTC on the server's clock (its arrival time, else the id it assigned), null unless verified
-  source        "app" (desktop cache) or "browser" (rendered page over CDP), null unless verified
+  source        the surface that confirmed it: "app" (the Teams desktop app: its cache, or its page on its DevTools
+                port) or "browser" (a Teams page in the browser), null unless verified. Before Q849 a read of the
+                app's own page said "browser".
+  via           "cache" (the app's offline cache) or "cdp" (the rendered page over CDP), null unless verified
+  port          the DevTools port of the confirming CDP read, null for the cache or unless verified
   reason        null when verified, else one of: not_found (a source read the chat and the post is not there),
                 several (two or more matching copies), no_id (the last poll still saw a match without a message
                 id: polling goes on through --wait first, #301), mid_mismatch (the match is not --mid), cannot_tell (no cache and no open page could be read), usage
@@ -146,7 +152,8 @@ def delivered(draft_id: str | None = None, thread: str | None = None, since: str
               ports: list[int] | None = None, cdp_port: int | None = None, sleep=time.sleep,
               clock=time.monotonic) -> dict:
     """The verdict as a dict with exit; never raises for a usage or reading problem (error says why)."""
-    out: dict = {"verified": False, "message_id": None, "server_time": None, "source": None, "reason": None,
+    out: dict = {"verified": False, "message_id": None, "server_time": None, "source": None, "via": None,
+                 "port": None, "reason": None,
                  "thread_id": thread, "since": since, "waited_seconds": 0.0, "attempts": 0,
                  "app": None, "browser": None}
     if draft_id:
@@ -178,7 +185,8 @@ def delivered(draft_id: str | None = None, thread: str | None = None, since: str
         if state == "verified":
             ms = post.get("server_ms") or int(post["message_id"])
             final = state
-            out.update(verified=True, message_id=str(post["message_id"]), server_time=_iso(ms), source="app")
+            out.update(verified=True, message_id=str(post["message_id"]), server_time=_iso(ms), source="app",
+                       via="cache")
         elif state in ("several", "mid_mismatch"):
             final = state
         if final is None and browser:
@@ -197,7 +205,11 @@ def delivered(draft_id: str | None = None, thread: str | None = None, since: str
                 if bstate == "verified":
                     mm = b["match"]["matched"][0]
                     final = bstate
-                    out.update(verified=True, message_id=str(mm), server_time=_iso(mm), source="browser")
+                    # Q849: the surface is the endpoint that answered, not "CDP means browser": a read on the Teams
+                    # app's own page (its DevTools port, answering as the app) is the app
+                    out.update(verified=True, message_id=str(mm), server_time=_iso(mm),
+                               source="app" if b.get("app") == "teams-desktop" else "browser", via="cdp",
+                               port=b.get("port", port))
                     break
                 if bstate != "unread":
                     if bstate not in ("not_found", "no_id"):
@@ -229,6 +241,9 @@ def main(argv: list[str] | None = None) -> int:
     r = run_args(p.parse_args(argv))
     if r.get("error"):
         print(f"delivered: {r['error']}", file=sys.stderr)
+    elif r.get("verified"):
+        where = f"{r['via']}, DevTools port {r['port']}" if r.get("port") else r.get("via")
+        print(f"delivered: verified via {r['source']} ({where}), message {r['message_id']}", file=sys.stderr)
     print(json.dumps(r))
     return int(r["exit"])
 

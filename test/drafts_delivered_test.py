@@ -170,6 +170,29 @@ class Delivered(Base):
         self.assertEqual(r["app"]["exit"], 1)
         f.read_only(self)
 
+    def test_a_read_on_the_teams_app_page_is_source_app(self):
+        """Q849: a send pressed in the Teams app and read back from the app's page (its DevTools port, not the
+        browser's) said 'verified via browser'. source names the surface; via says cache or cdp."""
+        app = self.fake(page(tid=NOTES, own=[(OWN_TEXT, T0 + 7_000)]))
+        app.browser = "Edg/150.0"
+        browser = self.fake(page(tid=NOTES, own=[(OWN_TEXT, T0 + 7_000)]))
+        with patch.dict(os.environ, {"WHOSAID_TEAMS_CDP_PORT": str(app.port)}):
+            r = self.delivered(raw_store(), ports=[app.port, browser.port])
+        self.assertTrue(r["verified"], r)
+        self.assertEqual((r["source"], r.get("via"), r.get("port")), ("app", "cdp", app.port), r)
+        self.assertTrue(app.calls, "the app's page was not read")
+        self.assertEqual(browser.calls, [], "the browser was read while the app confirmed it")
+        app.read_only(self)
+
+    def test_a_read_on_a_browser_page_is_source_browser_with_its_port(self):
+        f = self.fake(page(tid=NOTES, own=[(OWN_TEXT, T0 + 7_000)]))
+        r = self.delivered(raw_store(), ports=[9, f.port])
+        self.assertEqual((r["source"], r.get("via"), r.get("port")), ("browser", "cdp", f.port), r)
+
+    def test_a_cache_read_is_source_app_via_cache(self):
+        r = self.delivered(raw_store((NOTES, T0 + 5_000, ME, POSTED_HTML)), browser=False)
+        self.assertEqual((r["source"], r.get("via"), r.get("port")), ("app", "cache", None), r)
+
     def test_not_found_after_the_wait(self):
         f = self.fake(page(tid=NOTES, own=[("something else", T0 + 7_000)]))
         r = self.delivered(raw_store((NOTES, T0 + 6_000, ME, "<p>another note</p>")), ports=[f.port], wait=2)

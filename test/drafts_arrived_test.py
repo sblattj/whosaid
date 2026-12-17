@@ -59,6 +59,7 @@ class FakeTeams:
     def __init__(self, pages):
         from websockets.sync.server import serve
         self.pages = pages
+        self.browser = "Chrome/140"  # "Edg/..." on WHOSAID_TEAMS_CDP_PORT makes it answer as the Teams app
         self.calls: list[tuple[str, dict]] = []
         self.ops: list[str] = []
         self.srv = serve(self.handler, "127.0.0.1", 0)
@@ -69,7 +70,7 @@ class FakeTeams:
         class H(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
                 doc = {"webSocketDebuggerUrl": f"ws://127.0.0.1:{fake.ws_port}/devtools/browser/x",
-                       "Browser": "Chrome/140"}
+                       "Browser": fake.browser}
                 if self.path.startswith("/json/list"):  # Q849: --tab finds its endpoint by these ids
                     doc = [{"id": f"T{i + 1}", "type": "page"} for i in range(len(fake.pages))] + [{"id": "X1"}]
                 body = json.dumps(doc).encode()

@@ -6,6 +6,15 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.75.2] - 2026-12-16
+
+### Fixed
+- `drafts delivered` said `"source": "browser"` for a send confirmed on the Teams desktop app's own page (its DevTools port), so an outbox printed "verified via browser" after a send pressed in the app. The read order was already app-first (the app's cache, the app's page, then the browser); only the label was wrong. `source` now names the surface that confirmed it: `app` for the app's cache or its page, `browser` only for a Teams page in the browser (still just those two values). The read-back stays read-only and never starts or relaunches the app (#307).
+
+### Added
+- `drafts delivered` reports `via` (`cache` or `cdp`) and `port` (the DevTools port of a CDP read), and prints a stderr line naming the path on a verified read (#307).
+- A real send's `sent` row in the send log, and the draft's `sent` history entry, record where Send was pressed: `surface` (`app` or `browser`) and `port`. The stdout send receipt keeps its exact key set (#307).
+
 ## [1.75.1] - 2026-12-16
 
 ### Fixed

@@ -656,7 +656,10 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
     tid, h = m["thread_id"] if snapshot else appr["threadId"], appr["hash"]
     recheck = recheck_snapshot if snapshot else check_current_draft
     recheck(m, appr, want)
-    ds.resolve_port(a)
+    # Q849: where Send is pressed (the Teams app or a browser page) goes on the sent log row and the draft's
+    # history, never on stdout: the receipt's key set is a contract (tafk's whosaid_confirmed wants it exact)
+    a.press_surface = "app" if ds.resolve_port(a) else "browser"
+    a.press_port = a.cdp_port
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{a.cdp_port}/json/version", timeout=5) as r:
             ws_url = json.load(r)["webSocketDebuggerUrl"]
@@ -697,7 +700,7 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
             # Your messages that already read as this draft, before the attempt line: a stale copy is not the send.
             before = await own_matches(c, want["markdown"])
             title = await c.ev(ds.op("title", "return document.title"))
-            base ={"id": m["id"], "chat": m["to"], "thread_id": tid, "hash": h, "target": target, "title": title}
+            base = {"id": m["id"], "chat": m["to"], "thread_id": tid, "hash": h, "target": target, "title": title}
             m = recheck(m, appr, want)
             rec = {"event": "attempt", "id": m["id"], "decision_id": appr["decision_id"],
                    "attempt_id": uuid.uuid4().hex, "at": drafts.now(), "pid": os.getpid(), "chat": m["to"],
@@ -801,16 +804,19 @@ async def confirm(c: SenderCDP, text: str, compose_state: str, before: dict) -> 
     return {**out, "box_emptied": emptied, "message_shown": shown, "mid": mid if emptied and shown else None}
 
 
-def finish(m: dict, out: dict, appr: dict) -> None:
+def finish(m: dict, out: dict, appr: dict, surface: str | None = None, port: int | None = None) -> None:
     ev = "sent" if out["result"] == "sent" else "unconfirmed"
     append_log({"event": ev, "id": m["id"], "at": drafts.now(), "box_emptied": out.get("box_emptied"),
                 "message_shown": out.get("message_shown"), **({"mid": out["mid"]} if out.get("mid") else {}),
+                **({"surface": surface, "port": port} if surface else {}),
                 **({"via": "snapshot"} if m.get("snapshot") else {})})
     if m.get("snapshot"):
         return
     m = drafts.load(m["id"])
     drafts._mark_sent(m, None, "send" if ev == "sent" else "send-unconfirmed", by=appr.get("by"))
     m["history"][-1]["approval"] = appr
+    if surface:
+        m["history"][-1]["surface"] = surface
     drafts.save(m)
 
 
@@ -928,14 +934,14 @@ def send_locked(a, attempt: dict) -> dict:
     try:
         out = asyncio.run(interruptible(run(a, m, want if want is not None else expected(m, appr), appr, attempt)))
         if not a.dry_run:
-            finish(m, out, appr)
+            finish(m, out, appr, getattr(a, "press_surface", None), getattr(a, "press_port", None))
         return out
     except (Exception, KeyboardInterrupt) as exc:
         if not attempt:
             raise
         out = {**attempt, **drafts.send_error(str(exc) or type(exc).__name__, exit_code=EXIT_UNCONFIRMED)}
         try:
-            finish(m, out, appr)
+            finish(m, out, appr, getattr(a, "press_surface", None), getattr(a, "press_port", None))
         except Exception as finish_error:
             # The synced attempt is sufficient to block retries even if outcome bookkeeping failed.
             print(f"drafts_sender: could not record unconfirmed outcome: {finish_error}", file=sys.stderr)

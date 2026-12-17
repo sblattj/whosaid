@@ -254,15 +254,18 @@ Output (the last stdout line):
 
 ```json
 {"verified": true, "message_id": "1765740000000", "server_time": "2026-12-14T20:00:00Z", "source": "app",
- "reason": null, "thread_id": "48:notes", "since": "2026-12-14T19:59:58Z", "waited_seconds": 3.1,
+ "via": "cache", "port": null, "reason": null, "thread_id": "48:notes", "since": "2026-12-14T19:59:58Z", "waited_seconds": 3.1,
  "attempts": 2, "app": {"exit": 0, "match": {}, "posts": []}, "browser": null, "exit": 0}
 ```
 
 - `verified`: exactly one of your own posts at or after `since` is the body, with a real id (and it is
   `--mid`, when given).
 - `message_id`: the Teams message id; `server_time`: ISO UTC on the server's clock (its arrival time,
-  else the id it assigned, which is epoch ms), never the client's; `source`: `app` or `browser`. All three
-  are null unless verified.
+  else the id it assigned, which is epoch ms), never the client's; `source`: the surface that confirmed it, `app` (the Teams desktop app: its
+  cache, or its own page on its DevTools port) or `browser` (a Teams page in the browser); `via`: `cache` or
+  `cdp`; `port`: the DevTools port of a `cdp` read, else null. All are null unless verified. Before 1.75.2 a
+  read of the app's own page said `browser` (#307). The read-back never starts or relaunches the app: a fresh
+  app has no chat open, and this reader never opens one.
 - `reason`: null when verified, else `not_found` (a source read the chat and the post is not there),
   `several` (two or more copies), `no_id` (the last poll still saw a match with no message id), `mid_mismatch`, `cannot_tell`
   (no cache and no open page could be read) or `usage`.

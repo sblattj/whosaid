@@ -596,8 +596,10 @@ whosaid drafts html                             # review page of every open draf
   exit 0 arrived with the message id, 1 not found, 3 check the chat, 4 cannot tell (#280).
   `whosaid drafts delivered ID` (or `--thread T --since ISO --body-file F`) waits up to `--wait` seconds
   for either read-back, the app cache first (your self-chat included), then the open Teams page, and returns
-  one verdict: `verified`, `message_id`, `server_time`, `source` (app or browser) or a `reason`; exit 0
-  verified, 3 unconfirmed (#288).
+  one verdict: `verified`, `message_id`, `server_time`, `source` (app or browser: the surface that
+  confirmed it, so a read of the Teams app's own page is `app`), `via` (cache or cdp), `port` or a `reason`;
+  exit 0 verified, 3 unconfirmed (#288, #307). A real send's row in the send log records where Send was
+  pressed: `surface` (app or browser) and `port`.
 
   **Repairing the send log**
 

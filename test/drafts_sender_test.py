@@ -695,6 +695,30 @@ class Sends(SendBase):
         self.assertEqual(sent["approval"]["decision_id"], "D-1")
         self.assertIn("mid", r)  # tafk reads mid|message_id|messageId from the last line
 
+    def test_the_press_surface_is_on_the_sent_row_not_the_receipt(self):
+        """Q849: the sent row and the draft history say where Send was pressed (the Teams app or a browser page,
+        with the port); the stdout receipt keeps its exact key set, which tafk checks."""
+        did = self.staged(draft_id="d-browser-surface")  # renamed so the second draft can take the same name
+        f = self.fake()
+        r = self.send(f, did)
+        self.assertEqual(r["exit"], 0, r)
+        self.assertNotIn("surface", r)
+        sent = [x for x in self.log() if x["event"] == "sent"][-1]
+        self.assertEqual((sent.get("surface"), sent.get("port")), ("browser", f.port), sent)
+        did2 = self.staged()
+        g = self.fake()
+        g.browser = "Edg/150.0"
+        with patch.dict(os.environ, {"WHOSAID_TEAMS_CDP_PORT": str(g.port)}):
+            r = self.send(g, did2, decision="D-2")
+        self.assertEqual(r["exit"], 0, r)
+        sent = [x for x in self.log() if x["event"] == "sent"][-1]
+        self.assertEqual((sent["id"], sent.get("surface"), sent.get("port")), (did2, "app", g.port), sent)
+        hist = [e for e in drafts.load(did2)["history"] if e["event"] == "sent"][-1]
+        self.assertEqual(hist.get("surface"), "app", hist)
+        h = self.fake()  # a sent row with surface still blocks a resend of the same draft
+        self.assertEqual(self.send(h, did2, decision="D-3")["exit"], 1)
+        h.no_input(self)
+
     def test_attempt_line_is_on_disk_before_the_press(self):
         did = self.staged()
         f = self.fake()
@@ -1831,7 +1855,7 @@ class SignalInsideALoopCallback(unittest.TestCase):
                 patch.object(dsend, "expected", return_value={}), \
                 patch.object(dsend.drafts, "_stage_ws", return_value=None), \
                 patch.object(dsend, "read_log", return_value=[]), \
-                patch.object(dsend, "finish", side_effect=lambda m, out, appr: finished.append(out)), \
+                patch.object(dsend, "finish", side_effect=lambda m, out, appr, *_: finished.append(out)), \
                 patch.object(dsend, "run", fake_run):
             before = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGHUP)}
             with drafts.send_signal_handlers():
