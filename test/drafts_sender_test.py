@@ -42,7 +42,8 @@ OP_RE = re.compile(r"^/\*op:(\w+)\*//\*args:(.*?)\*/")
 TID = "19:abc123def@thread.v2"
 OTHER_TID = "19:other-fixture@thread.v2"
 SEND_XY = (900, 900)
-MD = "see [the doc](https://example.com/d) for the **two** records.\n\n- one\n- two\n"
+# drafts hold their text with no final newline (#308)
+MD = "see [the doc](https://example.com/d) for the **two** records.\n\n- one\n- two"
 # what Teams shows in the compose box once the stager typed MD with the mention: innerText, not markdown
 BOX_TEXT = "Ann Lee see the doc for the two records.\none\ntwo"
 OWN_TEXT = "Ann Lee see the doc for the two records.\none\ntwo"

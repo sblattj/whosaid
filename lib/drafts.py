@@ -1046,10 +1046,12 @@ def write(draft_id: str, text: str | None = None, claims: list | None = None, st
         if found:
             m["thread_id"], m["thread_id_source"] = found, "teams cache"
     if text is not None:
-        text = text if text.endswith("\n") else text + "\n"
+        # kit #870: hold the text as given, with no final newline (it pasted as a blank last line). A draft written
+        # before keeps its bytes (and so its verified hash) when the same text is written again.
+        text = text.rstrip("\r\n")
         md = d / "draft.md"
         old = md.read_text() if md.exists() else None
-        if old != text:
+        if old is None or old.rstrip("\r\n") != text:
             if old is not None and not m.get("revisions"):
                 _save_revision(m, old, _who(m.get("owner") or {}), m.get("updated_at"))
             md.write_text(text)
@@ -1609,7 +1611,7 @@ def merge(into: str, froms: list[str], text: str | None = None, force: bool = Fa
         if f.exists() and f.read_text().strip():
             texts.append(f.read_text().strip())
     joined = text is None
-    new_text = (text if text is not None else "\n\n".join(texts)).rstrip("\n") + "\n" if (text or texts) else None
+    new_text = (text if text is not None else "\n\n".join(texts)).rstrip("\r\n") if (text or texts) else None
     plan = {"into": into, "from": froms, "to": m["to"], "claims": merged["claims"],
             "stakeholders": merged["stakeholders"], "docs": merged["docs"], "pages": pages,
             "mentions": mentions, "clashes": clashes, "text": new_text, "text_joined": joined and len(texts) > 1}
@@ -1630,7 +1632,7 @@ def merge(into: str, froms: list[str], text: str | None = None, force: bool = Fa
     if new_text is not None:
         md = d / "draft.md"
         old = md.read_text() if md.exists() else None
-        if old != new_text:
+        if old is None or old.rstrip("\r\n") != new_text:
             if old is not None and not m.get("revisions"):
                 _save_revision(m, old, _who(m.get("owner") or {}), m.get("updated_at"))
             md.write_text(new_text)
@@ -4508,7 +4510,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"owner: {s['owner_line']}\n  cwd: {o.get('cwd')}\n  resume: {o.get('resume') or '(not made from Claude Code)'}")
                 if o.get("name"):
                     print(f'  from another Claude session: SendMessage to "{o["name"]}"')
-                print(f"\n--- draft.md\n{s['text'] or '(missing)'}--- claims")
+                print(f"\n--- draft.md\n{(s['text'] or '(missing)').rstrip(chr(10))}\n--- claims")
                 for k in s["claims"].get("claims", []):
                     print(f"  [{k.get('verdict') or '?'}{', dropped' if k.get('dropped') else ''}] ({k.get('kind') or '?'}) {k.get('text')}")
                 for st in s["claims"].get("stakeholders", []):

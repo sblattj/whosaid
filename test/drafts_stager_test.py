@@ -985,6 +985,15 @@ class EndToEnd(unittest.TestCase):
                                "--cdp-port", str(fake.port), *extra],
                               capture_output=True, text=True, env=env, timeout=40)
 
+    def test_stage_never_pastes_a_final_newline(self):
+        """kit #870: draft.md held a final newline (older drafts still do); the box must not get a blank last line."""
+        self.md.write_text("can you add the two DNS records?\n\n")
+        f = self.fake(rail=["Ann Lee"])
+        r = self.run_stager(f)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(f.compose, "can you add the two DNS records?")
+        f.never_sent(self)
+
     def test_stage_into_rail_chat(self):
         f = self.fake(rail=["Zed", "Ann Lee", "Bob"])
         r = self.run_stager(f)
@@ -2187,7 +2196,7 @@ class EndToEnd(unittest.TestCase):
         self.md.write_text("Hey @Bob Ray please look at [this](https://example.com/d).\n")
         r = self.run_stager(f, "--mention", "Bob Ray")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(f.compose, "Bob Ray Hey please look at [this](https://example.com/d).\n")
+        self.assertEqual(f.compose, "Bob Ray Hey please look at [this](https://example.com/d).")
         self.assertNotIn("@Bob Ray", f.pasted_html)
         self.assertEqual(f.mentions, ["Bob Ray"])
         f.never_sent(self)
@@ -3235,6 +3244,16 @@ class StageFile302(unittest.TestCase):
                 self.assertEqual((out["exit"], out["staged"]), (2, False), out)
                 self.assertIn("bodyHash", out["error"])
         self.assertEqual(br.calls, [])
+
+
+
+class FinalNewlineCompareTest(unittest.TestCase):
+    """kit #870: a draft staged before the fix held a final newline; `drafts send` and --replace-if-box compare the
+    box with compose_want, which must see it as the same message as the trimmed text the stager now pastes."""
+
+    def test_compose_want_ignores_a_final_newline(self):
+        md = "Hi **Ann**, see [the doc](https://example.com/d).\n\n- one\n- two"
+        self.assertEqual(ds.compose_want(md + "\n", ["Ann Lee"]), ds.compose_want(md, ["Ann Lee"]))
 
 
 if __name__ == "__main__":

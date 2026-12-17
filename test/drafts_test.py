@@ -636,7 +636,7 @@ class ExtrasTest(DraftsBase):
             drafts.write(did, text=t)
         m = drafts.load(did)
         self.assertEqual(len(m["revisions"]), 3, "an unchanged write keeps no revision")
-        self.assertEqual(drafts.show(did, rev=1)["text"], "one\n")
+        self.assertEqual(drafts.show(did, rev=1)["text"], "one")
         d = drafts.diff(did)
         self.assertEqual((d["from"], d["to"]), (2, 3))
         self.assertIn("-two", d["diff"])
@@ -1943,7 +1943,7 @@ class MergeTest(DraftsBase):
         self.assertEqual(len(drafts.load(a)["pages"]), 1 + 2 - 1)
         self.assertEqual(drafts.load(a)["mentions"], ["Other Person"])
         self.assertEqual(c["docs"], [{"url": "https://example.com/d", "what": "doc"}])
-        self.assertEqual(drafts.show(a)["text"], "One merged message.\n")
+        self.assertEqual(drafts.show(a)["text"], "One merged message.")
         self.assertEqual((len(r["claims"]), len(r["stakeholders"]), len(r["pages"])), (4, 2, 2))
 
     def test_from_owner_becomes_contributor_and_from_is_dropped(self):
@@ -2071,7 +2071,7 @@ class MergeTest(DraftsBase):
         a, b = self.make_pair()
         r = self.merge(a, [b], force=True)
         self.assertTrue(r["text_joined"])
-        self.assertEqual(drafts.show(a)["text"], "Hi, can you add the two DNS records?\n\nAlso, wildcards work.\n")
+        self.assertEqual(drafts.show(a)["text"], "Hi, can you add the two DNS records?\n\nAlso, wildcards work.")
         v = drafts.verify(a)
         self.assertTrue(any("max_paragraphs" in w for w in v["voice_warnings"]), v["voice_warnings"])
         self.assertTrue(any("joined" in w for w in v["voice_warnings"]), v["voice_warnings"])
@@ -2117,7 +2117,7 @@ class MergeTest(DraftsBase):
             rc = drafts.main(["merge", a, b, "--text-file", str(tf), "--force"])
         self.assertEqual(rc, 0, out.getvalue())
         self.assertIn("4 claim(s), 2 stakeholder(s), 2 page(s)", out.getvalue())
-        self.assertEqual(drafts.show(a)["text"], "A merged note.\n")
+        self.assertEqual(drafts.show(a)["text"], "A merged note.")
 
 
 
@@ -3689,6 +3689,43 @@ class StagerInfoTabTest(DraftsBase):
                 drafts.main(["stage", did, "--dry-run", "--tab", "BROWSERTAB9"])
         self.assertNotIn("drafts_stager.py, Teams app on port", err.getvalue())
         self.assertIn("stager: built-in drafts_stager.py, browser on port 9222, tab BROWSERTAB9", err.getvalue())
+
+
+
+class NoTrailingNewlineTest(DraftsBase):
+    """kit #870: a sent message ended in a blank line; drafts held their text with an added final newline."""
+
+    def md(self, did):
+        return (drafts.ddir(did) / "draft.md").read_text()
+
+    def test_write_holds_the_text_without_a_final_newline(self):
+        did = drafts.new("Test Person", "dns records", [str(self.page)])["id"]
+        drafts.write(did, text="can you add the two DNS records?")
+        self.assertEqual(self.md(did), "can you add the two DNS records?")
+
+    def test_write_trims_final_newlines_it_is_given(self):
+        did = drafts.new("Test Person", "dns records", [str(self.page)])["id"]
+        drafts.write(did, text="can you add the two DNS records?\n\n")
+        self.assertEqual(self.md(did), "can you add the two DNS records?")
+
+    def test_merge_holds_the_joined_text_without_a_final_newline(self):
+        a = self.ready()
+        with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "sess-1111"}):
+            b = drafts.new("Test Person", "wildcards", [str(self.page)], separate=True)["id"]
+            drafts.write(b, text="Also, wildcards work.")
+        drafts.merge(a, [b], force=True)
+        self.assertFalse(self.md(a).endswith("\n"), repr(self.md(a)))
+
+    def test_an_old_verified_draft_rewritten_with_the_same_text_stays_verified(self):
+        did = self.ready()
+        md = drafts.ddir(did) / "draft.md"
+        md.write_text("Hi, can you add the two DNS records?\n")  # as drafts held it before the fix
+        m = drafts.load(did)
+        m["verified_hash"] = drafts.content_hash(m)
+        drafts.save(m)
+        drafts.write(did, text="Hi, can you add the two DNS records?\n")
+        self.assertEqual(md.read_text(), "Hi, can you add the two DNS records?\n")  # bytes untouched
+        self.assertEqual(drafts.state(drafts.load(did)), "verified")
 
 
 if __name__ == "__main__":

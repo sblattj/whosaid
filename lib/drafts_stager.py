@@ -2606,7 +2606,8 @@ def _redact_reason(w: str) -> str:
 async def stage(a) -> dict:
     app = resolve_port(a)
     log(f"port {a.cdp_port}, {'app' if app else 'browser'} mode")
-    plain = strip_mention_literals(open(a.md, encoding="utf-8").read(), a.mention)
+    # kit #870: never a final newline in the box (drafts written before held one): it shows as a blank last line
+    plain = strip_mention_literals(open(a.md, encoding="utf-8").read(), a.mention).rstrip("\r\n")
     html = md_to_html(plain)
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{a.cdp_port}/json/version", timeout=5) as r:
