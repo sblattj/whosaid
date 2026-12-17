@@ -13,6 +13,7 @@ import hashlib
 import http.server
 import json
 import os
+os.environ["WHOSAID_TEAMS_RELAUNCH"] = "0"  # Q849: no test may start or quit the real Teams app
 import re
 import shlex
 import signal
@@ -1634,6 +1635,40 @@ class SnapshotReceipt(SendBase):
         self.assertEqual((out["exit"], out["result"], out["sent"]), (3, "unconfirmed", None), out)
         self.assertEqual([x["event"] for x in self.log()], ["attempt", "unconfirmed"])
         self.no_store("ob-7f3a")
+
+
+class TabEndpointQ849(SendBase):
+    """Q849: the read-back (send --dry-run --tab) goes to the endpoint that lists the tab, even when its port was
+    named for the Teams app; a tab that is there but is not a Teams page says so, with the port."""
+
+    def readback(self, browser_url=None):
+        app = self.fake(pages=0)  # the Teams app: up, but it doesn't hold the tab
+        app.browser = "Edg/150.0"
+        browser = self.fake(url=browser_url) if browser_url else self.fake()  # the browser tab T1 the stager typed into
+        did = self.staged()
+        m = drafts.load(did)
+        with patch.dict(os.environ, {"WHOSAID_BROWSER_CDP_PORT": str(browser.port)}):
+            r = drafts.send(did, approved_by="Test Approver", approval_words="yes send it", decision_id="D-1",
+                            expect_hash=drafts.content_hash(m), expect_thread_id=m["thread_id"], dry_run=True,
+                            tab="T1", cdp_port=app.port)
+        for f in (app, browser):
+            f.no_input(self)
+        return r, app, browser
+
+    def test_readback_named_for_the_app_reads_the_browser_tab(self):
+        r, app, browser = self.readback()
+        self.assertEqual((r.get("ok"), r.get("result"), r.get("target")), (True, "dry-run", "T1"), r)
+        self.assertEqual(app.calls, [], "the app's DevTools socket was opened")
+        self.assertEqual(self.log(), [])
+
+    def test_a_dry_run_never_relaunches_the_app(self):
+        self.assertFalse(dsend.parse_args(["x", "--dry-run"]).relaunch_app)
+        self.assertTrue(dsend.parse_args(["x"]).relaunch_app)
+
+    def test_a_tab_that_is_not_a_teams_page_names_port_and_host(self):
+        r, _app, browser = self.readback(browser_url="https://teams.live.com/v2/")
+        self.assertFalse(r.get("ok"), r)
+        self.assertIn(f"tab T1 on DevTools port {browser.port} is not a Teams page (page, teams.live.com)", r["error"])
 
 
 class ChokePoint(unittest.TestCase):

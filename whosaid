@@ -111,7 +111,7 @@ REPO_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
 
 # Single source of truth for the released version. Bump this alongside the
 # CHANGELOG.md entry and git tag at release time.
-WHOSAID_VERSION="1.75.0"
+WHOSAID_VERSION="1.75.1"
 
 HELPER="$REPO_DIR/lib/transcribe_mlx.py"
 DIARIZER="$REPO_DIR/lib/diarize_sherpa.py"
@@ -1093,6 +1093,10 @@ DRAFTS
   hands off Teams while it types: an Enter or Send from you sends the half-built message, and
   "compose box emptied mid-stage" means check the chat, don't stage again. One draft a
   run; --all --queue stages every verified draft, oldest first. MCP: whosaid_draft_stage.
+  Endpoint (stage and send): --tab goes to whichever DevTools port lists it; else the Teams app
+  (WHOSAID_TEAMS_CDP_PORT, 9333), else the app started or relaunched with that port (never while its
+  mic is in use; WHOSAID_TEAMS_RELAUNCH=0 off, WHOSAID_TEAMS_RELAUNCH_WAIT seconds, default 30), else
+  the browser (WHOSAID_BROWSER_CDP_PORT, 9222), with a stderr line saying why.
   Changing another live session's draft needs --force; a gone session's draft is
   adopted by whoever changes it. mark-sent and drop are soft deletes (list --all).
   One open draft per recipient: new to someone who has one joins it (you become a

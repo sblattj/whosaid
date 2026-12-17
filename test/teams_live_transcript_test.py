@@ -13,6 +13,7 @@ import http.server
 import io
 import json
 import os
+os.environ["WHOSAID_TEAMS_RELAUNCH"] = "0"  # Q849: no test may start or quit the real Teams app
 import shutil
 import subprocess
 import sys

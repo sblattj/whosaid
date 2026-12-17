@@ -13,6 +13,7 @@ them every case is skipped, loudly (WHOSAID_REQUIRE_DOM_TEST=1 turns the skip in
 import http.server
 import json
 import os
+os.environ["WHOSAID_TEAMS_RELAUNCH"] = "0"  # Q849: no test may start or quit the real Teams app
 import shutil
 import subprocess
 import sys

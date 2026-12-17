@@ -70,6 +70,14 @@ def is_running():
         return False
 
 
+def app_installed():
+    """True when the Teams app is installed (Q849: stage and send only start an app that exists)."""
+    if os.environ.get("WHOSAID_TEAMS_APP_PATH"):
+        return os.path.isdir(os.environ["WHOSAID_TEAMS_APP_PATH"])
+    return any(os.path.isdir(os.path.join(d, APP_NAME + ".app"))
+               for d in ("/Applications", os.path.expanduser("~/Applications")))
+
+
 def quit_teams():
     subprocess.run(["osascript", "-e", f'quit app "{APP_NAME}"'], capture_output=True, timeout=30)
 

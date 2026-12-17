@@ -615,14 +615,16 @@ async def _eval_in(c: SenderCDP, sid: str, expr: str):
     return (r.get("result") or {}).get("value")
 
 
-async def find_chat_page(c: SenderCDP, tid: str, want_tab: str | None) -> tuple[str, str, dict]:
-    """The one Teams page whose compose footer has a Send control carrying tid. Never opens a tab."""
+async def find_chat_page(c: SenderCDP, tid: str, want_tab: str | None, port: int | None = None) -> tuple[str, str, dict]:
+    """The one Teams page whose compose footer has a Send control carrying tid. Never opens a tab.
+    Q849: a --tab that is not on this port, or is on it but is not a Teams page, says which, with the port."""
     tabs = (await c.send("Target.getTargets")).get("targetInfos", [])
     pages = [t for t in tabs if t.get("type") == "page" and ds.IS_TEAMS.search(t.get("url", ""))]
     if want_tab:
-        pages = [t for t in pages if t["targetId"] == want_tab]
-        if not pages:
-            raise SendRefused(f"no Teams page {want_tab}")
+        t, why = ds.tab_problem(tabs, want_tab, port)
+        if why:
+            raise SendRefused(why)
+        pages = [t]
     if not pages:
         raise SendRefused("no Teams page is open on this DevTools port; stage the draft first", retry=True)
     hits = []
@@ -667,7 +669,7 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
     async with connect(ws_url, max_size=None, ping_interval=None) as wsock:
         c = SenderCDP(wsock)
         try:
-            target, c.session, btn = await find_chat_page(c, tid, a.tab)
+            target, c.session, btn = await find_chat_page(c, tid, a.tab, a.cdp_port)
             if await c.ev(ds.op("visibility", ds.JS_VISIBILITY)) != "visible":
                 raise SendRefused("the Teams page is hidden; bring it to the front and send again "
                                   "(the sender never raises it)", retry=True)
@@ -831,6 +833,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument("--ws")
     a = p.parse_args(argv)
     a.app_port = None
+    # Q849: the same endpoint order as the stage (app, relaunched app, browser); a dry run (the read-back) only reads,
+    # so it never starts or quits the app
+    a.relaunch_app = not a.dry_run
     if a.cdp_port is None and os.environ.get("WHOSAID_CDP_PORT"):
         try:
             a.cdp_port = int(os.environ["WHOSAID_CDP_PORT"])

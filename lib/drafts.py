@@ -89,6 +89,10 @@ WHOSAID_DRAFTS_STAGER, or the built-in Teams web stager (lib/drafts_stager.py, a
 DevTools port) when that is unset (argv: --chat NAME --md FILE [--attach PAGE ...] [--mention NAME ...]
 [--replace --only-these-attachments] [--new-chat] [--tab ID]) with TEAMS_OUTBOX_LOCK set.
 Turning --mention names into real @mentions is the stager's job. Nothing is sent.
+Endpoint (stage and send, Q849): --tab goes to whichever DevTools port lists it; else the Teams app
+(WHOSAID_TEAMS_CDP_PORT, 9333), else the app started or relaunched with that port (never while its mic is in
+use; WHOSAID_TEAMS_RELAUNCH=0 off, WHOSAID_TEAMS_RELAUNCH_WAIT seconds, default 30), else the browser
+(WHOSAID_BROWSER_CDP_PORT, 9222), with a stderr line saying why.
 
 Stdlib only; stakeholders and stale-check read the workspace search index (search.py).
 """
@@ -3598,12 +3602,17 @@ def stager_info(tab: str | None = None) -> dict:
     if explicit:
         target = f"browser on port {explicit} (WHOSAID_CDP_PORT)" + (f", tab {tab}" if tab else "")
     elif app_up and tab and tab not in _devtools_target_ids(app_port):
-        target = f"browser on port 9222, tab {tab} (the Teams app on port {app_port} does not list it)"
+        target = (f"browser on port {os.environ.get('WHOSAID_BROWSER_CDP_PORT') or '9222'}, tab {tab} "
+                  f"(the Teams app on port {app_port} does not list it)")
     elif app_up:
         target = f"Teams app on port {app_port}" + (f", tab {tab}" if tab else "")
     else:
-        target = ("browser on port 9222" + (f", tab {tab}" if tab else "")
-                  + (f" (no Teams app on port {app_port})" if app_port is not None else ""))
+        bport = os.environ.get("WHOSAID_BROWSER_CDP_PORT") or "9222"
+        relaunch = (not tab and app_port is not None and os.environ.get("WHOSAID_TEAMS_RELAUNCH", "1") != "0")
+        target = (f"browser on port {bport}" + (f", tab {tab}" if tab else "")
+                  + (f" (no Teams app on port {app_port}" + ("; stage first tries to start or relaunch it"
+                                                            if relaunch else "") + ")"
+                     if app_port is not None else ""))
     return {"kind": "built-in", "stager": "built-in drafts_stager.py", "target": target}
 
 

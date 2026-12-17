@@ -8,9 +8,13 @@ websockets server for the protocol) that keeps a small DOM state keyed on the /*
 no Enter key and no click on the fake send button ever happened.
 """
 
+import argparse
+import contextlib
 import http.server
+import io
 import json
 import os
+os.environ["WHOSAID_TEAMS_RELAUNCH"] = "0"  # Q849: no test may start or quit the real Teams app
 import re
 import subprocess
 import sys
@@ -26,6 +30,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 import drafts  # noqa: E402
 import drafts_stager as ds  # noqa: E402
+import teams_launch  # noqa: E402
 
 SCRIPT = str(ROOT / "lib" / "drafts_stager.py")
 
@@ -2924,6 +2929,145 @@ class AppOnlyPort(unittest.TestCase):
             a = ds.parse_args(["--chat", "Ann Lee", "--md", self.md])
             self.assertIs(ds.resolve_port(a), False)
             self.assertEqual(a.cdp_port, 9222)
+
+
+class EndpointOrderQ849(unittest.TestCase):
+    """Q849: stage and send go to the Teams app; a down app is started or relaunched (never during a call) before the
+    browser, and that fall is never silent; --tab goes to whichever endpoint lists it, an explicit port included."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="stager849_port_")
+        self.md = str(Path(self.tmp.name, "d.md"))
+        Path(self.md).write_text("hi")
+        self.fakes: list[FakeTeams] = []
+
+    def tearDown(self):
+        for f in self.fakes:
+            f.close()
+        self.tmp.cleanup()
+
+    def fake(self, **kw):
+        f = FakeTeams(**kw)
+        self.fakes.append(f)
+        return f
+
+    def dead_port(self) -> int:
+        f = FakeTeams(browser="Edg/150.0")
+        port = f.port
+        f.close()
+        return port
+
+    def resolve(self, args, env):
+        err = io.StringIO()
+        with patch.dict(os.environ, {"WHOSAID_CDP_PORT": "", **env}), contextlib.redirect_stderr(err):
+            a = ds.parse_args(["--chat", "Ann Lee", "--md", self.md] + args)
+            app = ds.resolve_port(a)
+        return a, app, err.getvalue()
+
+    def test_explicit_port_without_the_tab_moves_to_the_endpoint_that_lists_it(self):
+        app = self.fake(browser="Edg/150.0", targets=[{"id": "A1", "title": "Chat | x", "url": ds.TEAMS_URL}])
+        browser = self.fake(browser="Chrome/150.0", targets=[{"id": "B1", "title": "Chat | x", "url": ds.TEAMS_URL}])
+        env = {"WHOSAID_TEAMS_CDP_PORT": str(app.port), "WHOSAID_BROWSER_CDP_PORT": str(browser.port)}
+        # the peer's case: the read-back names the app's port, the stager typed into a browser tab
+        a, is_app, err = self.resolve(["--cdp-port", str(app.port), "--tab", "B1"], env)
+        self.assertEqual((a.cdp_port, is_app), (browser.port, False))
+        self.assertIn(f"tab B1 is not on DevTools port {app.port}; using port {browser.port}", err)
+        a, is_app, _ = self.resolve(["--tab", "B1"], {**env, "WHOSAID_CDP_PORT": str(app.port)})  # env form
+        self.assertEqual((a.cdp_port, is_app), (browser.port, False))
+        a, is_app, _ = self.resolve(["--cdp-port", str(browser.port), "--tab", "A1"], env)  # and the other way
+        self.assertEqual((a.cdp_port, is_app), (app.port, True))
+        a, is_app, _ = self.resolve(["--cdp-port", str(browser.port), "--tab", "B1"], env)  # a tab it lists: as given
+        self.assertEqual((a.cdp_port, is_app), (browser.port, False))
+        a, is_app, _ = self.resolve(["--cdp-port", str(browser.port), "--tab", "Z9"], env)  # nowhere: as given
+        self.assertEqual((a.cdp_port, is_app), (browser.port, False))
+
+    def test_a_down_app_is_relaunched_before_the_browser(self):
+        port = self.dead_port()
+        ran = []
+
+        def run(p, **kw):
+            ran.append(p)
+            return {"port": p, "up": True, "action": "relaunched"}, 0
+        probe = lambda p, timeout=1.0: "Edg/150.0" if ran else None  # noqa: E731  the app answers once relaunched
+        with patch.object(teams_launch, "run", run), patch.object(teams_launch, "app_installed", lambda: True, create=True), \
+                patch.object(ds, "probe_browser", probe):
+            a, is_app, err = self.resolve([], {"WHOSAID_TEAMS_CDP_PORT": str(port), "WHOSAID_TEAMS_RELAUNCH": "1"})
+        self.assertEqual(ran, [port])
+        self.assertEqual((a.cdp_port, is_app), (port, True))
+        self.assertIn(f"port {port} was down: relaunched", err)
+
+    def test_a_refused_relaunch_falls_to_the_browser_and_says_so(self):
+        port = self.dead_port()
+        ran = []
+
+        def run(p, **kw):  # teams_launch refuses to quit Teams while its mic is busy (a live call)
+            ran.append(p)
+            return {"port": p, "up": False, "action": "refused"}, 2
+        with patch.object(teams_launch, "run", run), patch.object(teams_launch, "app_installed", lambda: True, create=True):
+            a, is_app, err = self.resolve([], {"WHOSAID_TEAMS_CDP_PORT": str(port), "WHOSAID_TEAMS_RELAUNCH": "1",
+                                               "WHOSAID_BROWSER_CDP_PORT": "9"})
+            self.assertEqual(ran, [port])
+            self.assertEqual((a.cdp_port, is_app), (9, False))
+            self.assertIn("was down: relaunch refused", err)
+            self.assertIn(f"no Teams app on DevTools port {port}; using the browser port 9", err)
+            with self.assertRaises(ds.StagerError) as cm:  # --app-only still refuses, after the relaunch try
+                self.resolve(["--app-only"], {"WHOSAID_TEAMS_CDP_PORT": str(port), "WHOSAID_TEAMS_RELAUNCH": "1"})
+            self.assertEqual(cm.exception.reason, "no_app")
+            self.assertEqual(ran, [port, port])
+
+    def test_no_relaunch_with_a_tab_the_switch_off_or_no_app(self):
+        port = self.dead_port()
+        ran = []
+        run = lambda p, **kw: ran.append(p) or ({"up": True, "action": "launched"}, 0)  # noqa: E731
+        with patch.object(teams_launch, "run", run), patch.object(teams_launch, "app_installed", lambda: True, create=True):
+            env = {"WHOSAID_TEAMS_CDP_PORT": str(port), "WHOSAID_BROWSER_CDP_PORT": "9"}
+            a, _, _ = self.resolve(["--tab", "B1"], {**env, "WHOSAID_TEAMS_RELAUNCH": "1"})  # --tab picks its tab
+            self.assertEqual(a.cdp_port, 9)
+            a, _, err = self.resolve([], {**env, "WHOSAID_TEAMS_RELAUNCH": "0"})
+            self.assertEqual(a.cdp_port, 9)
+            self.assertIn("WHOSAID_TEAMS_RELAUNCH=0", err)
+            # a read-only caller (drafts arrived builds its own args) never starts the app
+            with patch.dict(os.environ, {**env, "WHOSAID_TEAMS_RELAUNCH": "1"}):
+                ds.resolve_port(argparse.Namespace(cdp_port=None, app_port=port, tab=None))
+        with patch.object(teams_launch, "run", run), patch.object(teams_launch, "app_installed", lambda: False, create=True):
+            a, _, err = self.resolve([], {**env, "WHOSAID_TEAMS_RELAUNCH": "1"})
+            self.assertIn("the Teams app is not installed", err)
+        self.assertEqual(ran, [])
+
+    def test_relaunch_app_through_the_real_launcher(self):
+        """relaunch_app drives teams_launch.run itself (its OS seams faked): a busy mic never quits Teams, a stopped
+        Teams is opened with the port, and an app that never answers is reported as not up."""
+        calls = []
+        seams = {"probe": lambda p: None, "is_running": lambda: True, "app_installed": lambda: True,
+                 "watch_call_state": lambda t=10.0: {"mic": True}, "quit_teams": lambda: calls.append("quit"),
+                 "open_teams": lambda p: calls.append(("open", p)), "sleep": lambda s: None, "pages": lambda p: []}
+        env = {"WHOSAID_TEAMS_RELAUNCH": "1", "WHOSAID_TEAMS_RELAUNCH_WAIT": "0"}
+        with patch.multiple(teams_launch, **seams), patch.dict(os.environ, env):
+            self.assertEqual(ds.relaunch_app(9333), (False, "relaunch refused"))
+            self.assertEqual(calls, [], "quit or opened Teams during a call")
+            with patch.object(teams_launch, "watch_call_state", lambda t=10.0: None):  # unreadable: refuse too
+                self.assertEqual(ds.relaunch_app(9333), (False, "relaunch refused"))
+            self.assertEqual(calls, [])
+            answered = []
+            with patch.object(teams_launch, "is_running", lambda: False), \
+                    patch.object(teams_launch, "probe", lambda p: "Edg/150.0" if answered else None), \
+                    patch.object(teams_launch, "open_teams", lambda p: calls.append(("open", p)) or answered.append(1)):
+                self.assertEqual(ds.relaunch_app(9333), (True, "launched"))
+            self.assertEqual(calls, [("open", 9333)])
+            with patch.object(teams_launch, "is_running", lambda: False):  # opened, never answers
+                up, what = ds.relaunch_app(9333)
+            self.assertFalse(up)
+            self.assertIn("did not answer on DevTools port 9333", what)
+
+    def test_tab_problem_says_absent_or_not_a_teams_page(self):
+        targets = [{"targetId": "T1", "type": "page", "url": ds.TEAMS_URL},
+                   {"targetId": "T2", "type": "page", "url": "https://teams.live.com/v2/"},
+                   {"targetId": "T3", "type": "iframe", "url": ds.TEAMS_URL}]
+        self.assertEqual(ds.tab_problem(targets, "T1", 9222)[0]["targetId"], "T1")
+        self.assertEqual(ds.tab_problem(targets, "T9", 9333)[1], "no tab T9 on DevTools port 9333")
+        self.assertEqual(ds.tab_problem(targets, "T2", 9222)[1],
+                         "tab T2 on DevTools port 9222 is not a Teams page (page, teams.live.com)")
+        self.assertIn("(iframe, teams.cloud.microsoft)", ds.tab_problem(targets, "T3", 9222)[1])
 
 
 class StageFile302(unittest.TestCase):

@@ -13,6 +13,7 @@ Run: uv run --quiet --with websockets python test/drafts_sender_dom_test.py
 
 import json
 import os
+os.environ["WHOSAID_TEAMS_RELAUNCH"] = "0"  # Q849: no test may start or quit the real Teams app
 import subprocess
 import sys
 import tempfile

@@ -13,6 +13,7 @@ import asyncio
 import http.server
 import json
 import os
+os.environ["WHOSAID_TEAMS_RELAUNCH"] = "0"  # Q849: no test may start or quit the real Teams app
 import re
 import subprocess
 import sys
@@ -67,8 +68,11 @@ class FakeTeams:
 
         class H(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
-                body = json.dumps({"webSocketDebuggerUrl": f"ws://127.0.0.1:{fake.ws_port}/devtools/browser/x",
-                                   "Browser": "Chrome/140"}).encode()
+                doc = {"webSocketDebuggerUrl": f"ws://127.0.0.1:{fake.ws_port}/devtools/browser/x",
+                       "Browser": "Chrome/140"}
+                if self.path.startswith("/json/list"):  # Q849: --tab finds its endpoint by these ids
+                    doc = [{"id": f"T{i + 1}", "type": "page"} for i in range(len(fake.pages))] + [{"id": "X1"}]
+                body = json.dumps(doc).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
@@ -185,6 +189,23 @@ class ArrivedBase(unittest.TestCase):
         for n in mention:
             argv += ["--mention", n]
         return self.cli(fake, *argv, *extra)
+
+
+class TabEndpointQ849(ArrivedBase):
+    def test_tab_on_another_endpoint_is_read_there(self):
+        """Q849: --tab picks its endpoint; a port named for the app that doesn't hold it moves to the one that does."""
+        app = self.fake()  # up, no Teams pages
+        browser = self.fake(page(own=[(OWN_TEXT, T0 + 5)]))
+        with patch.dict(os.environ, {"WHOSAID_BROWSER_CDP_PORT": str(browser.port)}):
+            rc, r = self.thread(app, "--tab", "T1")
+        self.assertEqual((rc, r["result"], r.get("port")), (0, "arrived", browser.port), r)
+        app.read_only(self)
+        browser.read_only(self)
+
+    def test_tab_missing_names_the_port(self):
+        f = self.fake(page(own=[(OWN_TEXT, T0 + 5)]))
+        rc, r = self.thread(f, "--tab", "T9")
+        self.assertIn(f"no tab T9 on DevTools port {f.port}", json.dumps(r))
 
 
 class Arrived(ArrivedBase):

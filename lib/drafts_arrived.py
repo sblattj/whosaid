@@ -213,7 +213,10 @@ async def read_chat(port: int, tid: str, want_tab: str | None) -> dict:
             tabs = (await c.send("Target.getTargets")).get("targetInfos", [])
             pages = [t for t in tabs if t.get("type") == "page" and ds.IS_TEAMS.search(t.get("url", ""))]
             if want_tab:
-                pages = [t for t in pages if t["targetId"] == want_tab]
+                t, why = ds.tab_problem(tabs, want_tab, port)  # Q849: say which, with the port
+                if why:
+                    raise ArrivedError(why, EXIT_CANNOT_TELL)
+                pages = [t]
             if not pages:
                 raise ArrivedError("no Teams page is open on this DevTools port", EXIT_CANNOT_TELL)
             seen, own, rendered, hits = {}, [], set(), []
@@ -320,7 +323,7 @@ def arrived(draft_id: str | None = None, thread: str | None = None, since: str |
         keys = body_keys(body, mentions)
         if not keys:
             raise ArrivedError("the body is empty")
-        a = argparse.Namespace(cdp_port=cdp_port, app_port=None)
+        a = argparse.Namespace(cdp_port=cdp_port, app_port=None, tab=tab)  # Q849: the tab picks its endpoint
         if a.cdp_port is None and os.environ.get("WHOSAID_CDP_PORT"):
             try:
                 a.cdp_port = int(os.environ["WHOSAID_CDP_PORT"])

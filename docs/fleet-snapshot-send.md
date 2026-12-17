@@ -60,7 +60,9 @@ the file and prints the stager command without running it.
 `--app-only` stages only into the Teams desktop app: when the app's DevTools port
 (`WHOSAID_TEAMS_CDP_PORT`, default 9333) doesn't answer as the app, an explicit port isn't the app's, or
 `--tab` names a tab the app doesn't list, it exits 1 with `reason: "no_app"` and touches nothing (no
-fallback to the browser port).
+fallback to the browser port). When the app's port is down it first tries to start or relaunch the app
+with its DevTools port (never while Teams has its mic in use; `WHOSAID_TEAMS_RELAUNCH=0` turns it off),
+and only then gives up.
 
 `--replace-if-box PREV` replaces only your own earlier stage. `PREV` is that stage's file (same schema; its
 `bodyHash` is required and must match its `body_file`, else exit 2). It implies `--replace`, but

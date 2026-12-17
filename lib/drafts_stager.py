@@ -15,10 +15,15 @@ Usage (the contract in lib/drafts.py):
                    [--replace-if-box-md FILE [--replace-if-box-mention NAME ...] [--replace-if-box-attach FILE ...]]
 Port: --cdp-port N, else $WHOSAID_CDP_PORT, else the Teams desktop app's port ($WHOSAID_TEAMS_CDP_PORT,
 default 9333) when it answers as Edg/ (app mode: picks the chat window, never opens a tab) and holds the --tab
-if one is given (Q1109: a --tab the app doesn't list is the browser's), else 9222 (browser mode). Refuses (exit 2) unless $TEAMS_OUTBOX_LOCK
+if one is given (Q1109: a --tab the app doesn't list is the browser's), else $WHOSAID_BROWSER_CDP_PORT or 9222
+(browser mode). Q849: a --tab goes to the endpoint that lists it, an explicit port included (a stderr note says so).
+With no --tab and the app's port down, the app is first started or relaunched with its port (lib/teams_launch.py:
+never while Teams has its mic in use; $WHOSAID_TEAMS_RELAUNCH=0 turns it off, $WHOSAID_TEAMS_RELAUNCH_WAIT bounds
+the wait, default 30 s), and a fall to the browser says why on stderr. Refuses (exit 2) unless $TEAMS_OUTBOX_LOCK
 names an existing path (`drafts stage` sets it), unless --bypass-outbox.
 --app-only (#302): the port must be the Teams desktop app (every fallback to 9222 above, an explicit port
-that is not the app, and a --tab the app doesn't list are exit 1 reason no_app); nothing is touched.
+that is not the app, and a --tab the app doesn't list are exit 1 reason no_app); nothing is touched. A down app
+port is relaunched first, as above (Q849).
 --replace-if-box-md FILE (#302; implies --replace, not with --edit-sent): the earlier stage's body. Right before
 clearing, a compose box holding text or chips is read (op compose_state) and compared with FILE as the sender compares a
 box with its draft (text, links, mentions and markup; chips need not match; --replace-if-box-mention names the
@@ -3166,6 +3171,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                    help="--edit-sent: edit even when others posted after the message")
     a = p.parse_args(argv)  # argparse exits 2 on usage errors
     a.app_port = None
+    a.relaunch_app = True  # Q849: a down Teams app is started (never during a call) before the browser
     a.focus = a.focus or os.environ.get("WHOSAID_STAGER_FOCUS") == "1"
     a.tab_state = None
     if a.cdp_port is None and os.environ.get("WHOSAID_CDP_PORT"):  # only read the env var when the flag is absent
@@ -3217,35 +3223,110 @@ def resolve_port(a) -> bool:
     return app
 
 
+BROWSER_PORT_ENV = "WHOSAID_BROWSER_CDP_PORT"  # the browser endpoint the app path falls back to (default 9222)
+RELAUNCH_ENV = "WHOSAID_TEAMS_RELAUNCH"  # 0: stage and send never start or relaunch the Teams app (Q849)
+
+
+def browser_port() -> int:
+    """The browser's DevTools port: WHOSAID_BROWSER_CDP_PORT, else 9222."""
+    try:
+        return int(os.environ.get(BROWSER_PORT_ENV) or "9222")
+    except ValueError:
+        return 9222
+
+
+def _app_port() -> int | None:
+    try:
+        return int(os.environ.get("WHOSAID_TEAMS_CDP_PORT") or "9333")
+    except ValueError:
+        return None
+
+
+def tab_problem(targets: list[dict], want: str, port: int | None) -> tuple[dict | None, str | None]:
+    """Q849: the --tab target on this endpoint, or why it can't be used: not on this port at all, or on it but not a
+    Teams page (another target type, or a URL IS_TEAMS doesn't match). The two used to read alike ("no Teams page")."""
+    where = f"DevTools port {port}" if port is not None else "this DevTools port"
+    t = next((t for t in targets if t.get("targetId") == want), None)
+    if t is None:
+        return None, f"no tab {want} on {where}"
+    url = str(t.get("url") or "")
+    if t.get("type") != "page" or not IS_TEAMS.search(url):
+        host = urllib.parse.urlsplit(url).netloc or url[:40] or "no url"
+        return None, f"tab {want} on {where} is not a Teams page ({t.get('type')}, {host})"
+    return t, None
+
+
+def relaunch_app(port: int) -> tuple[bool, str]:
+    """Q849: the Teams app's DevTools port is down: start Teams with it (lib/teams_launch.py), or quit and relaunch a
+    Teams running without it, but only when its mic is verifiably idle (a live call is never dropped; an unreadable
+    mic state refuses). (up, what happened)."""
+    if os.environ.get(RELAUNCH_ENV, "1") == "0":
+        return False, f"{RELAUNCH_ENV}=0"
+    try:
+        import teams_launch
+    except ImportError:
+        return False, "teams_launch is not available"
+    if not teams_launch.app_installed():
+        return False, "the Teams app is not installed"
+    try:
+        res, _code = teams_launch.run(port, wait=float(os.environ.get("WHOSAID_TEAMS_RELAUNCH_WAIT") or "30"))
+    except Exception as exc:  # a failed relaunch falls back like a down app; it never stops the stage by itself
+        return False, f"relaunch failed: {exc}"
+    action = res.get("action") or "failed"
+    if res.get("up"):
+        return True, action
+    if action in ("launched", "relaunched"):
+        return False, f"{action}, but the app did not answer on DevTools port {port} in time"
+    return False, "relaunch " + action  # refused: the mic is busy or unreadable (a call may be live)
+
+
 def _resolve_port(a) -> bool:
     quiet = getattr(a, "app_only", False)  # --app-only never falls back, so it never says "using the browser port"
+    tab = getattr(a, "tab", None)
+    bport = browser_port()
     if a.cdp_port is not None:
-        try:
-            app_port = int(os.environ.get("WHOSAID_TEAMS_CDP_PORT") or "9333")
-        except ValueError:
-            return False
-        if a.cdp_port != app_port:
+        app_port = _app_port()
+        if tab and tab not in port_target_ids(a.cdp_port):
+            # Q849: an explicit port that doesn't hold --tab used to stay put and fail the read-back with "no Teams
+            # page <tab>" (a read-back sent to the app's port while the stager typed into a browser tab). The tab
+            # names its endpoint: use the one that lists it.
+            for p in dict.fromkeys(x for x in (app_port, bport) if x is not None and x != a.cdp_port):
+                if tab in port_target_ids(p):
+                    if not quiet:
+                        print(f"tab {tab} is not on DevTools port {a.cdp_port}; using port {p}, which lists it",
+                              file=sys.stderr)
+                    a.cdp_port = p
+                    break
+        if app_port is None or a.cdp_port != app_port:
             return False
         b = probe_browser(a.cdp_port)
         return bool(b and b.startswith("Edg/"))
     b = probe_browser(a.app_port)
+    if b is None and not tab and getattr(a, "relaunch_app", False):
+        # Q849 order for stage and send: the Teams app; if its port is down, start or relaunch it (never during a
+        # call); only then the browser. An explicit --tab goes to that tab's endpoint, so it never relaunches.
+        up, what = relaunch_app(a.app_port)
+        print(f"the Teams app's DevTools port {a.app_port} was down: {what}", file=sys.stderr)
+        b = probe_browser(a.app_port) if up else None
     if b is not None and b.startswith("Edg/"):
-        tab = getattr(a, "tab", None)
         if tab and tab not in port_target_ids(a.app_port):
             # Q1109: --tab names a tab of another endpoint (the browser): the app's port would say "no tab"
             if quiet:
                 return False
-            print(f"tab {tab} is not in the Teams app on port {a.app_port}; using the browser port", file=sys.stderr)
-            a.cdp_port = 9222
+            print(f"tab {tab} is not in the Teams app on port {a.app_port}; using the browser port {bport}",
+                  file=sys.stderr)
+            a.cdp_port = bport
             return False
         a.cdp_port = a.app_port
         return True
     if quiet:
         return False
     if b is not None:
-        print(f"port {a.app_port} is held by {b or 'an unknown program'}, not the Teams app; using the browser port",
-              file=sys.stderr)
-    a.cdp_port = 9222
+        print(f"port {a.app_port} is held by {b or 'an unknown program'}, not the Teams app; using the browser port "
+              f"{bport}", file=sys.stderr)
+    elif not tab:  # Q849: the fall to the browser is never silent
+        print(f"no Teams app on DevTools port {a.app_port}; using the browser port {bport}", file=sys.stderr)
+    a.cdp_port = bport
     return False
 
 

@@ -682,14 +682,28 @@ whosaid drafts html                             # review page of every open draf
 
   MCP: `whosaid_teams_launch` (params `port`, `check_only`, `force`). Two ports, so the app and your
   everyday browser can both be up: `WHOSAID_TEAMS_CDP_PORT` is the app's (default 9333) and
-  `WHOSAID_CDP_PORT` is the browser's (default 9222). The stager picks the port in this order:
-  `--cdp-port N`, else `WHOSAID_CDP_PORT` (either one is used as is, browser mode, nothing probed);
-  else the app port if it answers as `Edg/` (app mode); else 9222. If the app port answers as
-  something else (a browser you started there), it prints `port N is held by <Browser>, not the Teams
-  app; using the browser port` and uses 9222. In app mode the stager picks the chat window among the
-  Teams pages (title `Chat | <name>`, else any `Chat |` window, else the page that has the search box)
-  and never opens a tab; with no chat window it exits 1 "Teams app is up but no chat window found".
-  In browser mode it takes the first Teams page, else opens one, as before.
+  `WHOSAID_CDP_PORT` is an explicit port to use (`--cdp-port N` on `drafts send` beats it). Stage and
+  send pick the endpoint in this order:
+  1. `--tab ID`: the endpoint that lists that tab. An explicit port is tried first; when it doesn't list
+     the tab, the app port and the browser port are tried, with a stderr note (`tab ID is not on DevTools
+     port N; using port M`). The read-back (`drafts send --dry-run --tab`) and `drafts arrived --tab`
+     follow the same rule.
+  2. An explicit port (`--cdp-port`, else `WHOSAID_CDP_PORT`): used as is (app mode when it is the app's
+     port and answers as `Edg/`).
+  3. The Teams app on its port (default 9333), if it answers as `Edg/` (app mode).
+  4. The app's port is down: the stager starts or relaunches the app with its DevTools port
+     (`whosaid teams launch`, which never quits Teams while its mic is in use, so never during a call) and
+     waits up to `WHOSAID_TEAMS_RELAUNCH_WAIT` seconds (default 30). `WHOSAID_TEAMS_RELAUNCH=0` turns this
+     off. `--app-only` also tries the relaunch before it gives up with `no_app`.
+  5. The browser on `WHOSAID_BROWSER_CDP_PORT` (default 9222). The fall is never silent: stderr says
+     `no Teams app on DevTools port N; using the browser port M`, and why the relaunch didn't happen.
+  If the app port answers as something else (a browser you started there), it prints `port N is held by
+  <Browser>, not the Teams app; using the browser port`. In app mode the stager picks the chat window
+  among the Teams pages (title `Chat | <name>`, else any `Chat |` window, else the page that has the
+  search box) and never opens a tab; with no chat window it exits 1 "Teams app is up but no chat window
+  found". In browser mode it takes the first Teams page, else opens one, as before. A `--tab` that is
+  there but is not a Teams page says so with its port, type and host (`tab T on DevTools port N is not a
+  Teams page (page, teams.live.com)`), instead of "no Teams page T".
 - **Diffing the Teams web and desktop compose boxes.** The stager drives both, and their compose
   footers differ (an older desktop app build named its collapsed compose controls `sendMessageCommands-*`,
   Teams web `newMessageCommands-*`, which the app uses too since 2026-12; the app adds a notice box). `whosaid teams compose-dom capture

@@ -12,6 +12,7 @@ is the fake DevTools endpoint from drafts_arrived_test, which records every CDP 
 
 import json
 import os
+os.environ["WHOSAID_TEAMS_RELAUNCH"] = "0"  # Q849: no test may start or quit the real Teams app
 import subprocess
 import sys
 import tempfile

@@ -3,7 +3,9 @@
 
 import io
 import json
+import os
 import sys
+os.environ["WHOSAID_TEAMS_RELAUNCH"] = "0"  # Q849: no test may start or quit the real Teams app
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
