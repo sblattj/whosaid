@@ -6,8 +6,10 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.76.1] - 2026-12-18
+
 ### Fixed
-- `test/run_all.sh` ran every suite without its test dependencies when none were read from `pyproject.toml` (no `[dependency-groups] test`, an empty one, or a `python3` before 3.11 with no `tomllib`): its guard counted the `uv run --quiet` array, which always passed. It now counts the deps read and stops with exit 2 and a clear message, and reads the list with uv's own python >= 3.11 instead of the first `python3` on PATH. `test/run_all_test.sh` covers each case.
+- `test/run_all.sh` ran every suite without its test dependencies when none were read from `pyproject.toml` (no `[dependency-groups] test`, an empty one, or a `python3` before 3.11 with no `tomllib`): its guard counted the `uv run --quiet` array, which always passed. It now counts the deps read and stops with exit 2 and a clear message, and reads the list with uv's own python >= 3.11 instead of the first `python3` on PATH. `test/run_all_test.sh` covers each case (#309).
 
 ## [1.76.0] - 2026-12-18
 
