@@ -53,6 +53,10 @@ def main() -> int:
         print(f"transcribe_mlx: file not found: {a.audio}", file=sys.stderr)
         return 1
 
+    if sys.platform != "darwin":  # MLX runs on Apple's Metal GPU; pyproject installs it on macOS only (#313)
+        print("transcribe_mlx: MLX speech-to-text runs only on a Mac (Apple Silicon); "
+              f"{sys.platform} can read transcripts made on a Mac but not make new ones", file=sys.stderr)
+        return 2
     import mlx_whisper
     from mlx_whisper.writers import get_writer
 

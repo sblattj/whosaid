@@ -570,12 +570,26 @@ def resolve_model(model: str, download=None, sleep=time.sleep) -> str:
     raise RuntimeError("unreachable")
 
 
+def mac_only_asr(what: str) -> str:
+    """The message for a speech-to-text backend asked for off a Mac (#313): MLX runs on
+    Apple's Metal GPU, and pyproject installs mlx-whisper and parakeet-mlx on macOS only."""
+    return (f"{what} needs MLX speech-to-text, which runs only on a Mac (Apple Silicon); "
+            f"on {sys.platform} whosaid reads, searches and serves transcripts made on a Mac, "
+            "but can't make new ones")
+
+
 def whisper_transcriber(model: str, words: bool = False):
     """words=True asks Whisper for word times so a speaker change can split a segment
     in two (--split-words / WHOSAID_LIVE_SPLIT_WORDS=1). Off by default: it costs decode
     time and switches on hallucination_silence_threshold, which changes live output.
     Without it a segment holding a change is kept whole and flagged mixed."""
-    import mlx_whisper
+    if sys.platform != "darwin":
+        raise AsrUnavailable(mac_only_asr("live transcription (Whisper)"))
+    try:
+        import mlx_whisper
+    except ImportError as err:
+        raise AsrUnavailable(f"live transcription needs mlx-whisper ({err}): pip install whosaid, or "
+                             "run the whosaid launcher, which adds it with uv") from err
     path = resolve_model(model)
 
     def run(samples) -> list[dict]:
@@ -637,6 +651,8 @@ def parakeet_transcriber(model: str, terms=(), boost: bool = True, weight: float
     it. With terms and boost on, every chunk decodes with beam search and the terms boosted
     (Whisper's prompt only reaches its first 30 s window; this reaches every chunk); with
     no terms, or boost off, it decodes greedily, the fastest path."""
+    if sys.platform != "darwin":
+        raise AsrUnavailable(mac_only_asr("--asr parakeet"))
     try:
         import mlx.core as mx
         from parakeet_mlx import Beam, DecodingConfig, Greedy, boost as pboost, from_pretrained

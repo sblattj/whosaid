@@ -405,6 +405,12 @@ def whosaid_transcribe(
     match_threshold: Optional[float] = None,
 ) -> dict:
     """Transcribe + diarize by shelling the CLI, then read the output files."""
+    if sys.platform != "darwin":  # #313: mlx-whisper is installed on macOS only
+        return {
+            "ok": False,
+            "error": live_mod.mac_only_asr("whosaid_transcribe"),
+            "fix": "transcribe on a Mac; whosaid_search, whosaid_meetings, whosaid_context and the other read tools work here",
+        }
     if not Path(audio).exists():
         return {
             "ok": False,

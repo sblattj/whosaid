@@ -163,6 +163,15 @@ warn_if_not_arm64() {
   fi
 }
 
+# MLX speech-to-text runs on Apple's Metal GPU, so it is Mac only (#313). Everything that reads
+# transcripts made on a Mac still works elsewhere.
+require_mac_for_mlx() {  # <what>
+  if [[ "$(uname -s)" != Darwin ]]; then
+    log "ERROR $1 needs MLX speech-to-text, which runs only on a Mac (Apple Silicon). On $(uname -s), whosaid reads, searches and serves transcripts made on a Mac, but can't make new ones."
+    exit 2
+  fi
+}
+
 ensure_uv_and_ffmpeg() {
   if ! command -v uv >/dev/null 2>&1; then
     log "'uv' not found. Run 'whosaid setup' to install verified uv into ~/.local/bin, or install uv and rerun."
@@ -2338,6 +2347,7 @@ cmd_transcribe() {
     exit 1
   fi
 
+  [[ "$REUSE_ASR" == "1" ]] || require_mac_for_mlx "whosaid transcribe"
   warn_if_not_arm64
   ensure_uv_and_ffmpeg
 
@@ -3318,6 +3328,7 @@ cmd_live() {
     [[ "$arg" == --asr=* ]] && asr="${arg#--asr=}"
     prev="$arg"
   done
+  require_mac_for_mlx "whosaid live"
   local extra=()
   [[ "$asr" == parakeet ]] && extra=(--with "$PARAKEET_SPEC")
   exec uv run --quiet --with "$SHERPA_SPEC" --with mlx-whisper --with numpy ${extra[@]+"${extra[@]}"} python "$REPO_DIR/lib/live.py" "$@"

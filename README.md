@@ -121,6 +121,14 @@ package version. Any other subcommand exits 2 and points here, so
 `uvx --from whosaid==X whosaid ...` runs version X or fails, never another install on `PATH`
 (#256). Transcribing, recording and the rest need the `git clone` + `./bootstrap.sh` install.
 
+**On Linux** (x86_64 or aarch64, WSL 2 Ubuntu included) the PyPI package installs without the
+MLX stack: `mlx-whisper` and the `parakeet` extra carry a `sys_platform == 'darwin'` marker, since
+MLX runs on Apple's Metal GPU. There `whosaid-mcp` and `whosaid decisions|topics|drafts` work on
+transcripts made on a Mac (search, context, meetings, people, live transcripts). Making new
+transcripts is Mac only: `whosaid transcribe`, `whosaid live` capture and the MCP
+`whosaid_transcribe` tool say so and exit 2 (or return `ok: false`) instead of failing on an
+import (#313).
+
 ## Commands
 
 | Command | What it does |
