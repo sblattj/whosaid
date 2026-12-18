@@ -1,5 +1,6 @@
 import Charts
 import SwiftUI
+import UniformTypeIdentifiers
 import WhosaidKit
 
 /// Stable per-speaker colors: the same name gets the same color in every view.
@@ -49,6 +50,63 @@ struct MeetingsView: View {
       }
     }
   }
+}
+
+struct ImportAudioButton: View {
+  @Environment(AppModel.self) private var model
+  @State private var choosingAudio = false
+  @State private var importingAudio = false
+  @State private var importMessage: String?
+  @State private var showImportMessage = false
+
+  var body: some View {
+    Button("Import audio", systemImage: "square.and.arrow.down") { choosingAudio = true }
+      .disabled(importingAudio)
+      .help("Add an audio file for background transcription")
+    .fileImporter(isPresented: $choosingAudio,
+                  allowedContentTypes: AudioImport.extensions.compactMap { UTType(filenameExtension: $0) },
+                  allowsMultipleSelection: false) { result in
+      switch result {
+      case .failure(let error):
+        importMessage = error.localizedDescription
+        showImportMessage = true
+      case .success(let files):
+        guard let file = files.first else { return }
+        importingAudio = true
+        let accessed = file.startAccessingSecurityScopedResource()
+        Task {
+          defer { if accessed { file.stopAccessingSecurityScopedResource() } }
+          defer { importingAudio = false; showImportMessage = true }
+          do {
+            guard let workspace = model.paths.workspace else {
+              throw ImportSetupError.message("Choose a workspace in Settings before importing audio.")
+            }
+            let status = try await CLIRunner(whosaid: model.paths.whosaid)
+              .run(["watch", "status", "--into", workspace, "--json"])
+            guard status.status == 0, let json = status.json,
+                  json["installed"]?.bool == true, json["loaded"]?.bool == true,
+                  let folder = json["source"]?.string, !folder.isEmpty,
+                  json["source_readable"]?.bool == true else {
+              throw ImportSetupError.message("The background transcription watcher is not available. Set up and start whosaid watch for this workspace, then try again.")
+            }
+            let destination = URL(fileURLWithPath: folder, isDirectory: true)
+            _ = try await Task.detached { try AudioImport.copy(file, into: destination) }.value
+            importMessage = "The audio was added to the watched recordings folder. Transcription runs in the background; the meeting will appear when it is finished. Previously processed audio may be skipped."
+          } catch {
+            importMessage = error.localizedDescription
+          }
+        }
+      }
+    }
+    .alert("Import audio", isPresented: $showImportMessage) {
+      Button("OK", role: .cancel) {}
+    } message: { Text(importMessage ?? "") }
+  }
+}
+
+private enum ImportSetupError: LocalizedError {
+  case message(String)
+  var errorDescription: String? { if case .message(let text) = self { return text }; return nil }
 }
 
 struct MeetingListRow: View {
