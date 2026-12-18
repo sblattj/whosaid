@@ -497,8 +497,11 @@ class Origins(unittest.TestCase):
         self.env.start()
         os.environ.pop("WHOSAID_TEAMS_ORIGIN", None)
         os.environ.pop("WHOSAID_TEAMS_CACHE", None)
+        self.reader = patch.object(_idb(), "WrappedIndexDB", fake_store(*CHAT_DBS))  # status() lists the dbs
+        self.reader.start()
 
     def tearDown(self):
+        self.reader.stop()
         self.env.stop()
         self.tmp.cleanup()
 
@@ -597,6 +600,100 @@ class Origins(unittest.TestCase):
         before = tc.fingerprint(self.d)
         (self.d / f"{CLOUD}.leveldb" / "000003.log").write_text("more")
         self.assertNotEqual(tc.fingerprint(self.d), before)
+
+
+def fake_store(*names):
+    """A WrappedIndexDB stand-in whose store holds databases with these names and no rows."""
+    class Store:
+        def __init__(self, _ldb, _blob):
+            self.database_ids = [type("D", (), {"name": n, "dbid_no": i})() for i, n in enumerate(names)]
+
+        def __getitem__(self, _n):
+            return type("Db", (), {"object_store_names": []})()
+    return Store
+
+
+CHAT_DBS = ("Teams:replychain-manager:x", "Teams:conversation-manager:x")
+# What the desktop app's store held after it was signed out (#311): service worker, fluid and telemetry
+# databases, no chats.
+SIGNED_OUT_DBS = ("teams-service-worker-v2", "teams-service-worker-telemetry-v2", "fluidDriverCache",
+                  "fluidCodeLoaderCache", "skypexspaces-8:defaultOid:anon.prod.x.undefined.1",
+                  "Teams:telemetry-instrumentation-offline-storage_1_teams.events.data.microsoft.com")
+
+
+def _idb():
+    sys.path.insert(0, str(Path(tc.__file__).parent / "vendor"))
+    from ccl_chromium_reader import ccl_chromium_indexeddb as idb
+    return idb
+
+
+class NoChats(unittest.TestCase):
+    """A signed-out (or reset) desktop app keeps its store but empties it: no replychain-manager or
+    conversation-manager database. cache-status must not call that ok, and live must say why (#311)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name) / "MSTeams"
+        self.settings = root / "app_settings.json"
+        self.d = root / "EBWebView" / "WV2Profile_tfw" / "IndexedDB"
+        ldb = self.d / f"{CLASSIC}.leveldb"
+        ldb.mkdir(parents=True)
+        (ldb / "000003.log").write_text("x")
+        self.env = patch.dict(os.environ, {"WHOSAID_CACHE_DIR": str(Path(self.tmp.name) / "c")})
+        self.env.start()
+        os.environ.pop("WHOSAID_TEAMS_ORIGIN", None)
+        os.environ.pop("WHOSAID_TEAMS_CACHE", None)
+
+    def tearDown(self):
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def test_status_is_not_ok_without_chat_databases(self):
+        with patch.object(_idb(), "WrappedIndexDB", fake_store(*SIGNED_OUT_DBS)):
+            st = tc.status(self.d)
+        self.assertFalse(st["ok"], st)
+        self.assertIs(st["chats"], False)
+        self.assertIn("no chats", st["error"])
+        self.assertIn("sign in", st["hint"])
+
+    def test_status_is_ok_with_chat_databases(self):
+        with patch.object(_idb(), "WrappedIndexDB", fake_store(*SIGNED_OUT_DBS, *CHAT_DBS)):
+            st = tc.status(self.d)
+        self.assertTrue(st["ok"], st)
+        self.assertIs(st["chats"], True)
+
+    def test_live_names_the_signed_out_app(self):
+        self.settings.write_text(json.dumps({"active_users": [], "theme": "x"}))
+        with patch.object(_idb(), "WrappedIndexDB", fake_store(*SIGNED_OUT_DBS)):
+            with self.assertRaises(tc.CacheError) as e:
+                tc.load(self.d, use_cache=False)
+            st = tc.status(self.d)
+        msg = str(e.exception)
+        self.assertIn("signed out", msg)
+        self.assertNotIn("stores chats differently", msg)
+        self.assertIn("signed out", st["error"])
+
+    def test_without_app_settings_it_says_signed_out_or_reset(self):
+        with patch.object(_idb(), "WrappedIndexDB", fake_store(*SIGNED_OUT_DBS)):
+            with self.assertRaises(tc.CacheError) as e:
+                tc.read_store(self.d)
+        self.assertIn("signed out or", str(e.exception))
+
+    def test_a_signed_in_app_with_no_chats_yet_is_not_called_signed_out(self):
+        self.settings.write_text(json.dumps({"active_users": [{"id": "x"}]}))
+        with patch.object(_idb(), "WrappedIndexDB", fake_store(*SIGNED_OUT_DBS)):
+            with self.assertRaises(tc.CacheError) as e:
+                tc.read_store(self.d)
+        self.assertNotIn("is signed out", str(e.exception))
+
+    def test_cli_status_exits_1(self):
+        import contextlib
+        import io
+        out = io.StringIO()
+        with patch.dict(os.environ, {"WHOSAID_TEAMS_CACHE": str(self.d)}), \
+                patch.object(_idb(), "WrappedIndexDB", fake_store(*SIGNED_OUT_DBS)), contextlib.redirect_stdout(out):
+            self.assertEqual(tc.main(["status", "--json"]), 1)
+        self.assertIs(json.loads(out.getvalue())["chats"], False)
 
 
 @unittest.skipUnless(os.environ.get("WHOSAID_TEAMS_CACHE_IT") == "1", "set WHOSAID_TEAMS_CACHE_IT=1 to read the real cache")

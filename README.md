@@ -1078,7 +1078,7 @@ whosaid teams live --chat "release" --since 3d --limit 20
 whosaid teams chats --since 7d             # conversations, newest first, with the last message
 whosaid teams sync ~/meetings --dry-run    # what would land in the workspace
 whosaid teams sync ~/meetings              # write cache messages the workspace lacks
-whosaid teams cache-status                 # where the cache is, when Teams last wrote it
+whosaid teams cache-status                 # where the cache is, when Teams last wrote it, whether it holds chats
 ```
 
 `--json` on each gives machine output (`teams live` messages carry `account`, the signed-in account
@@ -1129,7 +1129,9 @@ points at a different IndexedDB directory (`off` disables the cache in `whosaid 
 browser profile's when you use Teams on the web. Teams keeps its store under the site it runs at,
 `teams.microsoft.com` or `teams.cloud.microsoft` (where Teams web now runs); when the directory
 holds both, the one written last is read, and `--origin` or `WHOSAID_TEAMS_ORIGIN` picks one
-(`whosaid teams cache-status` says which it read). Over MCP,
+(`whosaid teams cache-status` says which it read). Signing out of the desktop app empties its chat databases but keeps the store, so
+`cache-status` also lists the databases. With no chats it says `ok: false` and `chats: false` and exits 1, and
+`teams live` names the cause (signed out, per the app's `app_settings.json`) (#311). Over MCP,
 `whosaid_teams_live` reads the same data. `whosaid drafts stage` and `mark-sent --check` also look
 at the cache, so a message you sent minutes ago counts before it is ingested. It is your own
 data on your own disk, but check your organization's policy before syncing chats into files.

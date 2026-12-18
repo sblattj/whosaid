@@ -164,6 +164,30 @@ def fingerprint(d: Path) -> str:
     return h.hexdigest()
 
 
+CHAT_DBS = ("replychain-manager", "conversation-manager")
+
+
+def signed_out(d: Path) -> bool | None:
+    """True when the desktop app's app_settings.json (MSTeams/, three levels above its IndexedDB dir) lists
+    no active user; None when there is no such file (a browser profile, a copied store)."""
+    try:
+        users = json.loads((d.parent.parent.parent / "app_settings.json").read_text()).get("active_users")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return isinstance(users, list) and not users
+
+
+def no_chats_error(d: Path, dbs) -> str:
+    """Why a store with no chat databases has none. Signing out of Teams empties its store but keeps the
+    service worker and telemetry databases, so the store looks fresh while holding nothing to read."""
+    missing = " / ".join(n for n in CHAT_DBS if n not in dbs)
+    out = signed_out(d)
+    why = ("the Teams desktop app is signed out (app_settings.json lists no active user)" if out
+           else "Teams has not synced any chats into it yet" if out is False
+           else "Teams is signed out or its cache was reset")
+    return f"the Teams cache holds no chats (no {missing} database): {why}"
+
+
 def status(path=None) -> dict:
     d = cache_dir(path)
     ldb = _leveldb(d)
@@ -173,10 +197,22 @@ def status(path=None) -> dict:
                         "(and WHOSAID_TEAMS_ORIGIN to pick teams.microsoft.com or teams.cloud.microsoft)"}
     files = [f for f in ldb.iterdir() if f.is_file()]
     newest = max((f.stat().st_mtime for f in files), default=0)
-    return {"ok": True, "cache": str(d), "origin": _host(ldb.name.removesuffix(".leveldb")), "files": len(files),
-            "bytes": sum(f.stat().st_size for f in files),
-            "written_at": datetime.fromtimestamp(newest, timezone.utc).isoformat()[:19] + "Z",
-            "written_seconds_ago": int(time.time() - newest)}
+    res = {"ok": True, "cache": str(d), "origin": _host(ldb.name.removesuffix(".leveldb")), "files": len(files),
+           "bytes": sum(f.stat().st_size for f in files),
+           "written_at": datetime.fromtimestamp(newest, timezone.utc).isoformat()[:19] + "Z",
+           "written_seconds_ago": int(time.time() - newest)}
+    try:  # a signed-out app keeps a fresh store with no chats in it, so freshness alone is not ok (#311)
+        dbs = read_dbs(lambda dbs, _rows: set(dbs), d)
+    except CacheError as e:
+        return {**res, "ok": False, "chats": None, "error": str(e),
+                "hint": "retry in a moment; Teams may be mid-write"}
+    res["chats"] = all(n in dbs for n in CHAT_DBS)
+    res["databases"] = len(dbs)
+    if not res["chats"]:
+        res.update(ok=False, error=no_chats_error(d, dbs),
+                   hint="sign in to the Teams desktop app and open a chat, or point WHOSAID_TEAMS_CACHE "
+                        "at a store that holds chats")
+    return res
 
 
 # ---- reading the IndexedDB store -------------------------------------------------------
@@ -266,9 +302,8 @@ def read_dbs(reader, path=None):
 def read_store(path=None) -> dict:
     """Raw conversations, reply chains and profiles from a copy of the store."""
     def chats(dbs, rows):
-        if "replychain-manager" not in dbs or "conversation-manager" not in dbs:
-            raise CacheError("the Teams cache has no replychain-manager / conversation-manager database; "
-                             "this Teams version stores chats differently")
+        if not all(n in dbs for n in CHAT_DBS):
+            raise CacheError(no_chats_error(cache_dir(path), dbs))
         return {"conversations": rows("conversation-manager", "conversations"),
                 "replychains": rows("replychain-manager", "replychains")
                 + rows("replychain-manager", "replychains-2"),
