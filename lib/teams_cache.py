@@ -169,12 +169,14 @@ CHAT_DBS = ("replychain-manager", "conversation-manager")
 
 def signed_out(d: Path) -> bool | None:
     """True when the desktop app's app_settings.json (MSTeams/, three levels above its IndexedDB dir) lists
-    no active user; None when there is no such file (a browser profile, a copied store)."""
+    no active user; None when there is no such file (a browser profile, a copied store) or it holds no user list."""
     try:
         users = json.loads((d.parent.parent.parent / "app_settings.json").read_text()).get("active_users")
     except (OSError, ValueError, AttributeError):
         return None
-    return isinstance(users, list) and not users
+    if not isinstance(users, list):  # no user list at all says nothing either way
+        return None
+    return not users
 
 
 def no_chats_error(d: Path, dbs) -> str:

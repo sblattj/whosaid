@@ -686,6 +686,14 @@ class NoChats(unittest.TestCase):
                 tc.read_store(self.d)
         self.assertNotIn("is signed out", str(e.exception))
 
+    def test_settings_without_a_user_list_are_unknown(self):
+        for body in ({}, {"active_users": None}, {"active_users": "x"}, []):
+            self.settings.write_text(json.dumps(body))
+            with patch.object(_idb(), "WrappedIndexDB", fake_store(*SIGNED_OUT_DBS)):
+                with self.assertRaises(tc.CacheError) as e:
+                    tc.read_store(self.d)
+            self.assertIn("signed out or its cache was reset", str(e.exception), body)
+
     def test_cli_status_exits_1(self):
         import contextlib
         import io
