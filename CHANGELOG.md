@@ -6,6 +6,11 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.75.7] - 2026-12-18
+
+### Fixed
+- The PyPI package could not install on Linux. On the default target (manylinux_2_17) the resolve failed, since `mlx-whisper` needs `mlx` and `mlx` has no wheel there; on Ubuntu 22.04+ (glibc 2.35+) it resolved but pulled `mlx`, `mlx-whisper`, `torch` and the NVIDIA CUDA wheels, none of which whosaid can use off a Mac. `mlx-whisper` and the `parakeet` extra now carry a `sys_platform == 'darwin'` marker, so Linux (x86_64 and aarch64, WSL 2 Ubuntu included) installs without them, and `whosaid-mcp` and `whosaid decisions|topics|drafts` run there. What needs MLX says it is Mac only instead of failing on an import: `whosaid transcribe` (except `--reuse-asr`) and `whosaid live` capture exit 2, `lib/transcribe_mlx.py` exits 2, the live Whisper and Parakeet backends raise their "unavailable" error, and the MCP `whosaid_transcribe` tool returns `ok: false`. The Apple Silicon resolve is unchanged. `test/linux_install_test.py` resolves for both Linux architectures with uv and checks every Mac-only message (#313).
+
 ## [1.75.6] - 2026-12-17
 
 ### Fixed
