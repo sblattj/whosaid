@@ -160,7 +160,8 @@ class MacOnlyMessages(unittest.TestCase):
                 out = tool(str(audio), outdir=d)
             self.assertFalse(out["ok"])
             self.assertIn("runs only on a Mac", out["error"])
-            self.assertEqual(out["fix"], mcp_server._MAC_ONLY_FIX)
+            # #314: the launcher can use opt-in cloud speech-to-text, so the fix names it
+            self.assertEqual(out["fix"], mcp_server._MAC_ONLY_CLI_FIX)
 
 
 if __name__ == "__main__":

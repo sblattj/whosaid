@@ -304,11 +304,20 @@ def part_path(out: str) -> str:
     return os.path.join(d, f".{name}.part")
 
 
-def finalize_cmd(webm: str, part: str, no_mic: bool, started: str | None = None) -> list[str]:
+def source_tag(url: str) -> str | None:
+    """`whosaid:app=browser:<host>` for the description tag, so cloud speech-to-text can tell a
+    Teams meeting (always a work recording) from other audio. None when the URL has no host."""
+    host = (urlparse(url or "").hostname or "").lower()
+    return f"whosaid:app=browser:{host}" if host else None
+
+
+def finalize_cmd(webm: str, part: str, no_mic: bool, started: str | None = None,
+                 source: str | None = None) -> list[str]:
     """ffmpeg argv: webm -> m4a at `part`. -f mp4 since `part` ends in .part.
 
     `started` (UTC ISO 8601) becomes the creation_time tag, which dates the
     meeting folder on ingest; without it ingest falls back to the mtime.
+    `source` (source_tag) becomes the description tag lib/asr_cloud.py reads.
     """
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "warning", "-y", "-i", webm]
     if no_mic:
@@ -317,6 +326,8 @@ def finalize_cmd(webm: str, part: str, no_mic: bool, started: str | None = None)
         cmd += ["-ac", "2", "-c:a", "aac", "-b:a", "128k", "-metadata", f"comment={CHANNEL_TAG}"]
     if started:
         cmd += ["-metadata", f"creation_time={started}"]
+    if source:
+        cmd += ["-metadata", f"description={source}"]
     return cmd + ["-f", "mp4", part]
 
 
@@ -1000,7 +1011,7 @@ def flatten(webm: str, wav: str) -> int:
 
 
 def finalize(webm: str, out: str, no_mic: bool, elapsed: float, started: str | None = None,
-             segments: int = 1, in_call: bool = False) -> int:
+             segments: int = 1, in_call: bool = False, source: str | None = None) -> int:
     """webm -> --out via a .part sibling. Returns the exit code for "no file"."""
     if not os.path.exists(webm) or os.path.getsize(webm) == 0:
         log("nothing captured; no file written")
@@ -1016,7 +1027,7 @@ def finalize(webm: str, out: str, no_mic: bool, elapsed: float, started: str | N
             log(f"joined {n} recorder segments")
         else:
             log("warning: could not join recorder segments; converting as is")
-    rc = subprocess.run(finalize_cmd(src, part, no_mic, started), stdin=subprocess.DEVNULL).returncode
+    rc = subprocess.run(finalize_cmd(src, part, no_mic, started, source), stdin=subprocess.DEVNULL).returncode
     if rc != 0 or not os.path.exists(part) or os.path.getsize(part) == 0:
         if os.path.exists(part):
             os.remove(part)
@@ -1446,7 +1457,7 @@ def main(argv: list[str] | None = None) -> int:
         sess["cdp"].close()
         log(f"stopped: {reason}")
         rc = finalize(webm, a.out, a.no_mic, time.monotonic() - start, started, segments,
-                      in_call=bool(tracker.armed))
+                      in_call=bool(tracker.armed), source=source_tag(sess["page"].get("url", "")))
         if rc != EXIT_OK:
             return rc
         return EXIT_TAB_CLOSED if reason == "tab-closed" else EXIT_OK

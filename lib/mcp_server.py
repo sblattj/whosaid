@@ -381,6 +381,11 @@ def _diarization_reason(proc) -> str:
 # 1) whosaid_transcribe
 # ---------------------------------------------------------------------------
 _MAC_ONLY_FIX = "transcribe on a Mac; whosaid_search, whosaid_meetings, whosaid_context and the other read tools work here"
+# #314: the launcher can send personal recordings to opt-in cloud speech-to-text when MLX can't run,
+# so when it says Mac only, say how to turn that on (`whosaid help cloud`).
+_MAC_ONLY_CLI_FIX = ("transcribe on a Mac, or turn on cloud speech-to-text for personal recordings "
+                     "(WHOSAID_CLOUD_ASR=fallback, see `whosaid help cloud`); whosaid_search, "
+                     "whosaid_meetings, whosaid_context and the other read tools work here")
 
 
 @mcp.tool(
@@ -511,7 +516,7 @@ def whosaid_transcribe(
     if transcript_text is None:
         combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).lower()
         if "runs only on a mac" in combined:
-            fix = _MAC_ONLY_FIX
+            fix = _MAC_ONLY_CLI_FIX
         elif "not cached" in combined or "setup" in combined or "download" in combined:
             fix = "run: whosaid setup"
         elif "apple silicon" in combined or "arm64" in combined or os.uname().machine != "arm64":

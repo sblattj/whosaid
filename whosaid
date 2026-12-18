@@ -167,9 +167,29 @@ warn_if_not_arm64() {
 # transcripts made on a Mac still works elsewhere.
 require_mac_for_mlx() {  # <what>
   if [[ "$(uname -s)" != Darwin ]]; then
-    log "ERROR $1 needs MLX speech-to-text, which runs only on a Mac (Apple Silicon). On $(uname -s), whosaid reads, searches and serves transcripts made on a Mac, but can't make new ones."
+    log "ERROR $1 needs MLX speech-to-text, which runs only on a Mac (Apple Silicon). On $(uname -s), whosaid reads, searches and serves transcripts made on a Mac, but can't make new ones unless you turn on cloud speech-to-text for personal recordings (WHOSAID_CLOUD_ASR=fallback; see: whosaid help cloud)."
     exit 2
   fi
+}
+
+# Where speech-to-text runs for one file: prints `local` or `cloud` (lib/asr_cloud.py decide).
+# Cloud is off unless a setting turns it on, and work recordings stay local unless their own
+# switch says so; a refusal (nothing allowed can run) exits 4 with the reason on stderr.
+asr_where() {  # <audio> <outdir> [--cloud|--local] [--work|--personal]
+  local audio="$1" out="$2" where rc=0
+  shift 2
+  if [[ -z "$WHOSAID_PY" ]]; then
+    printf 'local\n'  # cloud speech-to-text needs Python 3.11+; without it only MLX can run
+    return 0
+  fi
+  where="$("$WHOSAID_PY" "$REPO_DIR/lib/asr_cloud.py" decide "$audio" --outdir "$out" "$@")" || rc=$?
+  if [[ "$rc" -eq 2 || "$rc" -eq 4 ]]; then
+    exit "$rc"
+  elif [[ "$rc" -ne 0 || ( "$where" != local && "$where" != cloud ) ]]; then
+    log "ERROR could not decide where speech-to-text runs for $audio (asr_cloud.py exit $rc)."
+    exit 1
+  fi
+  printf '%s\n' "$where"
 }
 
 ensure_uv_and_ffmpeg() {
@@ -453,6 +473,9 @@ USAGE
                                         Record every call unattended, from login on;
                                         run | uninstall | status manage it.
   whosaid help | -h | --help           This message.
+  whosaid help cloud                   Opt-in cloud speech-to-text: settings, privacy.
+  whosaid cloud-status [--json]        Cloud speech-to-text settings for this folder and
+                                        whether its key is set (never prints the key).
 
 TRANSCRIBE FLAGS
   -o, --outdir DIR    Output directory (default: alongside each input file).
@@ -522,7 +545,16 @@ TRANSCRIBE FLAGS
                        to diarization (re-diarize without re-transcribing; errors if the
                        json is missing; incompatible with --no-diarize).
       --diarize        Force diarization on (default already on).
+      --cloud          Use cloud speech-to-text for this run even where MLX can run (still
+                       needs DEEPGRAM_API_KEY and a recording that may go: see below).
+      --local          Never use the cloud on this run, whatever the settings say.
+      --personal       This recording is personal, so cloud speech-to-text may take it.
+      --work           This recording is work: it stays local unless
+                       WHOSAID_CLOUD_ASR_WORK=allow. Unmarked recordings count as work.
   -h, --help          This message.
+
+  Cloud speech-to-text is off by default; `whosaid help cloud` explains how to turn it on
+  for a machine that can't run MLX (Linux, WSL, an Intel Mac) and what leaves the machine.
 
   Diarization auto-detects the speaker count, writes <base>.speaker-cards.txt with
   a few representative snippets per speaker (so you can tell who each one is), and
@@ -1290,6 +1322,56 @@ cmd_install() {
 }
 
 # ---- doctor --------------------------------------------------------------------
+cmd_help_cloud() {
+  cat <<'EOF'
+whosaid cloud speech-to-text (opt-in, off by default)
+
+Local MLX speech-to-text needs a Mac with Apple Silicon. On Linux, WSL or an Intel Mac,
+whosaid can send PERSONAL recordings to Deepgram (Nova-3) instead. Speaker diarization,
+voice matching and everything after it still run on this machine.
+
+TURN IT ON
+  DEEPGRAM_API_KEY                     the key, set in your shell's environment (never on
+                                       a command line; whosaid never prints it)
+  export WHOSAID_CLOUD_ASR=fallback    use the cloud only where MLX can't run
+         WHOSAID_CLOUD_ASR=always      use it even where MLX can run
+         WHOSAID_CLOUD_ASR=off         the default: never
+  or per workspace, in whosaid.toml:
+    [transcribe]
+    cloud = "fallback"                 off | fallback | always
+    recordings = "personal"            this workspace holds personal recordings
+  One run: whosaid transcribe --cloud FILE, or --local to keep it on this machine.
+
+WORK RECORDINGS STAY LOCAL
+  A recording counts as work unless it is marked personal: --personal on the run, or
+  recordings = "personal" in the workspace's whosaid.toml. --work, and anything
+  `whosaid record` captured from Teams (the app or a Teams tab), always count as work.
+  Work recordings go to the cloud only with their own switch:
+    WHOSAID_CLOUD_ASR_WORK=allow       (or cloud_work = true under [transcribe])
+  Where MLX can run, a work recording falls back to it; where it can't, whosaid refuses
+  (exit 4) and says why. Nothing is sent before every check passes.
+
+WHAT LEAVES THE MACHINE
+  Only the audio, as 16 kHz mono FLAC chunks of up to 20 minutes, plus your workspace
+  vocabulary terms (sent as keyterms) and the language. It goes to api.us.deepgram.com,
+  which processes in the US only, with mip_opt_out=true, so Deepgram keeps no copy of the
+  audio or transcript and doesn't use it to train. File names, speaker names, voiceprints
+  and transcripts never leave. Each request has a wall-clock deadline and a bounded retry.
+  Deepgram bills your account per audio minute.
+
+TUNING (rarely needed)
+  WHOSAID_CLOUD_ASR_CHUNK_SECONDS  chunk length, default 1200 (Deepgram stops after 10
+                                   minutes of processing per request)
+  WHOSAID_CLOUD_ASR_TIMEOUT        seconds per request, default 660
+  WHOSAID_CLOUD_ASR_RETRIES        attempts per chunk, default 3 (backoff 2 s, doubling;
+                                   only timeouts, network errors, 408, 429 and 5xx retry)
+  WHOSAID_CLOUD_ASR_MODEL          Deepgram model, default nova-3
+  WHOSAID_LOCAL_ASR=off            treat this Mac as unable to run MLX (too little memory)
+
+  whosaid cloud-status shows what applies in the current folder.
+EOF
+}
+
 cmd_doctor() {
   echo "whosaid doctor"
   echo "=============="
@@ -1308,6 +1390,11 @@ cmd_doctor() {
     echo "✓ python: $WHOSAID_PY ($("$WHOSAID_PY" -c 'import sys; print("%d.%d.%d" % sys.version_info[:3])' 2>/dev/null || echo unknown))"
   else
     echo "✗ python: no Python >= 3.11 found — fix: uv python install 3.13, or set WHOSAID_PYTHON=/path/to/python3.11+"
+  fi
+
+  # Opt-in cloud speech-to-text (off by default): mode, and key presence only, never the key.
+  if [[ -n "$WHOSAID_PY" ]]; then
+    "$WHOSAID_PY" "$REPO_DIR/lib/asr_cloud.py" status --doctor --outdir "$PWD" 2>/dev/null || true
   fi
 
   if command -v brew >/dev/null 2>&1; then
@@ -2012,13 +2099,16 @@ record_app_audio() {
   fi
 
   if [[ "$no_mic" == 1 ]]; then
-    ffmpeg -hide_banner -loglevel warning -y -i "$tmpdir/app.wav" -ac 1 ${ctime_meta[@]+"${ctime_meta[@]}"} -c:a aac -b:a 96k "$out"
+    ffmpeg -hide_banner -loglevel warning -y -i "$tmpdir/app.wav" -ac 1 ${ctime_meta[@]+"${ctime_meta[@]}"} \
+      -metadata description="whosaid:app=$app" -c:a aac -b:a 96k "$out"
   else
     # error, not warning: join otherwise logs "Guessed Channel Layout" per mono input.
-    # The comment tag tells the diarizer which channel is which (lib/stereo_channels.py).
+    # The comment tag tells the diarizer which channel is which (lib/stereo_channels.py); the
+    # description tag names the app, so lib/asr_cloud.py keeps a Teams call off the cloud.
     ffmpeg -hide_banner -loglevel error -y -i "$tmpdir/mic.wav" -i "$tmpdir/app.wav" \
       -filter_complex "[0:a][1:a]join=inputs=2:channel_layout=stereo[a]" -map "[a]" \
-      -metadata comment="whosaid:channels=mic,app" ${ctime_meta[@]+"${ctime_meta[@]}"} -c:a aac -b:a 128k "$out"
+      -metadata comment="whosaid:channels=mic,app" ${ctime_meta[@]+"${ctime_meta[@]}"} \
+      -metadata description="whosaid:app=$app" -c:a aac -b:a 128k "$out"
   fi
   rm -rf "$tmpdir"
 }
@@ -2301,6 +2391,7 @@ cmd_transcribe() {
   local ANCHOR_THRESHOLD=""
   local ME="${WHOSAID_OWNER:-}"
   local VOCAB=() CORRECTIONS=()
+  local ASR_FLAGS=()
   local AUDIO=()
 
   while [[ $# -gt 0 ]]; do
@@ -2317,6 +2408,7 @@ cmd_transcribe() {
       --no-diarize) DIARIZE=0; shift ;;
       --diarize)    DIARIZE=1; shift ;;
       --reuse-asr)  REUSE_ASR=1; shift ;;
+      --cloud|--local|--work|--personal) ASR_FLAGS+=("$1"); shift ;;
       --speakers)   SPEAKERS="$2"; shift 2 ;;
       --min-speakers) MIN_SPEAKERS="$2"; shift 2 ;;
       --max-speakers) MAX_SPEAKERS="$2"; shift 2 ;;
@@ -2347,12 +2439,16 @@ cmd_transcribe() {
     exit 1
   fi
 
-  [[ "$REUSE_ASR" == "1" ]] || require_mac_for_mlx "whosaid transcribe"
-  warn_if_not_arm64
+  if [[ " ${ASR_FLAGS[*]-} " == *" --cloud "* && " ${ASR_FLAGS[*]-} " == *" --local "* ]] \
+    || [[ " ${ASR_FLAGS[*]-} " == *" --work "* && " ${ASR_FLAGS[*]-} " == *" --personal "* ]]; then
+    log "ERROR --cloud and --local (and --work and --personal) can't be combined."
+    exit 1
+  fi
   ensure_uv_and_ffmpeg
 
   log "model=$MODEL  lang=$LANG_CODE  format=$FORMAT  diarize=$DIARIZE  (GPU/Metal via MLX)"
   SECONDS=0
+  local warned_arm64=0
   for audio in "${AUDIO[@]}"; do
     [[ -f "$audio" ]] || { log "file not found: $audio"; exit 1; }
     local out="${OUTDIR:-$(dirname "$audio")}"
@@ -2381,9 +2477,25 @@ cmd_transcribe() {
       helper_args+=(--initial-prompt "$vocab_prompt")
     fi
 
+    local where=local
+    if [[ "$REUSE_ASR" != "1" ]]; then
+      where="$(asr_where "$audio" "$out" ${ASR_FLAGS[@]+"${ASR_FLAGS[@]}"})" || exit $?
+      if [[ "$where" == local ]]; then
+        require_mac_for_mlx "whosaid transcribe"
+        [[ "$warned_arm64" == 1 ]] || warn_if_not_arm64
+        warned_arm64=1
+      fi
+    fi
+
     local uv_err uv_rc=0 uv_status=()
     if [[ "$REUSE_ASR" == "1" ]]; then
       log "reusing existing transcript: $out/$base.json (ASR skipped)"
+    elif [[ "$where" == cloud ]]; then
+      # Opt-in cloud speech-to-text (lib/asr_cloud.py): same output files as the MLX helper.
+      local cloud_rc=0
+      "$WHOSAID_PY" "$REPO_DIR/lib/asr_cloud.py" transcribe "${helper_args[@]}" \
+        ${ASR_FLAGS[@]+"${ASR_FLAGS[@]}"} || cloud_rc=$?
+      [[ "$cloud_rc" -eq 0 ]] || exit "$cloud_rc"
     else
       uv_err="$(mktemp "${TMPDIR:-/tmp}/whosaid-uv.XXXXXX")"
       # Keep progress/warnings live on stderr, preserve stdout for callers, and
@@ -3492,7 +3604,11 @@ case "${1:-}" in
     exec uv run --quiet --with "mcp[cli]>=2,<3" --with "websockets>=12" python "$REPO_DIR/lib/mcp_server.py"
     ;;
   help|-h|--help|"")
-    cmd_help
+    if [[ "${2:-}" == cloud ]]; then cmd_help_cloud; else cmd_help; fi
+    ;;
+  cloud-status)
+    [[ -n "$WHOSAID_PY" ]] || { echo "whosaid: no Python >= 3.11 found; set WHOSAID_PYTHON=/path/to/python3.11+" >&2; exit 1; }
+    exec "$WHOSAID_PY" "$REPO_DIR/lib/asr_cloud.py" status --outdir "$PWD" "${@:2}"
     ;;
   transcribe)
     # Explicit alias for the default action (#18): `whosaid transcribe FILE ...`

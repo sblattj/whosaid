@@ -30,8 +30,10 @@ command.
 - **Meetings, interviews, calls, podcasts** — get a transcript where every turn is attributed to a
   person, not just a wall of text.
 - **Privacy by construction** — audio, text, and voice embeddings never leave your Mac. The only
-  cloud step is one you opt into: `[summarizer] engine = "claude"` sends each transcript's text to
-  Anthropic to draft action items. Leave it unset and nothing is sent.
+  cloud steps are ones you opt into: `[summarizer] engine = "claude"` sends each transcript's text
+  to Anthropic to draft action items, and [cloud speech-to-text](#cloud-speech-to-text-opt-in-for-machines-that-cant-run-mlx)
+  sends a personal recording's audio to Deepgram on a machine that can't run MLX. Leave them
+  unset and nothing is sent.
 - **Your name on your own lines** — a one-time ~45s voice enrollment teaches whosaid your voice, so
   your turns read as your name instead of `SPEAKER_00`.
 - **Tells you how many people spoke** — the number of distinct speakers is auto-detected and
@@ -127,7 +129,56 @@ MLX runs on Apple's Metal GPU. There `whosaid-mcp` and `whosaid decisions|topics
 transcripts made on a Mac (search, context, meetings, people, live transcripts). Making new
 transcripts is Mac only: `whosaid transcribe`, `whosaid live` capture and the MCP
 `whosaid_transcribe` tool say so and exit 2 (or return `ok: false`) instead of failing on an
-import (#313).
+import (#313), unless you turn on
+[cloud speech-to-text](#cloud-speech-to-text-opt-in-for-machines-that-cant-run-mlx) for personal
+recordings.
+
+### Cloud speech-to-text (opt-in, for machines that can't run MLX)
+
+On Linux, WSL or an Intel Mac, `whosaid transcribe` can send **personal** recordings to
+[Deepgram](https://deepgram.com) Nova-3 instead of running Whisper on MLX. It is off by default,
+and diarization, voice matching and everything after it still run on your machine. The output
+files (`.txt`, `.srt`, `.vtt`, `.tsv`, `.json`) are written by the same writer code the MLX path
+uses, so the rest of whosaid can't tell them apart.
+
+```bash
+# DEEPGRAM_API_KEY set in your shell's environment (whosaid never prints it)
+export WHOSAID_CLOUD_ASR=fallback          # cloud only where MLX can't run; `always`; `off` (default)
+whosaid transcribe --personal memo.m4a     # --personal: this recording may leave the machine
+```
+
+Or per workspace, in `whosaid.toml`:
+
+```toml
+[transcribe]
+cloud = "fallback"         # off | fallback | always
+recordings = "personal"    # this workspace holds personal recordings
+# cloud_work = true        # the separate switch for work recordings (off by default)
+```
+
+- **Work recordings stay local.** A recording counts as work unless it is marked personal
+  (`--personal`, or `recordings = "personal"`). `--work`, and anything `whosaid record` captured
+  from Teams (the app, or a Teams tab in the browser), always count as work. Work recordings go
+  to the cloud only with their own switch, `WHOSAID_CLOUD_ASR_WORK=allow` (or `cloud_work = true`).
+  Where MLX can run, a refused recording falls back to it; where it can't, whosaid exits 4 and says
+  why. Nothing is sent before every check passes.
+- **Where MLX can run, the cloud is never picked on its own.** `fallback` only kicks in where MLX
+  can't run (or with `WHOSAID_LOCAL_ASR=off`, for a Mac without the memory for it). Use `always`,
+  or `--cloud` on one run, to ask for it explicitly; `--local` keeps a run on the machine.
+- **What leaves the machine:** only the audio, as 16 kHz mono FLAC chunks of up to 20 minutes,
+  plus your `[transcribe] vocabulary` terms (sent as keyterms) and the language. File names,
+  speaker names, voiceprints and transcripts never leave. The audio goes to
+  `api.us.deepgram.com`, Deepgram's US-only endpoint, with `mip_opt_out=true`, so Deepgram keeps
+  no copy of the audio or transcript and does not train on it. No other host is accepted.
+- **Limits:** each chunk gets a wall-clock deadline (`WHOSAID_CLOUD_ASR_TIMEOUT`, default 660 s)
+  and up to `WHOSAID_CLOUD_ASR_RETRIES` attempts (default 3, backoff doubling from 2 s, only for
+  timeouts, network errors, 408, 429 and 5xx). A bad key (401/403), no credit (402) or a chunk
+  that is too big (413) fails at once with a plain message.
+- **Cost:** Deepgram bills your account per audio minute (pre-recorded Nova-3 is about $0.26 an
+  hour of audio on pay-as-you-go as of December 2026).
+
+`whosaid cloud-status` shows what applies in the current folder (the key only as set or not set),
+`whosaid doctor` prints one line for it, and `whosaid help cloud` has the full list of settings.
 
 ## Commands
 
@@ -2124,6 +2175,8 @@ the absolute path to the `whosaid` script for `command` if it is not on the clie
 | `--absorb-threshold F` | Cosine similarity at which a *still-unnamed* cluster is folded into a known voice, merging phantom splits of one person. Default `0.85`. Applies to voices *not placed* in this meeting (see `--placed-absorb-threshold`). |
 | `--placed-absorb-threshold F` | Lower absorb bar for a voice *already placed* in this meeting (it owns a cluster): a still-unnamed cluster folds into it at cosine `F` when most of its talk time is closest to that voice (seconds-weighted `talk_share` gate, [#77](https://github.com/sblattj/whosaid/issues/77)) and it is closer to that voice's own cluster than to its voiceprint by `0.035` (`sibling_sim`). Needs per-turn voiceprints, so `relabel --auto` and `--no-chunk` fall back to `--absorb-threshold`. Default `0.70`. |
 | `--no-diarize` | Skip diarization; write the plain transcript only. |
+| `--cloud` / `--local` | Use [cloud speech-to-text](#cloud-speech-to-text-opt-in-for-machines-that-cant-run-mlx) on this run even where MLX can run, or never on this run. |
+| `--personal` / `--work` | Mark the recording personal (cloud speech-to-text may take it) or work (stays local unless `WHOSAID_CLOUD_ASR_WORK=allow`). Unmarked counts as work. |
 
 ### Environment variables
 
@@ -2155,6 +2208,11 @@ the absolute path to the `whosaid` script for `command` if it is not on the clie
 | `WHOSAID_TEAMS_ORIGIN` | Which Teams store in that directory to read: `teams.microsoft.com` or `teams.cloud.microsoft` (default: whichever Teams wrote last). Same as `--origin` on `whosaid teams live/chats/sync/cache-status`. |
 | `WHOSAID_BIN` | The `whosaid` command the watcher runs (default: the script that launched `whosaid watch`). |
 | `WHOSAID_COMMITMENTS_HOOK` | Default hook for dev-commitments extraction (`ingest --commitments`), overridden per-run by `--hook`. Receives the transcript on stdin plus `WHOSAID_SPEAKERS`/`WHOSAID_ROLES`. |
+| `WHOSAID_CLOUD_ASR` | Cloud speech-to-text: `off` (default), `fallback` (only where MLX can't run) or `always`; beats `[transcribe] cloud`. See [Cloud speech-to-text](#cloud-speech-to-text-opt-in-for-machines-that-cant-run-mlx). |
+| `WHOSAID_CLOUD_ASR_WORK` | `allow` lets work recordings (unmarked ones included) go to the cloud; `deny` (default) keeps them local. Beats `[transcribe] cloud_work`. |
+| `DEEPGRAM_API_KEY` | The Deepgram key cloud speech-to-text sends with each request. Never printed or logged. |
+| `WHOSAID_LOCAL_ASR` | `off` treats this Mac as unable to run MLX, so `WHOSAID_CLOUD_ASR=fallback` uses the cloud (for a Mac without the memory for Whisper large-v3). |
+| `WHOSAID_CLOUD_ASR_CHUNK_SECONDS`, `WHOSAID_CLOUD_ASR_TIMEOUT`, `WHOSAID_CLOUD_ASR_RETRIES`, `WHOSAID_CLOUD_ASR_MODEL` | Cloud chunk length (default 1200 s), per-request deadline (660 s), attempts per chunk (3) and Deepgram model (`nova-3`). |
 | `HF_HOME` | Hugging Face cache location (where the Whisper model lands). |
 | `SHERPA_DIARIZE_CACHE` | Diarization model cache location (default: `~/.cache/sherpa-diarization`). |
 

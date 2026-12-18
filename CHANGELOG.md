@@ -6,6 +6,9 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Added
+- Opt-in cloud speech-to-text for machines that can't run the local MLX path (Linux, WSL, an Intel Mac, or a Mac with `WHOSAID_LOCAL_ASR=off`). With `WHOSAID_CLOUD_ASR=fallback` (or `always`, or `[transcribe] cloud` in `whosaid.toml`, or `--cloud` on one run) and `DEEPGRAM_API_KEY` set, `whosaid transcribe` sends the audio to Deepgram Nova-3 on its US-only endpoint `api.us.deepgram.com` with `mip_opt_out=true` (no copy kept), as 16 kHz mono FLAC chunks of up to 20 minutes, and writes the same `.txt/.srt/.vtt/.tsv/.json` files the MLX path writes (its writers, vendored under `lib/vendor/mlx_whisper_writers`). Diarization stays local. It is off by default, and `fallback` never picks the cloud where MLX can run. Work recordings stay local: a recording counts as work unless `--personal` or `[transcribe] recordings = "personal"` marks it personal, and `--work` and Teams recordings (the app or a Teams tab, now tagged by `whosaid record`) always count as work; they go up only with `WHOSAID_CLOUD_ASR_WORK=allow` or `cloud_work = true`. Each request has a wall-clock deadline and a bounded retry with backoff; bad key, no credit and too-large chunk errors are plain. `whosaid cloud-status`, a `whosaid doctor` line and `whosaid help cloud` show the settings (the key only as set or not set). Off a Mac, the MCP `whosaid_transcribe` tool hands the run to the launcher, which applies the same rules, and its Mac-only fix names the cloud setting (#314).
+
 ## [1.75.7] - 2026-12-18
 
 ### Fixed
