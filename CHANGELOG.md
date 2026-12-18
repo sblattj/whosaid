@@ -6,6 +6,8 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.75.6] - 2026-12-17
+
 ### Fixed
 - `teams live`, `teams chats` and `teams sync` failed with "this Teams version stores chats differently" when the Teams desktop app was signed out. Signing out empties the chat databases but keeps the store, and the store format had not changed. The error now gives the real cause: "the Teams desktop app is signed out (app_settings.json lists no active user)", or "signed out or its cache was reset" for a store with no `app_settings.json` beside it. `teams cache-status` used to call such a store ok. It now lists the store's databases, reports `chats` and `databases`, and returns `ok: false` and exits 1 when there are no chat databases (#311).
 
