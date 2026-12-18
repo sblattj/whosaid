@@ -380,6 +380,9 @@ def _diarization_reason(proc) -> str:
 # ---------------------------------------------------------------------------
 # 1) whosaid_transcribe
 # ---------------------------------------------------------------------------
+_MAC_ONLY_FIX = "transcribe on a Mac; whosaid_search, whosaid_meetings, whosaid_context and the other read tools work here"
+
+
 @mcp.tool(
     name="whosaid_transcribe",
     description=_DESC_TRANSCRIBE,
@@ -405,12 +408,10 @@ def whosaid_transcribe(
     match_threshold: Optional[float] = None,
 ) -> dict:
     """Transcribe + diarize by shelling the CLI, then read the output files."""
-    if sys.platform != "darwin":  # #313: mlx-whisper is installed on macOS only
-        return {
-            "ok": False,
-            "error": live_mod.mac_only_asr("whosaid_transcribe"),
-            "fix": "transcribe on a Mac; whosaid_search, whosaid_meetings, whosaid_context and the other read tools work here",
-        }
+    # #313: off a Mac with no launcher to ask (the PyPI package), say MLX is Mac only. With a
+    # launcher, it decides: it says the same when it can't transcribe here (see below).
+    if sys.platform != "darwin" and not WHOSAID.exists():
+        return {"ok": False, "error": live_mod.mac_only_asr("whosaid_transcribe"), "fix": _MAC_ONLY_FIX}
     if not Path(audio).exists():
         return {
             "ok": False,
@@ -509,7 +510,9 @@ def whosaid_transcribe(
     transcript_text = _read_text_or_none(transcript_txt)
     if transcript_text is None:
         combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).lower()
-        if "not cached" in combined or "setup" in combined or "download" in combined:
+        if "runs only on a mac" in combined:
+            fix = _MAC_ONLY_FIX
+        elif "not cached" in combined or "setup" in combined or "download" in combined:
             fix = "run: whosaid setup"
         elif "apple silicon" in combined or "arm64" in combined or os.uname().machine != "arm64":
             fix = "run whosaid_doctor (whosaid needs Apple Silicon / arm64)"

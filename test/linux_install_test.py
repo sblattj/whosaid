@@ -142,10 +142,25 @@ class MacOnlyMessages(unittest.TestCase):
         except ImportError as err:
             self.skipTest(f"mcp not installed: {err}")
         tool = getattr(mcp_server.whosaid_transcribe, "fn", mcp_server.whosaid_transcribe)
-        with mock.patch.object(sys, "platform", "linux"):
-            out = tool("/no/such.wav")
-        self.assertFalse(out["ok"])
-        self.assertIn("only on a Mac", out["error"])
+        with tempfile.TemporaryDirectory() as d:
+            audio = Path(d) / "a.wav"
+            audio.write_bytes(b"")
+            # the PyPI package: no launcher to ask
+            with mock.patch.object(sys, "platform", "linux"), \
+                    mock.patch.object(mcp_server, "WHOSAID", Path(d) / "no-launcher"):
+                out = tool(str(audio))
+            self.assertFalse(out["ok"])
+            self.assertIn("only on a Mac", out["error"])
+            # a launcher decides (a faked CLI keeps working off a Mac); its Mac-only line comes through
+            cli = Path(d) / "whosaid"
+            cli.write_text("#!/bin/sh\necho 'whosaid: ERROR whosaid transcribe needs MLX speech-to-text, "
+                           "which runs only on a Mac (Apple Silicon).' >&2\nexit 2\n")
+            cli.chmod(0o755)
+            with mock.patch.object(sys, "platform", "linux"), mock.patch.object(mcp_server, "WHOSAID", cli):
+                out = tool(str(audio), outdir=d)
+            self.assertFalse(out["ok"])
+            self.assertIn("runs only on a Mac", out["error"])
+            self.assertEqual(out["fix"], mcp_server._MAC_ONLY_FIX)
 
 
 if __name__ == "__main__":
