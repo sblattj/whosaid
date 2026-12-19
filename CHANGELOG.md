@@ -6,6 +6,9 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Added
+- A verified draft can go to a new Teams group chat. A fleet outbox stage file and snapshot receipt can name `members` with no `threadId`. `drafts stage-file` then stages into New message to exactly those people and stops with `reason: "chat_exists"` before typing when they already have a chat (the stager's new `--only-new-chat`). `drafts send --snapshot` presses Send once, only on a page whose one Send control carries a new-chat id and whose To field holds exactly the members. Its receipt keeps the same fields, with `thread_id` set to the chat the send made, and the approval echo carries `members`. When no real chat id shows after the send it is exit 3, unconfirmed, never a retry. The approval rules are unchanged: no plain send words, no send. `whosaid teams find --members-file F --json` lists the chats you share with those people, with every member, from the Teams desktop cache (`as_of` is the cache write time), so an outbox can reuse one. An unreadable cache is exit 1, never an empty list (#315).
+
 ## [1.76.1] - 2026-12-18
 
 ### Fixed

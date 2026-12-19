@@ -44,6 +44,8 @@ the type `other` that a hidden or background surface reports, is never used. Thi
   file, and the sender matches chips by name, so a copy with another name won't match.
 - `mentions` lists the full names to @mention, in order. An `@Name` in the body with no matching entry
   is refused (it would paste as plain text).
+- For a chat that doesn't exist yet, give `members` (the people to make it with, each once, as the To picker
+  shows them; never you) in place of `threadId`, which is then `null` or absent. See [A new chat](#a-new-chat).
 - `app` (optional) must be `teams`. `bodyHash` (optional) must be the SHA-256 of `body_file`'s bytes;
   a mismatch is refused, since the body changed after the stage file was written. Other keys are ignored.
 
@@ -82,6 +84,7 @@ is sent through the app. A refusal the caller acts on carries a stable `reason`:
 - `no_app`: `--app-only` and no Teams desktop app (nothing touched).
 - `box_not_empty`: the compose box already holds text and neither `--replace` nor `--replace-if-box` was given.
 - `box_not_ours`: `--replace-if-box PREV` and the box holds something other than `PREV` (nothing cleared).
+- `chat_exists`: a stage file with `members`, and these people already have a chat (nothing typed).
 
 The exit codes are:
 
@@ -104,7 +107,8 @@ Sending is off unless `WHOSAID_DRAFTS_SEND=1`. `RECEIPT` is the outbox's snapsho
 | `approval`, `version` | non-blank |
 | `app` | `teams` |
 | `destination` | the chat name |
-| `threadId` | a real chat id, as above; the Send button must carry it |
+| `threadId` | a real chat id, as above; the Send button must carry it. `null` or absent with `members` |
+| `members` | optional, for a chat this send makes (#315): a non-empty list of names, each once; never with a `threadId` |
 | `body_file` | absolute path to the approved body |
 | `attachments` | `[{name, hash, path}]`: `name` is a plain file name (the chip name), `hash` the SHA-256 of `path`'s bytes |
 | `mentions` | optional; a list of names, in order |
@@ -145,6 +149,48 @@ The other results:
   before doing anything else.
 - a press that posted more than one copy: exit 3, `result: "unconfirmed"`, `ok: false`, `sent: true`,
   `mid: null`, and `error` says `posted N copies`. Nothing is pressed again.
+
+## A new chat
+
+A draft for people who have no chat together yet (#315) names them instead of a thread. Find out first
+whether they have one, so you send there rather than make a second chat:
+
+```
+whosaid teams find --members-file MEMBERS.json --json
+```
+
+`MEMBERS.json` is a JSON list of names (`["Ann Lee", "Bo Chen"]`). The command reads the Teams desktop app's
+offline cache, read-only, and prints `{"as_of": "<UTC, with Z>", "chats": [{"thread", "members"}]}`: every
+chat you are in whose members include all of those names (case aside), each with all its other members (never
+you; a member the cache has no name for keeps their raw id). `as_of` is when the cache was last written. A
+chat whose members are exactly the names is the one to reuse. No match is `"chats": []`, exit 0. An
+unreadable cache (no store, a signed-out app, no chats) is exit 1 with nothing on stdout, never an empty
+list, so a caller can't read "no chat" into a cache it couldn't read. A bad members file is exit 2.
+
+With no chat to reuse:
+
+1. **Stage** with a stage file that has `members` and no `threadId`. `stage-file` runs the stager with
+   `--new-chat --only-new-chat`: New message, the To picker picks each member, and the stager goes on only
+   when Teams shows a new chat (a `19:preview-` id). When Teams opens a chat these people already have, it
+   stops before the compose box with `reason: "chat_exists"`. A staged result adds `members` and
+   `new_chat: true`, and its `thread_id` is `null`.
+2. **Send** with a receipt that has `members` and `threadId: null`. The approval rules are the same: the
+   words must be a plain send, the hashes must hold, one decision sends once. The sender looks for exactly
+   one Teams page whose single Send control carries a `19:preview-` id and whose To field holds exactly the
+   members, nobody missing and nobody else. When the To field holds them but the Send control carries a
+   real thread id, they already have a chat and it refuses. It checks the To field again right before the
+   press, and presses once.
+3. **Receipt.** After the press it waits (the confirm window, `WHOSAID_SENDER_CONFIRM`) for the chat's real
+   thread id: two agreeing reads of a real id, never the preview, and for two or more members never a 1:1.
+   A confirmed send prints the same fields as above, with `thread_id` set to the **new** chat's id, and the
+   `approval` echo carries `threadId: null` and `members`. The send log's `attempt` line has `members` and
+   `thread_id: null`; its `sent` line has the new `thread_id`. When the message showed but no real id did,
+   the send is exit 3, `result: "unconfirmed"`, `retry: false`: it was likely made, so never send it again;
+   find the chat with `teams find`.
+
+The tests drive a fake Teams page. What a real New message pane does after Send (that its Send control
+carries a preview id, and that the open chat then shows the real one) was seen by the stager live, not by
+the sender: the first live new-chat send is the human's own.
 
 ## Was it posted? (`drafts posted`)
 

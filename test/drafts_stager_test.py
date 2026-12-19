@@ -1748,6 +1748,45 @@ class EndToEnd(unittest.TestCase):
         self.assertTrue(f.compose.startswith("Hi **Ann**"))
         f.never_sent(self)
 
+    # ---- #315: --only-new-chat, for a fleet outbox draft whose members have no chat yet ----
+    def test_only_new_chat_stages_a_chat_that_does_not_exist_yet(self):
+        f = self.fake(rail=["Zed"], people=["Alice Adams", "Bob Brown"])
+        r = self.run_stager(f, "--new-chat", "--only-new-chat", chat="Alice Adams, Bob Brown")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(f.to_chips, ["Alice Adams", "Bob Brown"])
+        out = self.out(r)
+        self.assertIs(out.get("new_chat"), True)
+        self.assertNotIn("existing_chat", out)
+        self.assertNotIn("thread_id", out)
+        self.assertTrue(f.compose.startswith("Hi **Ann**"))
+        f.never_sent(self)
+
+    def test_only_new_chat_refuses_a_chat_they_already_have_before_typing(self):
+        f = self.fake(rail=["Zed"], people=["Alice Adams", "Bob Brown"],
+                      picker_chats={"Alice Adams|Bob Brown": "19:ab@thread.v2"})
+        r = self.run_stager(f, "--new-chat", "--only-new-chat", chat="Alice Adams, Bob Brown")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertEqual(self.out(r), {"sent": False, "reason": "chat_exists"})
+        self.assertIn("already have a chat", r.stderr)
+        self.assertNotIn("paste", f.ops)
+        self.assertEqual(f.compose, "")
+        f.never_sent(self)
+
+    def test_only_new_chat_restage_into_the_pane_it_left_continues(self):  # the #296 rerun path, --replace
+        f = self.earlier_new_chat(["Alice Adams", "Bob Brown"], people=["Alice Adams", "Bob Brown"])
+        r = self.run_stager(f, "--new-chat", "--only-new-chat", "--replace", chat="Alice Adams, Bob Brown")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIs(self.out(r).get("new_chat"), True)
+        self.assertEqual(sorted(f.to_chips), ["Alice Adams", "Bob Brown"])
+        self.assertTrue(f.compose.startswith("Hi **Ann**"))
+        f.never_sent(self)
+
+    def test_only_new_chat_needs_new_chat(self):
+        f = self.fake(people=["Ann Lee"])
+        r = self.run_stager(f, "--only-new-chat")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertNotIn("paste", f.ops)
+
     def test_new_chat_three_people_with_and_resolves_to_their_chat(self):
         f = self.fake(rail=["Zed"], people=["Alice Adams", "Bob Brown", "Carol Cole"],
                       picker_chats={"Alice Adams|Bob Brown|Carol Cole": "19:abc@thread.v2"})

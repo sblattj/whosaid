@@ -3381,7 +3381,8 @@ def reexec_without_websockets(module: str, verb: str, argv: list[str]) -> None:
 
 def read_stage_file(path: str | os.PathLike) -> dict:
     """A stage file from an outbox outside this store: {id, destination, threadId, body_file,
-    attachments: [absolute paths of the original files], mentions: [names]}, optionally app ("teams") and
+    attachments: [absolute paths of the original files], mentions: [names]}, or for a chat that doesn't exist
+    yet (#315) members: [names] in place of threadId (see stage_file_members); optionally app ("teams") and
     bodyHash (sha256 of body_file's bytes, checked when present). Other keys are ignored. Raises DraftsError
     on anything that must not reach the browser; returns it checked, with bodyHash computed."""
     try:
@@ -3390,11 +3391,12 @@ def read_stage_file(path: str | os.PathLike) -> dict:
         raise DraftsError(f"stage file unreadable: {type(exc).__name__}") from None
     if not isinstance(rec, dict):
         raise DraftsError("stage file is not a JSON object")
-    for k in ("id", "destination", "threadId", "body_file"):
+    members = stage_file_members(rec)
+    for k in ("id", "destination", "body_file") + (() if members else ("threadId",)):
         v = rec.get(k)
         if not isinstance(v, str) or not v.strip() or "\n" in v or "\r" in v:
             raise DraftsError(f"stage file needs a single-line {k}")
-    if not STAGE_FILE_THREAD.match(rec["threadId"].strip()):
+    if not members and not STAGE_FILE_THREAD.match(rec["threadId"].strip()):
         raise DraftsError("stage file threadId is not a real Teams chat id")
     body = Path(rec["body_file"])
     if not body.is_absolute():
@@ -3419,9 +3421,30 @@ def read_stage_file(path: str | os.PathLike) -> dict:
         raise DraftsError("stage file attachments must be a list of absolute paths to existing files")
     if not isinstance(ments, list) or not all(isinstance(x, str) and x.strip() and "\n" not in x for x in ments):
         raise DraftsError("stage file mentions must be a list of single-line names")
-    return {"id": rec["id"].strip(), "destination": rec["destination"].strip(), "threadId": rec["threadId"].strip(),
+    return {"id": rec["id"].strip(), "destination": rec["destination"].strip(),
+            "threadId": None if members else rec["threadId"].strip(), "members": members,
             "body_file": str(body), "attachments": list(atts), "mentions": list(ments),
             "bodyHash": got}
+
+
+def stage_file_members(rec: dict) -> list[str] | None:
+    """#315: the members of a stage file for a chat that doesn't exist yet, or None for a chat named by its
+    threadId. Members are a list of single-line names, each once, that the stager's To picker reads back as the
+    same list, with threadId null or absent. A stage file with a threadId stages into that chat whatever its
+    members say (the kit keeps a draft's members once it has found their chat). Raises DraftsError."""
+    if rec.get("members") is None or rec.get("threadId") is not None:
+        return None
+    mem = rec["members"]
+    if not isinstance(mem, list) or not mem or not all(
+            isinstance(x, str) and x.strip() and "\n" not in x and "\r" not in x for x in mem):
+        raise DraftsError("stage file members must be a non-empty list of single-line names")
+    mem = [x.strip() for x in mem]
+    if len({x.casefold() for x in mem}) != len(mem):
+        raise DraftsError("stage file members names someone twice")
+    import drafts_stager as ds
+    if ds.split_members(", ".join(mem)) != mem:
+        raise DraftsError("stage file members has a name the To picker would split into two people")
+    return mem
 
 
 def read_prev_stage_file(path: str | os.PathLike) -> dict:
@@ -3458,7 +3481,7 @@ def read_prev_stage_file(path: str | os.PathLike) -> dict:
 
 
 # Machine-readable refusals the built-in stager tags (#302): its last stdout line is {"sent": false, "reason": R}
-STAGER_REASONS = ("no_app", "box_not_empty", "box_not_ours")
+STAGER_REASONS = ("no_app", "box_not_empty", "box_not_ours", "chat_exists")
 
 
 def _stager_reason(stdout: str) -> str | None:
@@ -3491,11 +3514,15 @@ def stage_file(path: str | os.PathLike, dry_run: bool = False, tab: str | None =
         prev = read_prev_stage_file(replace_if_box) if replace_if_box is not None else None
     except DraftsError as exc:
         return {"id": None, "staged": False, "exit": 2, "error": str(exc)}
-    out = {"id": sf["id"], "to": sf["destination"], "thread_id": sf["threadId"], "bodyHash": sf["bodyHash"]}
+    out = {"id": sf["id"], "to": sf["destination"], "thread_id": sf["threadId"], "bodyHash": sf["bodyHash"],
+           **({"members": sf["members"]} if sf["members"] else {})}
     if (ddir(sf["id"]) / "draft.json").exists():
         return {**out, "staged": False, "exit": 1, "error": f"{sf['id']} is also a whosaid draft: stage it with "
                 "`whosaid drafts stage`, or use a new id"}
-    argv = ["--chat", sf["destination"], "--thread-id", sf["threadId"], "--md", sf["body_file"]]
+    if sf["members"]:  # #315: New message to exactly these people; a chat they already have is chat_exists
+        argv = ["--chat", ", ".join(sf["members"]), "--new-chat", "--only-new-chat", "--md", sf["body_file"]]
+    else:
+        argv = ["--chat", sf["destination"], "--thread-id", sf["threadId"], "--md", sf["body_file"]]
     for a in sf["attachments"]:
         argv += ["--attach", a]
     for x in sf["mentions"]:
@@ -3544,10 +3571,14 @@ def stage_file(path: str | os.PathLike, dry_run: bool = False, tab: str | None =
             or res["chars"] <= 0:
         return {**out, "staged": False, "exit": 1, "stager": tail[0],
                 "error": "the stager exited 0 without a result showing the text in the compose box: not staged"}
+    if sf["members"] and res.get("new_chat") is not True:
+        return {**out, "staged": False, "exit": 1, "stager": tail[0],
+                "error": "the stager did not say the open chat is a new chat for these members: not staged"}
     warn = mention_warning(sf["id"], res)
     # where it staged (#302); a WHOSAID_DRAFTS_STAGER that doesn't say gives null
     return {**out, "staged": True, "exit": 0, "result": "staged", "surface": res.get("surface"),
-            "target": res.get("target"), "stager": tail[0], **({"warnings": [warn]} if warn else {})}
+            "target": res.get("target"), "stager": tail[0], **({"new_chat": True} if sf["members"] else {}),
+            **({"warnings": [warn]} if warn else {})}
 
 
 def mention_warning(draft_id: str, res: object) -> str | None:

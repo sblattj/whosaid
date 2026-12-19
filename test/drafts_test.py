@@ -3513,6 +3513,56 @@ class StageFileTest(DraftsBase):
         self.assertEqual((out["exit"], out["staged"]), (2, False), out)
         self.assertEqual(self.calls(), [])
 
+    # ---- #315: a stage file for a chat that doesn't exist yet names its members, no thread ----
+    def test_members_and_no_thread_open_new_message_to_exactly_them(self):
+        out = self.cli(str(self.stage_file(threadId=None, destination="Ann Lee and Bo Chen",
+                                           members=["Ann Lee", "Bo Chen"])), "--dry-run")
+        self.assertEqual((out["exit"], out["result"]), (0, "dry-run"), out)
+        argv = out["would_run"]
+        tail = argv[argv.index("--chat"):]
+        self.assertEqual(tail[:6], ["--chat", "Ann Lee, Bo Chen", "--new-chat", "--only-new-chat", "--md",
+                                    str(self.root / "body.md")])
+        self.assertNotIn("--thread-id", argv)
+        self.assertEqual((out["thread_id"], out["members"]), (None, ["Ann Lee", "Bo Chen"]))
+
+    def test_a_new_chat_stage_needs_the_stagers_word_that_the_chat_is_new(self):
+        sf = str(self.stage_file(threadId=None, members=["Ann Lee", "Bo Chen"]))
+        out = self.cli(sf)  # the fake stager staged but did not say new_chat
+        self.assertEqual((out["exit"], out["staged"]), (1, False), out)
+        self.assertIn("new chat", out["error"])
+        self.fake_stager('{"sent": false, "chat": "Chat", "chars": 35, "new_chat": true}')
+        out = self.cli(sf)
+        self.assertEqual((out["exit"], out["staged"], out["new_chat"]), (0, True, True), out)
+        [_, call] = self.calls()
+        self.assertIn("--only-new-chat", call["argv"])
+
+    def test_members_with_a_thread_stage_into_that_thread_as_before(self):
+        # the kit keeps a draft's members once it has found their chat (chatFound): that is an existing-chat stage
+        plain = self.cli(str(self.stage_file()), "--dry-run")
+        out = self.cli(str(self.stage_file(members=["Ann Lee"])), "--dry-run")
+        self.assertEqual(out, plain)
+        self.assertNotIn("--only-new-chat", out["would_run"])
+
+    def test_a_chat_they_already_have_is_reason_chat_exists(self):
+        self.fake_stager('{"sent": false, "reason": "chat_exists"}', code=1)
+        out = self.cli(str(self.stage_file(threadId=None, members=["Ann Lee", "Bo Chen"])))
+        self.assertEqual((out["exit"], out["staged"], out.get("reason")), (1, False, "chat_exists"), out)
+
+    def test_bad_members_refuse_before_the_stager(self):
+        cases = {
+            "empty members": ({"threadId": None, "members": []}, "members"),
+            "blank member": ({"threadId": None, "members": ["Ann Lee", " "]}, "members"),
+            "a member twice": ({"threadId": None, "members": ["Ann Lee", "ann lee"]}, "twice"),
+            "a name the To picker would split": ({"threadId": None, "members": ["Lee, Ann", "Bo Chen"]}, "split"),
+            "no thread, no members": ({"threadId": None}, "threadId"),
+        }
+        for name, (over, why) in cases.items():
+            with self.subTest(name):
+                out = self.cli(str(self.stage_file(**over)))
+                self.assertEqual((out["exit"], out["staged"]), (2, False), out)
+                self.assertIn(why, out["error"])
+        self.assertEqual(self.calls(), [])
+
     def test_kit_keys_pass_and_unknown_keys_are_ignored(self):
         body_hash = hashlib.sha256("see the doc for the **two** records\n".encode()).hexdigest()
         out = self.cli(str(self.stage_file(app="teams", bodyHash=body_hash, note="x", extra={"a": 1})))

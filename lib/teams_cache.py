@@ -1246,6 +1246,35 @@ def sync(ws: str | os.PathLike, since_ms: int | None = None, dry_run: bool = Fal
     return res
 
 
+def find(members: list[str], path=None, use_cache: bool = True) -> dict:
+    """#315: the chats MEMBERS are all in (case aside), each with every member but you, for the fleet outbox's
+    replies.teams.find: {"as_of": when Teams last wrote the store, "chats": [{"thread", "members"}]}. From the
+    conversation records (rosters), so a chat where only some have posted still lists everyone; a member with no
+    name keeps the raw id, so a chat with someone more never reads as one with exactly MEMBERS. The caller picks
+    the exact match. An unreadable or empty store raises CacheError: an empty list only ever means no such chat."""
+    d = cache_dir(path)
+    data = load(d, use_cache=use_cache)
+    written = _written(_leveldb(d))
+    if not written:
+        raise CacheError(f"the Teams cache at {d} has no files, so it can't say up to when it is complete")
+    want = {m.casefold() for m in members}
+    rows = []
+    for cid, r in sorted((data.get("rosters") or {}).items()):
+        have = list(r.get("members") or [])
+        if want <= {x.casefold() for x in have}:
+            rows.append({"thread": cid, "members": have})
+    return {"as_of": datetime.fromtimestamp(written, timezone.utc).isoformat()[:19] + "Z", "chats": rows}
+
+
+def read_members_file(path: str) -> list[str]:
+    """A JSON list of one or more member names (non-blank strings); raises ValueError otherwise."""
+    with open(path, encoding="utf-8") as f:
+        got = json.load(f)
+    if not isinstance(got, list) or not got or not all(isinstance(x, str) and x.strip() for x in got):
+        raise ValueError("the members file must hold a JSON list of one or more names")
+    return [x.strip() for x in got]
+
+
 # ---- CLI -------------------------------------------------------------------------------
 
 def _print_messages(res: dict) -> None:
@@ -1281,10 +1310,13 @@ def main(argv: list[str] | None = None) -> int:
     ps.add_argument("--dry-run", action="store_true")
     ps.add_argument("--tz", default=None)
     sub.add_parser("status", help="where the cache is and when Teams last wrote it")
+    pf = sub.add_parser("find", help="the chats some people are all in, with every member but you (#315)")
+    pf.add_argument("--members-file", required=True, help="a JSON list of names, as the chat lists them")
+    pf.add_argument("--no-cache", action="store_true", help="read the store again, not whosaid's copy of it")
     for p in sub.choices.values():
         if not any(a.dest == "json" for a in p._actions):
             p.add_argument("--json", action="store_true")
-        if p in (pl, pc, ps):
+        if p in (pl, pc, ps, pf):
             p.add_argument("--cache", default=None, help="IndexedDB dir (default: WHOSAID_TEAMS_CACHE or the Teams app's)")
             p.add_argument("--channels", action="store_true", help="include team channel posts")
         p.add_argument("--origin", default=None,
@@ -1307,6 +1339,20 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(f"{res['error']}\n  {res['hint']}", file=sys.stderr)
             return 0 if res["ok"] else 1
+        if a.cmd == "find":
+            try:
+                members = read_members_file(a.members_file)
+            except (OSError, ValueError) as e:
+                print(f"whosaid teams find: --members-file: {e}", file=sys.stderr)
+                return 2
+            res = find(members, path=a.cache, use_cache=not a.no_cache)
+            if a.json:
+                print(json.dumps(res, indent=2, ensure_ascii=False))
+            else:
+                print(f"# Teams cache as of {res['as_of']}: {len(res['chats'])} chat(s)")
+                for r in res["chats"]:
+                    print(f"{r['thread']}  {', '.join(r['members'])}")
+            return 0
         ws = Path(a.ws).expanduser() if getattr(a, "ws", None) else None
         if a.cmd == "live":
             since = parse_since(a.since, "14d" if a.chat else "2h")

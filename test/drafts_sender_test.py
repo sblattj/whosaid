@@ -64,6 +64,8 @@ class FakeTeams:
         self.tid, self.text, self.links, self.mentions = tid, text, list(links), list(mentions)
         self.chips, self.hidden, self.extra_send, self.sends_ok = list(chips), hidden, extra_send, sends_ok
         self.pages = pages
+        self.to_field: dict | None = None  # #315: the To field of a New message pane (chips, names, label)
+        self.made: str | None = None  # #315: the real thread id a new chat gets once Send makes it
         self.browser = "Chrome/140"  # "Edg/..." makes it answer as the Teams desktop app (#302)
         self.unexpected: list[str] = []  # unstaged elements or styles the box reports (#291)
         self.copies = 1  # messages one press posts (#291: two is a delivered-twice receipt)
@@ -132,6 +134,8 @@ class FakeTeams:
 
     def press_send(self):
         self.sent += 1
+        if self.made:
+            self.tid, self.to_field = self.made, None
         if self.sends_ok:
             self.own.extend({"text": OWN_TEXT} for _ in range(self.copies))
             self.text, self.links, self.mentions, self.chips = "", [], [], []
@@ -164,6 +168,12 @@ class FakeTeams:
             return (args["x"], args["y"]) == SEND_XY and args["tid"] == self.tid
         if op == "own_msgs":
             return list(self.own)
+        if op == "to_field":
+            return dict(self.to_field) if first and self.to_field else {}
+        if op in ("open_thread_id", "root_thread_id"):
+            return self.tid if first else None
+        if op == "page_thread_ids":
+            return [self.tid] if first else []
         raise AssertionError(f"unexpected op {op}")
 
     def no_input(self, tc):
@@ -1660,6 +1670,139 @@ class SnapshotReceipt(SendBase):
         self.assertEqual((out["exit"], out["result"], out["sent"]), (3, "unconfirmed", None), out)
         self.assertEqual([x["event"] for x in self.log()], ["attempt", "unconfirmed"])
         self.no_store("ob-7f3a")
+
+
+PREVIEW_TID = "19:preview-0a1b2c3d"
+MADE_TID = "19:9a8b7c6d5e4f3a2b@thread.v2"
+TO_BOTH = {"aria": "", "text": "", "chips": ["Ann Lee", "Bo Chen"], "names": []}
+
+
+class NewChatSend(SendBase):
+    """#315: a snapshot receipt with members and no threadId: Send makes the chat, once, and the receipt names it."""
+
+    snapshot, cli, no_store = SnapshotReceipt.snapshot, SnapshotReceipt.cli, SnapshotReceipt.no_store
+
+    def new_chat(self, **over):
+        return self.snapshot(**{"threadId": None, "members": ["Ann Lee", "Bo Chen"],
+                                "destination": "Ann Lee and Bo Chen", **over})
+
+    def pane(self, to=TO_BOTH, tid=PREVIEW_TID, made=MADE_TID, **kw):
+        f = self.fake(tid=tid, **kw)
+        f.to_field, f.made = (dict(to) if to else None), made
+        return f
+
+    def test_a_new_chat_send_presses_once_and_names_the_chat_it_made(self):
+        fake = self.pane()
+        receipt = self.new_chat()
+        out = self.cli("ob-7f3a", receipt, fake)
+        self.assertEqual(out["exit"], 0, out)
+        fake.one_press(self)
+        self.assertEqual(set(out), RECEIPT_FIELDS, "a new chat keeps the receipt's key set")
+        self.assertEqual((out["ok"], out["result"], out["sent"], out["thread_id"], out["chat"]),
+                         (True, "sent", True, MADE_TID, "Ann Lee and Bo Chen"), out)
+        rec = json.loads(receipt.read_text())
+        echo = {k: rec[k] for k in ("id", "hash", "by", "words", "decision_id")}
+        echo.update(file=os.path.abspath(receipt), session="sess-250", threadId=None, app="teams",
+                    destination="Ann Lee and Bo Chen", bodyHash=rec["bodyHash"], mentions=["Ann Lee"],
+                    members=["Ann Lee", "Bo Chen"],
+                    attachments=[{k: x[k] for k in ("name", "hash")} for x in rec["attachments"]])
+        self.assertEqual(out["approval"], echo)
+        log = [x for x in self.log() if x["id"] == "ob-7f3a"]
+        self.assertEqual([x["event"] for x in log], ["attempt", "sent"])
+        self.assertEqual((log[0]["thread_id"], log[0]["members"]), (None, ["Ann Lee", "Bo Chen"]))
+        self.assertEqual(log[1]["thread_id"], MADE_TID)
+        self.no_store("ob-7f3a")
+        again = self.cli("ob-7f3a", receipt, self.pane())
+        self.assertEqual((again["exit"], again["sent"]), (1, False), again)
+
+    def test_dry_run_reads_the_new_chat_pane_and_presses_nothing(self):
+        fake = self.pane()
+        out = self.cli("ob-7f3a", self.new_chat(), fake, "--dry-run")
+        self.assertEqual((out["exit"], out["result"], out["sent"], out["thread_id"]), (0, "dry-run", False, None), out)
+        fake.no_input(self)
+        self.assertEqual(self.log(), [])
+
+    def test_no_plain_send_words_means_no_press_for_a_new_chat(self):
+        for words in ("send it?", "ok", "sure, go ahead", "don't send"):
+            with self.subTest(words=words):
+                fake = self.pane()
+                out = self.cli("ob-7f3a", self.new_chat(words=words), fake)
+                self.assertEqual((out["exit"], out["sent"]), (1, False), out)
+                self.assertEqual(fake.calls, [], "the page was read before the refusal")
+                fake.no_input(self)
+        self.assertEqual(self.log(), [])
+
+    def test_bad_members_refuse_before_any_page_read(self):
+        cases = {
+            "empty members": {"members": []},
+            "a blank member": {"members": ["Ann Lee", " "]},
+            "a member twice": {"members": ["Ann Lee", "ann lee"]},
+            "not a list": {"members": "Ann Lee, Bo Chen"},
+        }
+        for name, over in cases.items():
+            with self.subTest(name):
+                fake = self.pane()
+                out = self.cli("ob-7f3a", self.new_chat(**over), fake)
+                self.assertEqual((out["exit"], out["sent"]), (1, False), out)
+                self.assertEqual(fake.calls, [], "the page was read before the refusal")
+        self.assertEqual(self.log(), [])
+
+    def test_members_with_a_thread_send_into_that_thread_as_before(self):
+        # the kit keeps a draft's members once it has found their chat (chatFound): an ordinary existing-chat send,
+        # with the receipt and approval echo it gets without members (whosaid_confirmed compares the echo exactly)
+        outs = []
+        for did, extra in (("ob-5e6f", {}), ("ob-7a8b", {"members": ["Ann Lee"]})):
+            fake = self.fake(tid=SNAP_TID)
+            out = self.cli(did, self.snapshot(draft_id=did, decision_id="fixture-" + did, **extra), fake)
+            self.assertEqual((out["exit"], out["thread_id"]), (0, SNAP_TID), out)
+            fake.one_press(self)
+            self.assertNotIn("members", out["approval"])
+            outs.append({k: v for k, v in out.items() if k not in ("id", "attempt_at", "approval")})
+        self.assertEqual(outs[0], outs[1])
+        self.assertNotIn("members", [x for x in self.log() if x["event"] == "attempt"][-1])
+
+    def test_a_preview_thread_with_members_still_refuses(self):
+        fake = self.pane()
+        out = self.cli("ob-7f3a", self.new_chat(threadId=PREVIEW_TID), fake)
+        self.assertEqual((out["exit"], out["sent"]), (1, False), out)
+        self.assertEqual(fake.calls, [])
+
+    def test_a_to_field_with_other_people_refuses(self):
+        for name, to in (("someone else", {**TO_BOTH, "chips": ["Ann Lee", "Cy Dee"]}),
+                         ("one missing", {**TO_BOTH, "chips": ["Ann Lee"]}),
+                         ("one extra", {**TO_BOTH, "chips": ["Ann Lee", "Bo Chen", "Cy Dee"]}),
+                         ("no To field", None)):
+            with self.subTest(name):
+                fake = self.pane(to=to)
+                out = self.cli("ob-7f3a", self.new_chat(decision_id=f"fixture-{len(name)}"), fake)
+                self.assertEqual((out["exit"], out["sent"]), (1, False), out)
+                fake.no_input(self)
+        self.assertEqual(self.log(), [])
+
+    def test_members_who_already_have_a_chat_refuse_before_the_press(self):
+        fake = self.pane(tid=SNAP_TID)  # Teams opened the chat these two already have
+        out = self.cli("ob-7f3a", self.new_chat(), fake)
+        self.assertEqual((out["exit"], out["sent"]), (1, False), out)
+        self.assertIn("already have a chat", out["error"])
+        self.assertIn(SNAP_TID, out["error"])
+        fake.no_input(self)
+        self.assertEqual(self.log(), [])
+
+    def test_a_receipt_for_an_existing_thread_never_sends_into_a_new_chat_pane(self):
+        fake = self.pane()  # the pane is a new chat, the receipt names a thread
+        out = self.cli("ob-7f3a", self.snapshot(), fake)
+        self.assertEqual((out["exit"], out["sent"]), (1, False), out)
+        fake.no_input(self)
+
+    def test_no_new_chat_id_after_the_send_is_unconfirmed_never_a_retry(self):
+        for did, made in (("ob-1a2b", None), ("ob-3c4d", "19:a1_b2@unq.gbl.spaces")):  # a preview still; a 1:1
+            with self.subTest(made=made):
+                fake = self.pane(made=made)
+                out = self.cli(did, self.new_chat(draft_id=did, decision_id=f"fixture-{did}"), fake)
+                fake.one_press(self)
+                self.assertEqual((out["exit"], out["result"], out["retry"]), (3, "unconfirmed", False), out)
+                self.assertIn("new chat", out["error"])
+                self.assertEqual(self.log()[-1]["event"], "unconfirmed")
 
 
 class TabEndpointQ849(SendBase):

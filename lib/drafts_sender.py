@@ -470,7 +470,10 @@ def read_snapshot(draft_id: str, path: str) -> dict:
         raise SendRefused(f"can't read the snapshot receipt {path}: {exc}")
     if not isinstance(rec, dict):
         raise SendRefused("the snapshot receipt must hold one JSON object")
+    members = snapshot_members(rec, refuse)
     for k in SNAPSHOT_TEXT:
+        if members and k == "threadId":
+            continue  # #315: a chat made by this send has no thread yet
         if not isinstance(rec.get(k), str) or not rec[k].strip():
             refuse(f"the snapshot receipt has no {k}")
     if type(rec.get("number")) is not int:
@@ -479,7 +482,7 @@ def read_snapshot(draft_id: str, path: str) -> dict:
         refuse(f"the snapshot receipt is for {rec['id']}, not {draft_id}")
     if rec["app"] != "teams":
         refuse("the snapshot receipt must specify the Teams app")
-    if not REAL_THREAD.fullmatch(rec["threadId"]):
+    if not members and not REAL_THREAD.fullmatch(rec["threadId"]):
         refuse(f"the snapshot receipt's thread is not a real Teams chat id. {APPROVAL_HELP}")
     words = rec["words"]
     if not plain_approval(words, {"to": rec["destination"], "id": draft_id}):
@@ -511,14 +514,31 @@ def read_snapshot(draft_id: str, path: str) -> dict:
             refuse(f"the content changed after approval: attachment {name} does not match its approved hash")
     return {"rec": rec, "file": os.path.abspath(path), "body": body, "mentions": list(mentions),
             "attachments": [{"name": x["name"], "hash": x["hash"]} for x in atts],
-            "names": [x["name"] for x in atts]}
+            "names": [x["name"] for x in atts], "members": members}
+
+
+def snapshot_members(rec: dict, refuse) -> list[str] | None:
+    """#315: the members of a chat this send makes (a receipt with members and threadId null or absent), else
+    None. Members are single-line names, each once (case aside). A receipt with a threadId is a send into that
+    chat whatever its members say: the kit keeps a draft's members once it has found their chat (chatFound), so
+    members and a thread is the ordinary existing-chat send, checked and echoed as one. The approval words are
+    checked the same way either way."""
+    if rec.get("members") is None or rec.get("threadId") is not None:
+        return None
+    mem = rec["members"]
+    if not isinstance(mem, list) or not mem or not all(
+            isinstance(x, str) and x.strip() and "\n" not in x and "\r" not in x for x in mem):
+        refuse("the snapshot receipt's members must be a non-empty list of names")
+    if len({" ".join(x.split()).casefold() for x in mem}) != len(mem):
+        refuse("the snapshot receipt's members name someone twice")
+    return [" ".join(x.split()) for x in mem]
 
 
 def snapshot_draft(snap: dict) -> dict:
     """The draft the sender works on, built from the snapshot only."""
     rec = snap["rec"]
-    return {"id": rec["id"], "to": rec["destination"], "thread_id": rec["threadId"], "mentions": snap["mentions"],
-            "pages": snap["names"], "snapshot": True}
+    return {"id": rec["id"], "to": rec["destination"], "thread_id": rec.get("threadId"), "mentions": snap["mentions"],
+            "pages": snap["names"], "snapshot": True, **({"members": snap["members"]} if snap["members"] else {})}
 
 
 def snapshot_approval(snap: dict) -> dict:
@@ -527,8 +547,10 @@ def snapshot_approval(snap: dict) -> dict:
     appr = {k: rec[k] for k in ("id", "hash", "by", "words", "decision_id")}
     appr.update(decision_id=appr["decision_id"].strip(), file=snap["file"])
     if "mentions" in rec:  # the chat binding is echoed whole or not at all
-        appr.update(threadId=rec["threadId"], app=rec["app"], destination=rec["destination"],
+        appr.update(threadId=rec.get("threadId"), app=rec["app"], destination=rec["destination"],
                     bodyHash=rec["bodyHash"], mentions=snap["mentions"], attachments=snap["attachments"])
+        if snap["members"]:  # #315: who the new chat is made with is part of the binding
+            appr["members"] = snap["members"]
     return appr
 
 
@@ -651,8 +673,83 @@ async def find_chat_page(c: SenderCDP, tid: str, want_tab: str | None, port: int
     return hits[0]
 
 
+async def to_field_in(c: SenderCDP, sid: str) -> dict:
+    """The To field of the page in session sid, read the way the stager reads it (drafts_stager.read_to)."""
+    f = await _eval_in(c, sid, ds.op("to_field", ds.JS_TO_FIELD)) or {}
+    f = f if isinstance(f, dict) else {}
+    n = ds.TO_COUNT_RE.search(f"{f.get('text', '')} {f.get('aria', '')}")
+    f["count"] = int(n.group(1)) if n else None
+    return f
+
+
+async def find_new_chat_page(c: SenderCDP, members: list[str], want_tab: str | None,
+                             port: int | None = None) -> tuple[str, str, dict]:
+    """#315: the one Teams page showing a new chat (New message) to exactly MEMBERS: one Send control carrying a
+    19:preview- id, and a To field that holds exactly these people (drafts_stager.to_holds_exactly). A page whose
+    To field holds them but whose Send control carries a real thread id is the chat they already have: refused,
+    since the approval is for a new chat. Never opens a tab."""
+    tabs = (await c.send("Target.getTargets")).get("targetInfos", [])
+    pages = [t for t in tabs if t.get("type") == "page" and ds.IS_TEAMS.search(t.get("url", ""))]
+    if want_tab:
+        t, why = ds.tab_problem(tabs, want_tab, port)
+        if why:
+            raise SendRefused(why)
+        pages = [t]
+    if not pages:
+        raise SendRefused("no Teams page is open on this DevTools port; stage the draft first", retry=True)
+    hits, who = [], ", ".join(members)
+    for t in pages:
+        sid = (await c.send("Target.attachToTarget", {"targetId": t["targetId"], "flatten": True}))["sessionId"]
+        try:
+            btns = await _eval_in(c, sid, ds.op("send_targets", JS_SEND_TARGETS)) or []
+            to = await to_field_in(c, sid) if btns else {}
+        except ds.StagerError:
+            btns, to = [], {}
+        theirs = bool(btns) and ds.to_holds_exactly(to, members)
+        previews = [b for b in btns if ds.is_preview(b.get("tid"))]
+        if theirs and len(btns) == 1 and not previews:
+            raise SendRefused(f"{who} already have a chat (thread {btns[0].get('tid')}), and this approval is for a new "
+                              "one. Get approval for that chat by its thread id")
+        if theirs and len(btns) == len(previews) == 1:
+            hits.append((t["targetId"], sid, previews[0]))
+            continue
+        try:
+            await c.send("Target.detachFromTarget", {"sessionId": sid})
+        except ds.StagerError:
+            pass
+        if previews and len(btns) > 1:
+            raise SendRefused(f"the compose box on page {t['targetId']} has {len(btns)} send controls; refusing")
+    if len(hits) != 1:
+        seen = "none" if not hits else f"{len(hits)} pages"
+        raise SendRefused(f"a new chat to exactly {who} is not open on exactly one Teams page ({seen}); stage it "
+                          "(whosaid drafts stage-file) and send again", retry=True)
+    return hits[0]
+
+
+async def created_chat(c: SenderCDP, members: list[str], preview: str) -> str | None:
+    """#315: after the press, the real thread id the new chat got: the open chat's id once two reads agree, a real
+    chat id (REAL_THREAD), never the preview, and for two or more members never a 1:1. None when none shows in
+    the confirm window (WHOSAID_SENDER_CONFIRM)."""
+    try:
+        secs = float(os.environ.get("WHOSAID_SENDER_CONFIRM") or 15)
+    except ValueError:
+        secs = 15.0
+    end, last = time.monotonic() + secs, None
+    while True:
+        got = await ds.open_thread_id(c)
+        ok = (isinstance(got, str) and REAL_THREAD.fullmatch(got) and got != preview and not ds.is_preview(got)
+              and not (len(members) >= 2 and ds.is_one_on_one(got)))
+        if ok and got == last:
+            return got
+        last = got if ok else None
+        if time.monotonic() >= end:
+            return None
+        await ds.nap(0.25)
+
+
 async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
     snapshot = bool(m.get("snapshot"))
+    members = m.get("members") if snapshot else None  # #315: a chat this send makes
     tid, h = m["thread_id"] if snapshot else appr["threadId"], appr["hash"]
     recheck = recheck_snapshot if snapshot else check_current_draft
     recheck(m, appr, want)
@@ -672,7 +769,11 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
     async with connect(ws_url, max_size=None, ping_interval=None) as wsock:
         c = SenderCDP(wsock)
         try:
-            target, c.session, btn = await find_chat_page(c, tid, a.tab, a.cdp_port)
+            if members:
+                target, c.session, btn = await find_new_chat_page(c, members, a.tab, a.cdp_port)
+            else:
+                target, c.session, btn = await find_chat_page(c, tid, a.tab, a.cdp_port)
+            press_tid = btn["tid"]  # the Send control's own id: the chat's, or a new chat's 19:preview- id
             if await c.ev(ds.op("visibility", ds.JS_VISIBILITY)) != "visible":
                 raise SendRefused("the Teams page is hidden; bring it to the front and send again "
                                   "(the sender never raises it)", retry=True)
@@ -704,7 +805,7 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
             m = recheck(m, appr, want)
             rec = {"event": "attempt", "id": m["id"], "decision_id": appr["decision_id"],
                    "attempt_id": uuid.uuid4().hex, "at": drafts.now(), "pid": os.getpid(), "chat": m["to"],
-                   "thread_id": tid, "hash": h, "approval": appr}
+                   "thread_id": tid, "hash": h, "approval": appr, **({"members": members} if members else {})}
             if snapshot:
                 rec["snapshot"] = a.snapshot_meta
             else:
@@ -714,8 +815,11 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
             why = await diff()
             if why:
                 raise SendRefused("the compose box changed: " + "; ".join(why), retry=await refusal_retry(why))
-            if not await c.ev(ds.op("send_hit", JS_SEND_HIT, x=btn["x"], y=btn["y"], tid=tid)):
+            if not await c.ev(ds.op("send_hit", JS_SEND_HIT, x=btn["x"], y=btn["y"], tid=press_tid)):
                 raise SendRefused("the Send control no longer matches the approved chat or is covered. "
+                                  "Check the chat and get fresh approval")
+            if members and not ds.to_holds_exactly(await to_field_in(c, c.session), members):
+                raise SendRefused("the new chat's To field no longer holds exactly the approved members. "
                                   "Check the chat and get fresh approval")
             why = log_refusals(m["id"], appr["decision_id"], read_log())
             if why:
@@ -743,6 +847,14 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
             attempt.update(base, attempt_at=rec["at"], approval=appr)
             await c.press(btn["x"], btn["y"])
             out = await confirm(c, want["markdown"], compose_state, before)
+            if members:  # #315: the receipt names the chat the send made, or the send is unconfirmed
+                made = await created_chat(c, members, press_tid)
+                if made:
+                    base["thread_id"] = made
+                elif out.get("result") == "sent":
+                    out = {**drafts.send_error("Send was pressed and the message showed, but Teams named no id for "
+                                               "the new chat", exit_code=EXIT_UNCONFIRMED),
+                           **{k: out[k] for k in ("box_emptied", "message_shown", "mid")}}
             return {**base, **out, "attempt_at": rec["at"], "approval": appr}
         finally:
             c.reader.cancel()
@@ -807,6 +919,7 @@ async def confirm(c: SenderCDP, text: str, compose_state: str, before: dict) -> 
 def finish(m: dict, out: dict, appr: dict, surface: str | None = None, port: int | None = None) -> None:
     ev = "sent" if out["result"] == "sent" else "unconfirmed"
     append_log({"event": ev, "id": m["id"], "at": drafts.now(), "box_emptied": out.get("box_emptied"),
+                **({"thread_id": out.get("thread_id")} if m.get("members") else {}),
                 "message_shown": out.get("message_shown"), **({"mid": out["mid"]} if out.get("mid") else {}),
                 **({"surface": surface, "port": port} if surface else {}),
                 **({"via": "snapshot"} if m.get("snapshot") else {})})

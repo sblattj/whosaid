@@ -49,6 +49,9 @@ and that "thread_id"), a "19:preview-" id a new one (no thread id reported). The
 are not used for people, so a group with no chat yet is started instead of "no chat named". A --thread-id the
 picked chat doesn't carry is a stderr note, not a stop: the To chips name the people. Before clearing and before
 pasting, the open thread id must still be the one Teams showed (else exit 1).
+--only-new-chat (#315; needs --new-chat, no --thread-id): stage only when Teams shows the people as a new chat
+(a 19:preview- id after the To picks); a chat they already have is exit 1 reason chat_exists and no id at all is
+exit 1, both before the compose box is touched. The output adds "new_chat": true.
 --group-name NAME (needs two or more people): after the chips, presses "Add group name and create a new group
 chat" and types NAME into the Group name box, so Teams starts a NEW group even when these people already have
 one; an existing (non-preview) chat showing after that is exit 1. The output adds "group_name".
@@ -113,7 +116,8 @@ Output: the last stdout line is {"sent": false, "chat": <title>, "chars": n, "li
 "attachments": n, "mentions": n, "previews_removed": n, "surface": "app"|"browser", "target": <targetId of the
 page staged into>}. Errors go to stderr, exit 1; usage errors exit 2. A refusal the caller acts on also prints a
 last stdout line {"sent": false, "reason": R}, R one of no_app (--app-only and no app), box_not_empty (a full
-box without --replace) and box_not_ours (--replace-if-box-md and a box that is not the earlier stage).
+box without --replace), box_not_ours (--replace-if-box-md and a box that is not the earlier stage) and chat_exists
+(--only-new-chat and a chat these people already have).
 "mentions_by_shorter_name": [NAME] is added when the @ list had a mentioned person only for a shorter query (#310).
 Runtime dep: websockets (`uv run --with websockets`). Poll intervals scale by
 $WHOSAID_STAGER_TIME_SCALE (float, default 1; tests use a small one).
@@ -2830,8 +2834,15 @@ async def stage(a) -> dict:
                 if reused and a.thread_id and picked != a.thread_id:
                     print(f"drafts_stager: Teams opened {picked} for {a.chat}, not the cached {a.thread_id}; "
                           "the To chips name the people, so staging there", file=sys.stderr)
+                if reused and getattr(a, "only_new_chat", False):
+                    raise StagerError(f"{a.chat} already have a chat (thread {picked}), and this draft is for a new "
+                                      "one; stopping before the compose box. Send to that chat by its thread id",
+                                      1, reason="chat_exists")
                 if reused:
                     print(f"drafts_stager: {a.chat} already have a chat; Teams opened it", file=sys.stderr)
+            if getattr(a, "only_new_chat", False) and not is_preview(picked):
+                raise StagerError(f"Teams showed no new-chat id for {a.chat} after the To picks, so it can't be told "
+                                  "that this is a new chat; stopping before the compose box")
             known = picked is None
             if a.edit_sent:
                 return await edit_sent(c, a, title, html, plain)
@@ -2935,6 +2946,8 @@ async def stage(a) -> dict:
                 print(f"drafts_stager: Teams' @ list had nobody for the full name of {', '.join(loose)}, only for a "
                       "shorter one, and a long list can leave a namesake out; check it is the right person before "
                       "you send", file=sys.stderr)
+            if getattr(a, "only_new_chat", False):
+                out["new_chat"] = True  # #315: the open chat is a 19:preview- one, made by the first send
             if reused:
                 out["existing_chat"] = True  # New message landed in the chat these people already have
             if a.thread_id and known:
@@ -3312,6 +3325,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument("--replace-if-box-attach", metavar="FILE", action="append", default=[],
                    help="an attachment of that earlier stage: its name may show as a selected file in the box")
     p.add_argument("--new-chat", action="store_true")
+    p.add_argument("--only-new-chat", action="store_true",
+                   help="with --new-chat: stage only into a chat Teams shows as new (a 19:preview- id); a chat these "
+                        "people already have is exit 1, reason chat_exists, before the compose box (#315)")
     p.add_argument("--group-name", help="start a NEW group chat with this name, even when these people already "
                    "have one (Teams' Add group name)")
     p.add_argument("--tab")
@@ -3522,6 +3538,8 @@ def check_args(a: argparse.Namespace, env=os.environ) -> None:
             raise StagerError("--edit-sent can't be combined with --attach/--mention/--replace/--new-chat", 2)
     elif a.match_file:
         raise StagerError("--match-file only goes with --edit-sent", 2)
+    if a.only_new_chat and (not a.new_chat or a.edit_sent or a.thread_id):
+        raise StagerError("--only-new-chat needs --new-chat, and goes with neither --edit-sent nor --thread-id", 2)
     if a.group_name is not None:
         a.group_name = a.group_name.strip()
         if not a.group_name or len(split_members(a.chat)) < 2:

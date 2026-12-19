@@ -647,7 +647,11 @@ whosaid drafts html                             # review page of every open draf
   `reason: "no_app"`, nothing touched), and `stage-file --replace-if-box PREV` replaces the compose box only
   when it still holds the earlier stage `PREV` (else exit 1, `reason: "box_not_ours"`, nothing cleared; a full
   box without either replace flag is `reason: "box_not_empty"`). A staged result names its `surface` (`app` or
-  `browser`) and `target` page id, which `drafts send --tab` takes (#302). `whosaid drafts posted --thread T [--since ISO] [--body-file F [--mention NAME ...]]` checks, read-only
+  `browser`) and `target` page id, which `drafts send --tab` takes (#302). A draft for people with no chat yet
+  names `members` instead of `threadId` in both the stage file and the receipt: it stages into New message
+  (`reason: "chat_exists"` when they already have a chat), and the send makes the chat once and names its new
+  `thread_id` in the receipt. `whosaid teams find --members-file F --json` lists the chats you share with those
+  people, with their members, from the Teams cache, so an outbox can reuse one instead (#315). `whosaid drafts posted --thread T [--since ISO] [--body-file F [--mention NAME ...]]` checks, read-only
   from the Teams cache, whether your own post with that body is in the chat (`--mention` for a post
   staged with picker mentions, which the stager types first, #284). The contract and the
   output are in [docs/fleet-snapshot-send.md](docs/fleet-snapshot-send.md). `whosaid drafts arrived --thread T --since ISO --body-file F`
@@ -1135,6 +1139,7 @@ export stays the backfill path.
 whosaid teams live                         # newest messages from every chat, last 2 hours
 whosaid teams live --chat "release" --since 3d --limit 20
 whosaid teams chats --since 7d             # conversations, newest first, with the last message
+whosaid teams find --members-file m.json --json   # chats you share with these people, with their members
 whosaid teams sync ~/meetings --dry-run    # what would land in the workspace
 whosaid teams sync ~/meetings              # write cache messages the workspace lacks
 whosaid teams cache-status                 # where the cache is, when Teams last wrote it, whether it holds chats

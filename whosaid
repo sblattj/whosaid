@@ -16,7 +16,7 @@
 #   whosaid <audio> [...]         Transcribe (and, by default, diarize) audio file(s).
 #   whosaid ingest <a...> --into D  Transcribe into a dated meeting workspace.
 #   whosaid teams ingest <export.json> --into D  Ingest a Teams chat export as a source-tagged corpus.
-#   whosaid teams live|chats|sync|cache-status  Read Teams chats live from the desktop app's local cache.
+#   whosaid teams live|chats|sync|find|cache-status  Read Teams chats live from the desktop app's local cache.
 #   whosaid teams calendar [...]   Your Teams calendar from the same local cache.
 #   whosaid teams launch [...]     Start the Teams desktop app with a DevTools port.
 #   whosaid teams compose-dom capture|diff  Read-only: diff the Teams web and desktop compose boxes.
@@ -353,6 +353,12 @@ USAGE
                                         use, else [teams.chat_names] "<id>" = "N",
                                         else the Teams left-rail name.
   whosaid teams cache-status [--json]   Where the cache is, how fresh, and whether it holds chats.
+  whosaid teams find --members-file F [--json]
+                                        The chats the people in F (a JSON list of
+                                        names) are all in, each with every member
+                                        but you, and when the cache was written
+                                        (the fleet outbox's replies.teams.find).
+                                        Exit 1 when the cache can't be read.
   whosaid teams calendar [--from today|next-week|2d|ISO] [--next-week|--this-week] [--to ISO] [--days 7] [--q TEXT]
                          [--cancelled] [--free] [--ws DIR] [--json]
                                         Your meetings from the same cache (the
@@ -1107,7 +1113,7 @@ DRAFTS
   whosaid drafts stale-check [WS] [ID] [--json]
   whosaid drafts stage ID|--all [--queue] [--dry-run] [--replace] [--force] [--siblings-apart] [--tab TARGET] [--ws WS] | stage ID --edit [--allow-newer] [--allow-longer] [--dry-run] | edit-sent ID [--dry-run] [--match-file F] [--allow-longer] [--allow-newer] | mark-sent ID [--ws WS] [--message MID] | mark-sent --check [WS] [--backfill] | drop ID [--reason R]
   whosaid drafts audit [ID|--staged-before 48h] [--ws WS] [--json]
-  whosaid drafts stage-file FILE [--dry-run] [--replace | --replace-if-box PREV] [--app-only] [--tab TARGET]   stage a draft kept outside this store (docs/fleet-snapshot-send.md); never sends
+  whosaid drafts stage-file FILE [--dry-run] [--replace | --replace-if-box PREV] [--app-only] [--tab TARGET]   stage a draft kept outside this store (docs/fleet-snapshot-send.md; members and no threadId: a new chat); never sends
   whosaid drafts posted --thread TID [--since ISO] [--body-file F [--mention NAME ...]] [--json]   read-only: your own posts in a thread from the Teams cache; with a body, exit 0 one match, 1 none, 3 several
   whosaid drafts arrived (ID | --thread TID --since ISO --body-file F [--mention NAME]) [--mid MID] [--json]   read-only CDP: did the sent draft arrive in the open chat; exit 0 arrived, 1 not found, 3 check the chat, 4 cannot tell
   whosaid drafts send ID (--approved-by NAME --approval-words "..." --decision-id DID --expect-hash H --expect-thread-id TID [--expect-mentions JSON] | --approval-file F [--snapshot]) [--dry-run] [--tab TARGET]
@@ -2803,7 +2809,7 @@ cmd_teams_pair_api() {
 
 cmd_teams() {
   case "${1:-}" in
-    live|chats|sync)
+    live|chats|sync|find)
       # --fetch-images talks to the app's DevTools port over a websocket: uv adds the package
       case " $* " in
         *" --fetch-images "*) exec uv run --quiet --with websockets python "$REPO_DIR/lib/teams_cache.py" "$@" ;;
@@ -2826,7 +2832,7 @@ cmd_teams() {
   if [[ $# -eq 0 ]]; then
     log "teams: usage: whosaid teams ingest <export.json> --into DIR [--tz ZONE] [--self NAME] [--dry-run]"
     log "       whosaid teams ingest-transcript <transcript.json> --into DIR [--start ISO] [--title T] [--tz ZONE] [--self NAME] [--dry-run]"
-    log "       whosaid teams live|chats|sync|cache-status [...]   (local Teams cache; --help on each)"
+    log "       whosaid teams live|chats|sync|find|cache-status [...]   (local Teams cache; --help on each)"
     log "       whosaid teams calendar [--from today] [--days 7] [--q TEXT] [--json]   (calendar from the same cache)"
     log "       whosaid teams launch [--port N] [--check] [--force] [--wait S]   (start the Teams app with a DevTools port)"
     log "       whosaid teams compose-dom capture [--port N] [--out F] | diff WEB DESKTOP [--expect PAIR]   (read-only compose box diff)"

@@ -704,6 +704,90 @@ class NoChats(unittest.TestCase):
         self.assertIs(json.loads(out.getvalue())["chats"], False)
 
 
+class FindByMembers(unittest.TestCase):
+    """#315: `teams find --members-file F` lists the chats some people are in, each with every member but you,
+    so the fleet outbox can tell "no chat yet" from "these people already have one". An unreadable cache is an
+    error, never an empty list."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self.tmp.name) / "IndexedDB"
+        ldb = self.d / f"{tc.ORIGIN}.leveldb"
+        ldb.mkdir(parents=True)
+        (ldb / "000001.log").write_text("x")
+        os.utime(ldb / "000001.log", (1767312000, 1767312000))  # 2026-01-02T00:00:00Z
+        self.env = patch.dict(os.environ, {"WHOSAID_CACHE_DIR": str(Path(self.tmp.name) / "c"),
+                                           "WHOSAID_TEAMS_CACHE": str(self.d)})
+        self.env.start()
+        os.environ.pop("WHOSAID_TEAMS_ORIGIN", None)
+        raw = raw_fixture()
+        self.quiet, self.big = "19:quietgroup@thread.v2", "19:biggroup@thread.v2"
+        dan = "8:orgid:dddddddd-0000-0000-0000-000000000004"
+        raw["conversations"] += [
+            {"id": self.quiet, "type": "Chat", "members": [{"id": SELF}, {"id": BOB}, {"id": CAT}]},
+            # Dan has no profile: his raw id stays, so this 3-person chat never reads as Bob and Cat's
+            {"id": self.big, "type": "Chat", "members": [{"id": SELF}, {"id": BOB}, {"id": CAT}, {"id": dan}]}]
+        for c in raw["conversations"]:
+            if c["id"] == DM:
+                c["members"] = [{"id": SELF}, {"id": BOB}]
+        self.raw, self.dan = raw, dan
+        self.read = patch.object(tc, "read_store", lambda path=None: self.raw)
+        self.read.start()
+
+    def tearDown(self):
+        self.read.stop()
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def run_cli(self, members, *extra):
+        import contextlib
+        import io
+        f = Path(self.tmp.name) / "members.json"
+        f.write_text(json.dumps(members))
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = tc.main(["find", "--members-file", str(f), "--json", *extra])
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_lists_every_chat_they_are_in_with_its_members(self):
+        rc, out, _ = self.run_cli(["Bob Builder", "cat coder"])
+        self.assertEqual(rc, 0)
+        got = json.loads(out)
+        self.assertEqual(got["as_of"], "2026-01-02T00:00:00Z")
+        rows = {r["thread"]: r["members"] for r in got["chats"]}
+        self.assertEqual(rows, {self.quiet: ["Bob Builder", "Cat Coder"],
+                                self.big: sorted(["Bob Builder", "Cat Coder", self.dan])})
+        self.assertNotIn(DM, rows, "Bob's 1:1 does not have Cat in it")
+        self.assertNotIn("Ann Example", json.dumps(got), "you are never listed as a member")
+
+    def test_one_person_finds_their_one_on_one(self):
+        rc, out, _ = self.run_cli(["Bob Builder"])
+        self.assertEqual(rc, 0)
+        rows = {r["thread"]: r["members"] for r in json.loads(out)["chats"]}
+        self.assertEqual(rows[DM], ["Bob Builder"])
+
+    def test_nobody_known_is_an_empty_list(self):
+        rc, out, _ = self.run_cli(["Eve Nobody"])
+        self.assertEqual((rc, json.loads(out)["chats"]), (0, []))
+
+    def test_an_unreadable_cache_fails_instead_of_listing_nothing(self):
+        self.read.stop()
+        self.read = patch.object(tc, "read_store", side_effect=tc.CacheError("the Teams cache holds no chats"))
+        self.read.start()
+        rc, out, err = self.run_cli(["Bob Builder"], "--no-cache")
+        self.assertEqual(rc, 1)
+        self.assertEqual(out, "")
+        self.assertIn("no chats", err)
+        with patch.dict(os.environ, {"WHOSAID_TEAMS_CACHE": "/nonexistent/whosaid-test"}):
+            rc, out, _ = self.run_cli(["Bob Builder"])
+        self.assertEqual((rc, out), (1, ""))
+
+    def test_a_bad_members_file_is_a_usage_error(self):
+        for bad in ([], "Bob", [""], ["Bob", 3], {"members": ["Bob"]}):
+            rc, out, _ = self.run_cli(bad)
+            self.assertEqual((rc, out), (2, ""), bad)
+
+
 @unittest.skipUnless(os.environ.get("WHOSAID_TEAMS_CACHE_IT") == "1", "set WHOSAID_TEAMS_CACHE_IT=1 to read the real cache")
 class RealCache(unittest.TestCase):
     def test_reads(self):
