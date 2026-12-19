@@ -45,7 +45,9 @@ the type `other` that a hidden or background surface reports, is never used. Thi
 - `mentions` lists the full names to @mention, in order. An `@Name` in the body with no matching entry
   is refused (it would paste as plain text).
 - For a chat that doesn't exist yet, give `members` (the people to make it with, each once, as the To picker
-  shows them; never you) in place of `threadId`, which is then `null` or absent. See [A new chat](#a-new-chat).
+  shows them; never you) with `threadId` `null` or absent. A stage file with a real `threadId` stages into that
+  chat whatever its `members` say (the kit keeps a draft's members once it has found their chat). See
+  [A new chat](#a-new-chat).
 - `app` (optional) must be `teams`. `bodyHash` (optional) must be the SHA-256 of `body_file`'s bytes;
   a mismatch is refused, since the body changed after the stage file was written. Other keys are ignored.
 
@@ -108,7 +110,7 @@ Sending is off unless `WHOSAID_DRAFTS_SEND=1`. `RECEIPT` is the outbox's snapsho
 | `app` | `teams` |
 | `destination` | the chat name |
 | `threadId` | a real chat id, as above; the Send button must carry it. `null` or absent with `members` |
-| `members` | optional, for a chat this send makes (#315): a non-empty list of names, each once; never with a `threadId` |
+| `members` | optional, for a chat this send makes (#315): a non-empty list of names, each once. With a real `threadId` it is ignored: an ordinary send into that chat, with the same receipt and echo |
 | `body_file` | absolute path to the approved body |
 | `attachments` | `[{name, hash, path}]`: `name` is a plain file name (the chip name), `hash` the SHA-256 of `path`'s bytes |
 | `mentions` | optional; a list of names, in order |
