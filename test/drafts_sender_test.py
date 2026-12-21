@@ -1686,6 +1686,10 @@ class SnapshotReceipt(SendBase):
                 ("send to Team send draft 187", "ob-7f3a", "Team send draft 187", lettered, self.CARD),
                 ("send 186 to Team send 187", "ob-7f3a", "Team send 187", plain, None),
                 ("send 186b to Team send 187", "ob-7f3a", "Team send 187", lettered, None),
+                ("send x send 186 to Team send 187", "x send 186", "Team send 187", plain, self.CARD),
+                ("send x send 187 to Team send 186", "x send 187", "Team send 186", plain, self.CARD),
+                ("Send It to Team  SEND  187", "ob-7f3a", "Team  SEND  187", plain, self.CARD),
+                ("send 187b", "187b", "Ann Lee", None, None),
                 ("send it to Team send 187", "ob-7f3a", "Team send 187", None, None)):
             with self.subTest(words=words, card=card):
                 refused = dsend.words_refusal(words, {"id": draft_id, "to": to}, card)
@@ -1748,6 +1752,7 @@ class SnapshotReceipt(SendBase):
                 ({"number": 186, "label": "187b"}, "send 187b", self.LABEL),
                 ({"label": "186b"}, "send 186b", "the receipt's number"),
                 ({"number": "186"}, "send 186", "the receipt's number"),
+                ({"number": True}, "send it", "the receipt's number"),
                 ({}, "send 186b", self.PLAIN)):
             with self.subTest(card=card, words=words):
                 receipt.write_text(json.dumps({**rec, **card, "words": words}))
@@ -1788,7 +1793,7 @@ class SnapshotReceipt(SendBase):
     def test_another_card_in_the_receipt_during_send_refuses(self):
         first = {"number": 186, "label": "186b", "words": "send it"}
         for change in ({"label": "186c"}, {"number": 187, "label": "187b"}, {"version": "c" * 12},
-                       {"approval": "c" * 12}):
+                       {"approval": "c" * 12}, {"words": "send now"}):
             with self.subTest(change=change):
                 snap = dsend.read_snapshot("ob-7f3a", str(self.snapshot(**first)))
                 m, appr = dsend.snapshot_draft(snap), dsend.snapshot_approval(snap)
@@ -1797,6 +1802,38 @@ class SnapshotReceipt(SendBase):
                 self.snapshot(**{**first, **change})
                 with self.assertRaisesRegex(dsend.SendRefused, "changed during send"):
                     dsend.recheck_snapshot(m, appr, want)
+
+    def test_a_receipt_changed_while_the_page_is_checked_presses_nothing(self):
+        # the whole CLI send: the receipt changes after its first read, once the sender is on the page
+        card = {"number": 186, "label": "186b", "words": "send it"}
+        other = self.root / "other.html"
+        other.write_text("<html>other</html>")
+        attachment = [{"name": "page.html", "path": str(other), "hash": hashlib.sha256(other.read_bytes()).hexdigest()}]
+        for change, mentions in (({"label": "186c"}, ("Ann Lee",)), ({"words": "send now"}, ("Ann Lee",)),
+                                 ({"attachments": attachment}, ("Ann Lee",)), ({"attachments": attachment}, None),
+                                 ({}, None)):
+            with self.subTest(change=list(change), mentions=mentions):
+                fake = self.fake(tid=SNAP_TID, text=BOX_TEXT if mentions else BOX_TEXT.removeprefix("Ann Lee "),
+                                 mentions=mentions or ())
+                receipt = self.snapshot(mentions=mentions, **card)
+                original, changed = fake.evaluate, []
+
+                def change_at_title(expr, session):
+                    if expr.startswith("/*op:title*/") and not changed:
+                        changed.append(self.snapshot(mentions=mentions, **{**card, **change}))
+                    return original(expr, session)
+
+                fake.evaluate = change_at_title
+                out = self.cli("ob-7f3a", receipt, fake)
+                self.assertTrue(changed)
+                if change:
+                    self.assertEqual((out["exit"], out["sent"]), (1, False), out)
+                    self.assertIn("changed during send", out["error"])
+                    fake.no_input(self)
+                    self.assertEqual(self.log(), [])
+                else:  # the control: the same receipt written again still sends
+                    self.assertEqual((out["exit"], out["sent"]), (0, True), out)
+                    fake.one_press(self)
 
     def test_confirmed_press_without_message_id_is_sent_with_the_native_receipt_shape(self):
         for mentions, box in ((("Ann Lee",), BOX_TEXT), (None, BOX_TEXT.removeprefix("Ann Lee "))):

@@ -591,10 +591,10 @@ def snapshot_card(rec: dict) -> dict:
 
 
 def snapshot_draft(snap: dict) -> dict:
-    """The draft the sender works on, built from the snapshot only."""
+    """The draft the sender works on, built from the snapshot only. The attachments' hashes are in it for the recheck."""
     rec = snap["rec"]
     return {"id": rec["id"], "to": rec["destination"], "thread_id": rec.get("threadId"), "mentions": snap["mentions"],
-            "pages": snap["names"], "snapshot": snapshot_card(rec),
+            "pages": snap["names"], "attachments": snap["attachments"], "snapshot": snapshot_card(rec),
             **({"members": snap["members"]} if snap["members"] else {})}
 
 
