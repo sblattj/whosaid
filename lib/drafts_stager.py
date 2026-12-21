@@ -180,6 +180,13 @@ Wave 2 ops:
   preview_find {}                 {"total": n, "xy": [{x,y}]} "Remove URL Preview" controls in the compose footer,
                                   never inside a chat-pane-item (null: none; a fake may omit the op)
   preview_hit  {x, y}             bool, the element at x,y is (inside) such a control
+Channel ops (--channel-target, #317; the JavaScript is in teams_channel_target.py):
+  channel_page {}                 what is open: channel rows, panes, text boxes, the box's buttons and the channel ids
+                                  they carry, the open thread's messages. Read only; page_problems() judges it
+  channel_row  {id}               [{x,y,name,team,selected}] the list's rows for that channel id under a team, one
+                                  match scrolled into view
+  channel_close_replies {}        {open: n, buttons: [{x,y}]} open thread panes and the buttons that close them
+  channel_open_replies {root}     {roots: n, buttons: [{x,y}]} the root post, and the button that opens its replies
 Wave 3 ops (--edit-sent):
   own_msgs     {}                 [{text}] your messages rendered in the chat, oldest first (the sender's own op adds mid)
   msg_more     {key}              null when none of your messages starts with key, else scrolls it into view and
@@ -216,6 +223,9 @@ import urllib.parse
 import urllib.request
 from collections import Counter
 from html.parser import HTMLParser
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import teams_channel_target as tct  # noqa: E402
 
 # Anchored to the URL's host: a Teams URL inside another page's path or query must not match.
 IS_TEAMS = re.compile(r"^https://teams\.(cloud\.)?microsoft(\.com)?(:\d+)?/", re.I)
@@ -781,6 +791,7 @@ class CDP:
         self.events: list[dict] = []
         self.session: str | None = None
         self.opened_names: list[str] = []  # rail/search row names open_chat accepted by thread id
+        self.channel: dict | None = None  # the channelTarget this run stages to (#317), else a chat
         self.app = False  # the Teams desktop app's port: never navigated (Q1109 deep links are browser mode only)
         self.tab_url = ""  # the Teams tab's URL when it was picked: its origin is where a deep link goes
         self.reader = asyncio.create_task(self._read())
@@ -854,6 +865,9 @@ class CDP:
         if self.edit_mode and await self.ev(op("hit_test", "return !!document.elementFromPoint(A.x,A.y)?.closest(A.sel)",
                                                x=x, y=y, sel=SAVE_GUARD)):
             raise StagerError("refusing to click a save control: edit-sent never saves the edit", 1)
+        if self.channel and await self.ev(op("hit_test", "return !!document.elementFromPoint(A.x,A.y)?.closest(A.sel)",
+                                             x=x, y=y, sel=tct.ANY_PRESS)):
+            raise StagerError("refusing to click a Post or Reply button: this stager never posts", 1)
         for typ in ("mousePressed", "mouseReleased"):
             await self.s("Input.dispatchMouseEvent", {"type": typ, "x": x, "y": y, "button": "left",
                                                        "clickCount": 1})
@@ -1219,6 +1233,67 @@ async def check_open(c: CDP, chat: str, thread_id: str | None) -> str:
     elif not any(title_matches(title, n) for n in [chat] + list(getattr(c, "opened_names", []))):
         raise StagerError(f'title is "{title}", not {chat}; stopping before touching the compose box' + where(title, got, chat, thread_id))
     return title
+
+
+JS_CHANNEL_PAGE = tct.js_page(EDITOR_SEL, SEND_GUARD)
+
+
+async def check_channel(c: CDP, target: dict, tries: int = 1) -> None:
+    """Raise unless the page is proven to show this channelTarget's compose box (#317): teams_channel_target's
+    page_problems is empty. tries: re-read this often first, for a pane that is still opening."""
+    why = ["the page was not read"]
+    for n in range(tries):
+        if n:
+            await nap(0.5)
+        why = tct.page_problems(await c.ev(op("channel_page", JS_CHANNEL_PAGE)), target)
+        if not why:
+            return
+    raise StagerError(f"not sure this is {tct.destination(target)}: {'; '.join(why)}. "
+                      "Stopping before touching the compose box")
+
+
+async def open_channel(c: CDP, target: dict) -> str:
+    """Open the channel by its id in the list, then the thread for a reply (or no thread for a new post), and prove
+    it. Never searches by name, never scrolls for a thread: what isn't on the page is refused. Returns the title."""
+    where_to = tct.destination(target)
+    rows = await c.ev(op("channel_row", tct.JS_ROW, id=target["channelId"])) or []
+    if len(rows) != 1:
+        raise StagerError(f"{where_to} is in Teams' list of channels {len(rows)} times, not once. Show the channel "
+                          "in the list (its team unfolded) and stage again")
+    if (rows[0]["team"], rows[0]["name"]) != (target["team"], target["channel"]):
+        raise StagerError(f"the channel with this id does not read {where_to} in Teams' list. Nothing was opened")
+    if not rows[0]["selected"]:
+        await nap(0.3)  # it may have scrolled into view
+        rows = await c.ev(op("channel_row", tct.JS_ROW, id=target["channelId"])) or []
+        if len(rows) != 1:
+            raise StagerError(f"{where_to} moved in Teams' list while it was being opened")
+        await c.click(rows[0]["x"], rows[0]["y"])
+        await nap(1)
+    facts = await c.ev(op("channel_page", JS_CHANNEL_PAGE))
+    if tct.page_problems(facts, target):
+        shut = await c.ev(op("channel_close_replies", tct.JS_CLOSE_REPLIES))
+        if shut["open"]:
+            if len(shut["buttons"]) != 1:
+                raise StagerError("a thread is open and its close button was not found; close it and stage again")
+            await c.click(shut["buttons"][0]["x"], shut["buttons"][0]["y"])
+            await nap(1)
+        if target["kind"] == "channel-reply":
+            got = {"roots": 0, "buttons": []}
+            for _ in range(10):
+                got = await c.ev(op("channel_open_replies", tct.JS_OPEN_REPLIES, root=target["rootId"]))
+                if got["roots"]:
+                    break
+                await nap(0.5)
+            if len(got["buttons"]) != 1:
+                raise StagerError(f"the thread's root post is not on the page in {where_to}, or has no button that "
+                                  "opens its replies. Scroll to it in Teams and stage again")
+            await nap(0.3)
+            got = await c.ev(op("channel_open_replies", tct.JS_OPEN_REPLIES, root=target["rootId"]))
+            if len(got["buttons"]) != 1:
+                raise StagerError(f"the thread's root post moved in {where_to} while it was being opened")
+            await c.click(got["buttons"][0]["x"], got["buttons"][0]["y"])
+    await check_channel(c, target, tries=20)
+    return await c.ev(op("title", "return document.title"))
 
 
 def split_members(chat: str) -> list[str]:
@@ -2757,6 +2832,23 @@ def compose_want(md: str, mentions: list[str]) -> dict:
 
 
 
+def compose_state_js(target: dict | None = None) -> str:
+    """JS_COMPOSE_STATE, or for a channelTarget the same reading with that kind's Post or Reply button in the place
+    of Send, and without the chat's allowance for plain text beside Send: in a channel that could be a subject line.
+    Everything else in the box is judged alike."""
+    if target is None:
+        return JS_COMPOSE_STATE
+    press, js = tct.PRESS_SEL[target["kind"]], JS_COMPOSE_STATE
+    for old, new in ((f"controls={json.dumps(ATTACH_SEL + ',' + SEND_GUARD)};",
+                      f"controls={json.dumps(ATTACH_SEL + ',' + press)};"),
+                     (f"sendSel={json.dumps(SEND_GUARD)};", f"sendSel={json.dumps(press)};"),
+                     ("const sendLabel = n => childless(n)", "const sendLabel = n => false && childless(n)"),
+                     ("""'[data-tid*="reply" i]';""", f"""'[data-tid*="reply" i]:not({press})';""")):
+        assert js.count(old) == 1
+        js = js.replace(old, new)
+    return js
+
+
 async def box_is_ours(c: CDP, a) -> None:
     """--replace-if-box-md (#302): the compose box holds text; return only when it is the earlier stage it names
     (that body as the stager renders it, its --replace-if-box-mention names first), compared the way
@@ -2769,7 +2861,7 @@ async def box_is_ours(c: CDP, a) -> None:
             prev = fh.read()
         want = {**compose_want(prev, list(a.replace_if_box_mention)), "pages": []}
         names = list(Counter(os.path.basename(x) for x in a.replace_if_box_attach).items())
-        box = await c.ev(op("compose_state", JS_COMPOSE_STATE, attachmentCounts=names))
+        box = await c.ev(op("compose_state", compose_state_js(c.channel), attachmentCounts=names))
         if isinstance(box, dict):
             n = len(squash(box.get("text")))
         why = compare(want, box, None)
@@ -2830,7 +2922,11 @@ async def stage(a) -> dict:
             group = len(members) >= 2 and not any(re.fullmatch(r"\+\d+", x) for x in members)
             # Q1109: a 1:1 thread id is one person whatever its label holds: opened by that id, never New message
             group = group and not is_one_on_one(a.thread_id)
-            if (group or a.new_chat or gname) and not a.edit_sent:
+            channel = c.channel = getattr(a, "channel_target", None)
+            if channel:  # #317: by the channel's id only, never the chat path
+                step("opening the channel" if channel["kind"] == "channel-post" else "opening the thread")
+                title = await open_channel(c, channel)
+            elif (group or a.new_chat or gname) and not a.edit_sent:
                 # Q896: people (a group, or a --new-chat 1:1) go through New message and the To picker, never the
                 # top search: Teams itself shows the chat these people already have (#223 asked for exactly that),
                 # else a new one; --group-name makes it a new group even when one exists
@@ -2890,7 +2986,9 @@ async def stage(a) -> dict:
                     break
                 await nap(0.5)
             step("clearing the compose box")
-            if known:
+            if channel:
+                await check_channel(c, channel)
+            elif known:
                 title = await check_open(c, a.chat, a.thread_id)
             else:
                 await check_picked(c, a.chat, picked)
@@ -2945,7 +3043,9 @@ async def stage(a) -> dict:
                 await watch_box(c, len(a.mention))  # the last mention still there: don't paste into a fresh box
 
             step("pasting the draft")
-            if known:
+            if channel:
+                await check_channel(c, channel)
+            elif known:
                 title = await check_open(c, a.chat, a.thread_id)
             else:
                 await check_picked(c, a.chat, picked)
@@ -2972,6 +3072,8 @@ async def stage(a) -> dict:
             measured = max(len(await chip_names(c) or []),  # chips actually in the compose box, not what was asked
                            len(await c.ev(op("footer_chip_names", JS_FOOTER_CHIP_NAMES)) or [])) if a.attach else \
                 len(await chip_names(c) or [])
+            if channel:
+                await check_channel(c, channel)  # still there after the paste and the attachments
             if known:
                 title = await c.ev(op("title", "return document.title")) or title  # "chat": where the text is now
             out = {"sent": False, "chat": title, "chars": fin["len"], "links": fin["links"],
@@ -2987,7 +3089,9 @@ async def stage(a) -> dict:
                 out["new_chat"] = True  # #315: the open chat is a 19:preview- one, made by the first send
             if reused:
                 out["existing_chat"] = True  # New message landed in the chat these people already have
-            if a.thread_id and known:
+            if channel:
+                out.update(thread_id=channel["channelId"], channelTarget=channel)
+            elif a.thread_id and known:
                 out["thread_id"] = a.thread_id
             elif reused:
                 out["thread_id"] = picked  # the real chat Teams opened; a 19:preview- id is never reported
@@ -3369,6 +3473,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                    "have one (Teams' Add group name)")
     p.add_argument("--tab")
     p.add_argument("--thread-id", help="the chat's Teams thread id; the open chat must carry it")
+    p.add_argument("--channel-target", metavar="JSON", help="stage a channel post or a reply to one thread, not a "
+                   "chat: the channelTarget object of a stage file; --chat is then \"<team> > <channel>\" (#317)")
     p.add_argument("--cdp-port", type=int, default=None)
     p.add_argument("--bypass-outbox", action="store_true")
     p.add_argument("--focus", action="store_true",
@@ -3539,6 +3645,24 @@ def _resolve_port(a) -> bool:
     return False
 
 
+def check_channel_target(a: argparse.Namespace) -> None:
+    """--channel-target: parsed in place, refused with anything that belongs to a chat, and refused with reason
+    structure_unseen while this build can't use its kind."""
+    if a.channel_target is None:
+        return
+    try:
+        rec = {"channelTarget": json.loads(a.channel_target), "destination": a.chat, "threadId": a.thread_id}
+        a.channel_target = tct.parse(rec)
+    except ValueError as exc:
+        raise StagerError(f"--channel-target: {exc}", 2)
+    if a.edit_sent or a.new_chat or a.only_new_chat or a.group_name is not None:
+        raise StagerError("--channel-target can't be combined with --edit-sent, --new-chat, --only-new-chat or "
+                          "--group-name", 2)
+    no = tct.refusal(a.channel_target)
+    if no:
+        raise StagerError(no, 1, reason=tct.UNSEEN)
+
+
 def check_args(a: argparse.Namespace, env=os.environ) -> None:
     """Raise StagerError(code 2) for anything that must not reach the browser."""
     if not a.chat.strip() or "\n" in a.chat or "\r" in a.chat:
@@ -3601,6 +3725,7 @@ def check_args(a: argparse.Namespace, env=os.environ) -> None:
         raise StagerError("--replace-if-box-mention/--replace-if-box-attach need --replace-if-box-md", 2)
     if a.only_these_attachments and not a.replace:
         raise StagerError("--only-these-attachments requires --replace", 2)
+    check_channel_target(a)
 
 
 def main(argv: list[str] | None = None) -> int:

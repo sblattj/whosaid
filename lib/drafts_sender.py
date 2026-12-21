@@ -21,7 +21,7 @@ dry runs included). With it set, the send still refuses (exit 1, no input dispat
     destination, body and ordered attachments;
   - the draft id has no prior attempt, except one recorded as aborted before a press. An attempt
     with no recorded outcome still blocks sending;
-  - the draft has a recorded Teams thread id of a real chat (19:...@thread.v2/.skype/.tacv2,
+  - the draft has a recorded Teams thread id of a real chat (19:...@thread.v2/.skype,
     19:...@unq.gbl.spaces, 48:notes): a new chat that hasn't been created yet has none, and anything that
     isn't one of those shapes (a preview or placeholder id) is refused;
   - exactly one Teams page has a compose box whose own Send button carries that thread id (the page-wide
@@ -29,6 +29,11 @@ dry runs included). With it set, the send still refuses (exit 1, no input dispat
   - the compose box holds exactly the staged text (whitespace aside: the @mentions in order, then the
     draft as the stager renders it), the same links (hrefs), the same mention names in order, and one
     attachment chip per page (no extra chip, no missing one).
+A receipt with a channelTarget (#317, --snapshot only) names a new channel post or a reply to one thread instead
+of a chat. teams_channel_target.page_problems must then find nothing wrong: that channel is open, the one text box
+is a new post, or the reply box of that thread, and one Post or Reply button names the channel. It is pressed once,
+under the same rules, and the message must show up on the right thread. A kind this build has not checked on a real
+page (`whosaid drafts targets`) is refused before any page is touched, reason structure_unseen.
 It never opens, navigates, activates or raises a tab, and never dispatches a key event or inserted text:
 its CDP wrapper refuses every Input.* call except the one mouse press on Send, armed once.
 
@@ -59,6 +64,10 @@ FAKE-CDP CONTRACT (ops this module adds; the stager's ops are documented in draf
                          data-track-thread-id is tid
   own_msgs {}            [{text, mid}] your messages, oldest first (the stager's own_msgs plus mid: the n of
                          the one content-<n> element in the message, digits, else null)
+  channel_page {}        the stager's op: what is open on a channel page (teams_channel_target.js_page)
+  channel_hit {x, y, kind, id}  bool, a press at x,y lands on this kind's Post or Reply button in our compose box, and
+                         the button names channel id
+  channel_msgs {kind}    [{mid, chain, text}] messages in the pane the target posts to; text null when unreadable
 Also used: visibility, footer_chip_names, title (drafts_stager.py).
 """
 
@@ -84,6 +93,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import drafts  # noqa: E402
 import drafts_stager as ds  # noqa: E402
+import teams_channel_target as tct  # noqa: E402
 
 SWITCH = "WHOSAID_DRAFTS_SEND"
 APPROVAL_WORDS = ("Use send, send it, send now, send N, send draft N, or send <exact draft ID>. "
@@ -100,7 +110,7 @@ QUOTES = str.maketrans({"’": "'", "‘": "'", "ʼ": "'", "‛": "'", "´": "'"
 LOG_REPAIR = ("Stop draft senders and back up .send-log.jsonl in the drafts directory. "
               "Restore the indicated record from a backup or remove that line only if you have "
               "confirmed nothing was pressed. See the send log repair steps in the README")
-REAL_THREAD = re.compile(r"^(?:19:[^\s@]+@(?:thread\.(?:v2|skype|tacv2)|unq\.gbl\.spaces)|48:notes)$")
+REAL_THREAD = re.compile(r"^(?:19:[^\s@]+@(?:thread\.(?:v2|skype)|unq\.gbl\.spaces)|48:notes)$")
 EXIT_UNCONFIRMED = 3
 SNAPSHOT_FIELDS = ("app", "destination", "bodyHash", "attachments", "adapterHash", "body_file")
 APPROVAL_HELP = "Pass --expect-hash and --expect-thread-id. Get both from whosaid drafts show ID --json"
@@ -109,6 +119,7 @@ _FOOT = ds._FOOTER_JS
 JS_SEND_TARGETS = (_FOOT + ds._XY + f"const f=FOOT();if(!f)return [];return [...f.querySelectorAll({json.dumps(ds.SEND_GUARD)})]"
                    ".filter(b=>b.hasAttribute('data-track-thread-id'))"
                    ".map(b=>{const p=xy(b);return p?{...p,tid:b.getAttribute('data-track-thread-id')}:null}).filter(Boolean)")
+JS_CHANNEL_PAGE = tct.js_page(ds.EDITOR_SEL, ds.SEND_GUARD)
 MARKUP_TAGS, JS_COMPOSE_STATE = ds.MARKUP_TAGS, ds.JS_COMPOSE_STATE
 # Your messages with Teams' message id: the body carries an element id content-<n>, n the post time in
 # epoch ms (the id the desktop cache stores as message_id). mid is n only when exactly one content-<n> in
@@ -126,11 +137,12 @@ JS_SEND_HIT = (_FOOT + f"const f=FOOT();const e=document.elementFromPoint(A.x,A.
 
 class SendRefused(Exception):
     """retry (#291): re-staging the same draft and sending once more can work (the page, not the draft,
-    refused). Default false: stop."""
-    def __init__(self, msg: str, code: int = 1, retry: bool = False):
+    refused). Default false: stop. reason: a stable tag for a refusal a caller acts on (structure_unseen)."""
+    def __init__(self, msg: str, code: int = 1, retry: bool = False, reason: str | None = None):
         super().__init__(msg)
         self.code = code
         self.retry = retry
+        self.reason = reason
 
 
 Retry = ds.Retry  # a refusal reason a re-stage can clear
@@ -491,6 +503,8 @@ def preflight(draft_id: str, appr: dict, ws, log: list[dict], card: dict | None 
     if not tid:
         why.append("the draft has no recorded Teams thread id (a chat not created yet can't be sent to; "
                    "send it by hand, or stage an existing chat)")
+    elif tct.chat_id_refusal(tid):
+        why.append(tct.chat_id_refusal(tid))
     elif not REAL_THREAD.match(tid):
         why.append(f"the recorded thread id {tid!r} is not a real chat id (19:...@thread.v2, 19:...@unq.gbl.spaces, "
                    "48:notes); a preview id is refused")
@@ -524,10 +538,14 @@ def read_snapshot(draft_id: str, path: str) -> dict:
         raise SendRefused(f"can't read the snapshot receipt {path}: {exc}")
     if not isinstance(rec, dict):
         raise SendRefused("the snapshot receipt must hold one JSON object")
-    members = snapshot_members(rec, refuse)
+    try:
+        channel = tct.parse(rec)
+    except tct.TargetError as exc:
+        refuse(f"the snapshot receipt: {exc}")
+    members = None if channel else snapshot_members(rec, refuse)
     for k in SNAPSHOT_TEXT:
-        if members and k == "threadId":
-            continue  # #315: a chat made by this send has no thread yet
+        if (members or channel) and k == "threadId":
+            continue  # #315: a chat made by this send has no thread yet; a channel is named by its channelTarget
         if not isinstance(rec.get(k), str) or not rec[k].strip():
             refuse(f"the snapshot receipt has no {k}")
     if type(rec.get("number")) is not int:
@@ -536,7 +554,10 @@ def read_snapshot(draft_id: str, path: str) -> dict:
         refuse(f"the snapshot receipt is for {rec['id']}, not {draft_id}")
     if rec["app"] != "teams":
         refuse("the snapshot receipt must specify the Teams app")
-    if not members and not REAL_THREAD.fullmatch(rec["threadId"]):
+    no = None if members or channel else tct.chat_id_refusal(rec["threadId"])
+    if no:
+        refuse(f"the snapshot receipt: {no}")
+    if not members and not channel and not REAL_THREAD.fullmatch(rec["threadId"]):
         refuse(f"the snapshot receipt's thread is not a real Teams chat id. {APPROVAL_HELP}")
     refused = words_refusal(rec["words"], {"to": rec["destination"], "id": draft_id}, receipt_card(rec))
     if refused:
@@ -565,7 +586,7 @@ def read_snapshot(draft_id: str, path: str) -> dict:
             refuse(f"the content changed after approval: attachment {name} does not match its approved hash")
     return {"rec": rec, "file": os.path.abspath(path), "body": body, "mentions": list(mentions),
             "attachments": [{"name": x["name"], "hash": x["hash"]} for x in atts],
-            "names": [x["name"] for x in atts], "members": members}
+            "names": [x["name"] for x in atts], "members": members, "channel": channel}
 
 
 def snapshot_members(rec: dict, refuse) -> list[str] | None:
@@ -592,10 +613,12 @@ def snapshot_card(rec: dict) -> dict:
 
 def snapshot_draft(snap: dict) -> dict:
     """The draft the sender works on, built from the snapshot only. The attachments' hashes are in it for the recheck."""
-    rec = snap["rec"]
-    return {"id": rec["id"], "to": rec["destination"], "thread_id": rec.get("threadId"), "mentions": snap["mentions"],
+    rec, channel = snap["rec"], snap["channel"]
+    return {"id": rec["id"], "to": rec["destination"],
+            "thread_id": channel["channelId"] if channel else rec.get("threadId"), "mentions": snap["mentions"],
             "pages": snap["names"], "attachments": snap["attachments"], "snapshot": snapshot_card(rec),
-            **({"members": snap["members"]} if snap["members"] else {})}
+            **({"members": snap["members"]} if snap["members"] else {}),
+            **({"channelTarget": channel} if channel else {})}
 
 
 def snapshot_approval(snap: dict) -> dict:
@@ -603,11 +626,13 @@ def snapshot_approval(snap: dict) -> dict:
     rec = snap["rec"]
     appr = {k: rec[k] for k in ("id", "hash", "by", "words", "decision_id")}
     appr.update(decision_id=appr["decision_id"].strip(), file=snap["file"])
-    if "mentions" in rec:  # the chat binding is echoed whole or not at all
+    if "mentions" in rec or snap["channel"]:  # the chat binding is echoed whole or not at all
         appr.update(threadId=rec.get("threadId"), app=rec["app"], destination=rec["destination"],
                     bodyHash=rec["bodyHash"], mentions=snap["mentions"], attachments=snap["attachments"])
         if snap["members"]:  # #315: who the new chat is made with is part of the binding
             appr["members"] = snap["members"]
+        if snap["channel"]:
+            appr["channelTarget"] = snap["channel"]
     return appr
 
 
@@ -730,6 +755,45 @@ async def find_chat_page(c: SenderCDP, tid: str, want_tab: str | None, port: int
     return hits[0]
 
 
+async def find_channel_page(c: SenderCDP, target: dict, want_tab: str | None,
+                            port: int | None = None) -> tuple[str, str, dict]:
+    """#317: the one Teams page proven to show this channelTarget's compose box (teams_channel_target's
+    page_problems is empty), and its one Post or Reply button. Never opens a tab, a channel or a thread."""
+    tabs = (await c.send("Target.getTargets")).get("targetInfos", [])
+    pages = [t for t in tabs if t.get("type") == "page" and ds.IS_TEAMS.search(t.get("url", ""))]
+    if want_tab:
+        t, why = ds.tab_problem(tabs, want_tab, port)
+        if why:
+            raise SendRefused(why)
+        pages = [t]
+    if not pages:
+        raise SendRefused("no Teams page is open on this DevTools port; stage the draft first", retry=True)
+    hits, last = [], []
+    for t in pages:
+        sid = (await c.send("Target.attachToTarget", {"targetId": t["targetId"], "flatten": True}))["sessionId"]
+        try:
+            facts = await _eval_in(c, sid, ds.op("channel_page", JS_CHANNEL_PAGE))
+        except ds.StagerError:
+            facts = None
+        last = tct.page_problems(facts, target)
+        if not last:
+            hits.append((t["targetId"], sid, facts["press"][0]))
+            continue
+        try:
+            await c.send("Target.detachFromTarget", {"sessionId": sid})
+        except ds.StagerError:
+            pass
+    if len(hits) != 1:
+        seen = f"{len(hits)} pages" if hits else "; ".join(last) if len(pages) == 1 else "none"
+        raise SendRefused(f"{tct.destination(target)} is not proven to be open for this draft on exactly one Teams page "
+                          f"({seen}); stage it (whosaid drafts stage-file) and send again", retry=True)
+    return hits[0]
+
+
+async def channel_messages(c: SenderCDP, target: dict) -> list[dict]:
+    return await c.ev(ds.op("channel_msgs", tct.JS_MESSAGES, kind=target["kind"])) or []
+
+
 async def to_field_in(c: SenderCDP, sid: str) -> dict:
     """The To field of the page in session sid, read the way the stager reads it (drafts_stager.read_to)."""
     f = await _eval_in(c, sid, ds.op("to_field", ds.JS_TO_FIELD)) or {}
@@ -808,6 +872,7 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
     snapshot = bool(m.get("snapshot"))
     members = m.get("members") if snapshot else None  # #315: a chat this send makes
     tid, h = m["thread_id"] if snapshot else appr["threadId"], appr["hash"]
+    channel = m.get("channelTarget") if snapshot else None  # #317: a channel post or a reply to one thread
     recheck = recheck_snapshot if snapshot else check_current_draft
     recheck(m, appr, want)
     # Q849: where Send is pressed (the Teams app or a browser page) goes on the sent log row and the draft's
@@ -828,15 +893,21 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
         try:
             if members:
                 target, c.session, btn = await find_new_chat_page(c, members, a.tab, a.cdp_port)
+            elif channel:
+                target, c.session, btn = await find_channel_page(c, channel, a.tab, a.cdp_port)
             else:
                 target, c.session, btn = await find_chat_page(c, tid, a.tab, a.cdp_port)
-            press_tid = btn["tid"]  # the Send control's own id: the chat's, or a new chat's 19:preview- id
+            press_tid = btn["id"] if channel else btn["tid"]  # the Send control's own id: the chat's, or a new chat's 19:preview- id
             if await c.ev(ds.op("visibility", ds.JS_VISIBILITY)) != "visible":
                 raise SendRefused("the Teams page is hidden; bring it to the front and send again "
                                   "(the sender never raises it)", retry=True)
 
             attachment_counts = Counter(os.path.basename(path) for path in want["pages"])
-            compose_state = ds.op("compose_state", JS_COMPOSE_STATE, attachmentCounts=list(attachment_counts.items()))
+            compose_state = ds.op("compose_state", ds.compose_state_js(channel),
+                                  attachmentCounts=list(attachment_counts.items()))
+
+            def same(text: str) -> bool:
+                return drafts.same_message(want["markdown"], text)
 
             async def diff() -> list[str]:
                 box = await c.ev(compose_state)
@@ -848,6 +919,8 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
                 # a re-stage and send would post it twice (#291)
                 if not retryable(why):
                     return False
+                if channel:
+                    return not tct.arrived(await channel_messages(c, channel), channel, set(), same)
                 seen = await own_matches(c, want["markdown"])
                 return not (seen["ids"] or seen["no_id"])
 
@@ -856,13 +929,15 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
                 raise SendRefused("the compose box is not the staged draft: " + "; ".join(why),
                                   retry=await refusal_retry(why))
             # Your messages that already read as this draft, before the attempt line: a stale copy is not the send.
-            before = await own_matches(c, want["markdown"])
+            before = await channel_messages(c, channel) if channel else await own_matches(c, want["markdown"])
             title = await c.ev(ds.op("title", "return document.title"))
-            base = {"id": m["id"], "chat": m["to"], "thread_id": tid, "hash": h, "target": target, "title": title}
+            base = {"id": m["id"], "chat": m["to"], "thread_id": tid, "hash": h, "target": target, "title": title,
+                    **({"channelTarget": channel} if channel else {})}
             m = recheck(m, appr, want)
             rec = {"event": "attempt", "id": m["id"], "decision_id": appr["decision_id"],
                    "attempt_id": uuid.uuid4().hex, "at": drafts.now(), "pid": os.getpid(), "chat": m["to"],
-                   "thread_id": tid, "hash": h, "approval": appr, **({"members": members} if members else {})}
+                   "thread_id": tid, "hash": h, "approval": appr, **({"members": members} if members else {}),
+                   **({"channelTarget": channel} if channel else {})}
             if snapshot:
                 rec["snapshot"] = a.snapshot_meta
             else:
@@ -872,7 +947,17 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
             why = await diff()
             if why:
                 raise SendRefused("the compose box changed: " + "; ".join(why), retry=await refusal_retry(why))
-            if not await c.ev(ds.op("send_hit", JS_SEND_HIT, x=btn["x"], y=btn["y"], tid=press_tid)):
+            if channel:  # the whole proof again, then what is under the pointer
+                now = await c.ev(ds.op("channel_page", JS_CHANNEL_PAGE))
+                why = tct.page_problems(now, channel)
+                if not why and now["press"] != [btn]:
+                    why = ["the button moved"]
+                if why or not await c.ev(ds.op("channel_hit", tct.JS_PRESS_HIT, x=btn["x"], y=btn["y"],
+                                               kind=channel["kind"], id=press_tid)):
+                    raise SendRefused("the page no longer shows the approved channel target, or its button is covered ("
+                                      + ("; ".join(why) or "another element is under the pointer")
+                                      + "). Check the channel and get fresh approval")
+            elif not await c.ev(ds.op("send_hit", JS_SEND_HIT, x=btn["x"], y=btn["y"], tid=press_tid)):
                 raise SendRefused("the Send control no longer matches the approved chat or is covered. "
                                   "Check the chat and get fresh approval")
             if members and not ds.to_holds_exactly(await to_field_in(c, c.session), members):
@@ -903,7 +988,10 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
                                   f"Fix the save error, then retry: {exc}") from exc
             attempt.update(base, attempt_at=rec["at"], approval=appr)
             await c.press(btn["x"], btn["y"])
-            out = await confirm(c, want["markdown"], compose_state, before)
+            if channel:
+                out = await confirm_channel(c, channel, same, compose_state, before)
+            else:
+                out = await confirm(c, want["markdown"], compose_state, before)
             if members:  # #315: the receipt names the chat the send made, or the send is unconfirmed
                 made = await created_chat(c, members, press_tid)
                 if made:
@@ -973,6 +1061,36 @@ async def confirm(c: SenderCDP, text: str, compose_state: str, before: dict) -> 
     return {**out, "box_emptied": emptied, "message_shown": shown, "mid": mid if emptied and shown else None}
 
 
+async def confirm_channel(c: SenderCDP, target: dict, same, compose_state: str, before: list[dict]) -> dict:
+    """#317, after the press: the box empties and exactly one new message with this text shows on the right thread.
+    New: its id, a time in ms, is later than every id shown before the press and than a minute before it, so an old
+    copy that only now scrolls in doesn't count. Same results as confirm()."""
+    try:
+        secs = float(os.environ.get("WHOSAID_SENDER_CONFIRM") or 15)
+    except ValueError:
+        secs = 15.0
+    ids = {x["mid"] for x in before if _mid(x)} | {str(int((time.time() - 60) * 1000))}
+    end = time.monotonic() + secs
+    while True:
+        box = await c.ev(compose_state)
+        chips = await c.ev(ds.op("footer_chip_names", ds.JS_FOOTER_CHIP_NAMES))
+        emptied = (bool(box) and chips == [] and not box["leftover"]
+                   and not squash(box["text"]) and not squash(box["rawText"]))
+        got = tct.arrived(await channel_messages(c, target), target, ids, same)
+        if (emptied and len(got) == 1) or len(got) > 1 or time.monotonic() >= end:
+            break
+        await ds.nap(0.25)
+    if len(got) > 1:
+        label = "Reply" if target["kind"] == "channel-reply" else "Post"
+        return {"ok": False, "result": "unconfirmed", "sent": True,
+                "error": f"{label} posted {len(got)} copies of the message. Check the channel before taking any further action",
+                "exit": EXIT_UNCONFIRMED, "retry": False, "box_emptied": emptied, "message_shown": True, "mid": None}
+    ok = emptied and len(got) == 1
+    out = {"ok": True, "result": "sent", "sent": True} if ok else drafts.send_error(
+        "The compose box did not empty or the message did not appear", exit_code=EXIT_UNCONFIRMED)
+    return {**out, "box_emptied": emptied, "message_shown": len(got) == 1, "mid": got[0] if ok else None}
+
+
 def finish(m: dict, out: dict, appr: dict, surface: str | None = None, port: int | None = None) -> None:
     ev = "sent" if out["result"] == "sent" else "unconfirmed"
     append_log({"event": ev, "id": m["id"], "at": drafts.now(), "box_emptied": out.get("box_emptied"),
@@ -1033,6 +1151,9 @@ def snapshot_inputs(a) -> tuple[dict, dict, dict]:
                                    a.expect_hash, a.expect_thread_id, a.expect_mentions)):
         raise SendRefused("pass --approval-file or the approval flags", 2)
     snap = read_snapshot(a.id, a.approval_file)
+    no = tct.refusal(snap["channel"])
+    if no:
+        raise SendRefused(no, reason=tct.UNSEEN)
     why = snapshot_preflight(a.id, snap, read_log())
     if why:
         raise SendRefused("not sending: " + "; ".join(why))
@@ -1138,6 +1259,8 @@ def main(argv: list[str] | None = None) -> int:
         code = EXIT_UNCONFIRMED if attempt else exc.code if isinstance(exc, SendRefused) else 1
         retry = not attempt and isinstance(exc, SendRefused) and exc.retry
         out = {**attempt, **drafts.send_error(str(exc) or type(exc).__name__, exit_code=code, retry=retry)}
+        if not attempt and getattr(exc, "reason", None):
+            out["reason"] = exc.reason
     if out.get("error"):
         print(f"drafts_sender: {out['error']}", file=sys.stderr)
     print(json.dumps(out))

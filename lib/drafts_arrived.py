@@ -278,7 +278,7 @@ def from_draft(draft_id: str) -> dict:
     except (drafts.DraftsError, OSError, ValueError) as exc:
         raise ArrivedError(f"draft {draft_id}: {exc}")
     tid = m.get("thread_id")
-    if not tid or not dsend.REAL_THREAD.match(tid):
+    if not tid or not drafts.READ_THREAD.match(tid):
         raise ArrivedError(f"draft {draft_id} has no recorded Teams thread id")
     attempts = [h.get("at") for h in m.get("history") or [] if h.get("event") == "send-attempt" and h.get("at")]
     since = attempts[-1] if attempts else m.get("staged_at")
@@ -303,7 +303,7 @@ def arrived(draft_id: str | None = None, thread: str | None = None, since: str |
             mid, bhash = mid or d["mid"], d["bodyHash"]
         else:
             tid = (thread or "").strip()
-            if not drafts.STAGE_FILE_THREAD.match(tid):
+            if not drafts.READ_THREAD.match(tid):
                 raise ArrivedError(f"not a Teams thread id: {thread!r} (they look like 19:...@thread.v2)")
             out["thread_id"] = tid
             if not since:

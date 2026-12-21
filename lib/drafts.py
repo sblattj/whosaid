@@ -3164,7 +3164,10 @@ def record_bypass_stage(draft_id: str, staged_text: str, out: dict | None = None
     return kind
 
 
-STAGE_FILE_THREAD = re.compile(r"^(?:19:[^\s@]+@(?:thread\.(?:v2|skype|tacv2)|unq\.gbl\.spaces)|48:notes)$")
+# A chat a draft can be staged into and sent to. A channel (thread.tacv2) is not one: channelTarget names it (#317)
+STAGE_FILE_THREAD = re.compile(r"^(?:19:[^\s@]+@(?:thread\.(?:v2|skype)|unq\.gbl\.spaces)|48:notes)$")
+# What the read-only checks (posted, arrived, delivered) take: those and a channel's id
+READ_THREAD = re.compile(r"^(?:19:[^\s@]+@(?:thread\.(?:v2|skype|tacv2)|unq\.gbl\.spaces)|48:notes)$")
 
 
 # ---- posted: was this draft posted? (offline Teams cache, read-only) ----------------------
@@ -3275,7 +3278,7 @@ def posted(thread_id: str, since: str | None = None, body_file: str | os.PathLik
         return fail("--mention needs --body-file: a mention only changes how the body is matched")
 
     tid = (thread_id or "").strip()
-    if not STAGE_FILE_THREAD.match(tid):
+    if not READ_THREAD.match(tid):
         return fail(f"not a Teams thread id: {thread_id!r} (they look like 19:...@thread.v2)")
     out["thread_id"] = tid
     floor = 0
@@ -3382,7 +3385,8 @@ def reexec_without_websockets(module: str, verb: str, argv: list[str]) -> None:
 def read_stage_file(path: str | os.PathLike) -> dict:
     """A stage file from an outbox outside this store: {id, destination, threadId, body_file,
     attachments: [absolute paths of the original files], mentions: [names]}, or for a chat that doesn't exist
-    yet (#315) members: [names] in place of threadId (see stage_file_members); optionally app ("teams") and
+    yet (#315) members: [names] in place of threadId (see stage_file_members), or for a channel (#317)
+    channelTarget with threadId null (see teams_channel_target.parse); optionally app ("teams") and
     bodyHash (sha256 of body_file's bytes, checked when present). Other keys are ignored. Raises DraftsError
     on anything that must not reach the browser; returns it checked, with bodyHash computed."""
     try:
@@ -3391,13 +3395,22 @@ def read_stage_file(path: str | os.PathLike) -> dict:
         raise DraftsError(f"stage file unreadable: {type(exc).__name__}") from None
     if not isinstance(rec, dict):
         raise DraftsError("stage file is not a JSON object")
-    members = stage_file_members(rec)
-    for k in ("id", "destination", "body_file") + (() if members else ("threadId",)):
+    import teams_channel_target as tct
+    try:
+        channel = tct.parse(rec)
+    except tct.TargetError as exc:
+        raise DraftsError(f"stage file: {exc}") from None
+    members = None if channel else stage_file_members(rec)
+    for k in ("id", "destination", "body_file") + (() if members or channel else ("threadId",)):
         v = rec.get(k)
         if not isinstance(v, str) or not v.strip() or "\n" in v or "\r" in v:
             raise DraftsError(f"stage file needs a single-line {k}")
-    if not members and not STAGE_FILE_THREAD.match(rec["threadId"].strip()):
-        raise DraftsError("stage file threadId is not a real Teams chat id")
+    if not members and not channel:
+        no = tct.chat_id_refusal(rec["threadId"])
+        if no:
+            raise DraftsError(f"stage file threadId: {no}")
+        if not STAGE_FILE_THREAD.match(rec["threadId"].strip()):
+            raise DraftsError("stage file threadId is not a real Teams chat id")
     body = Path(rec["body_file"])
     if not body.is_absolute():
         raise DraftsError("stage file body_file must be an absolute path")
@@ -3422,7 +3435,8 @@ def read_stage_file(path: str | os.PathLike) -> dict:
     if not isinstance(ments, list) or not all(isinstance(x, str) and x.strip() and "\n" not in x for x in ments):
         raise DraftsError("stage file mentions must be a list of single-line names")
     return {"id": rec["id"].strip(), "destination": rec["destination"].strip(),
-            "threadId": None if members else rec["threadId"].strip(), "members": members,
+            "threadId": None if members or channel else rec["threadId"].strip(), "members": members,
+            "channelTarget": channel,
             "body_file": str(body), "attachments": list(atts), "mentions": list(ments),
             "bodyHash": got}
 
@@ -3481,7 +3495,7 @@ def read_prev_stage_file(path: str | os.PathLike) -> dict:
 
 
 # Machine-readable refusals the built-in stager tags (#302): its last stdout line is {"sent": false, "reason": R}
-STAGER_REASONS = ("no_app", "box_not_empty", "box_not_ours", "chat_exists")
+STAGER_REASONS = ("no_app", "box_not_empty", "box_not_ours", "chat_exists", "structure_unseen")
 
 
 def _stager_reason(stdout: str) -> str | None:
@@ -3508,7 +3522,8 @@ def stage_file(path: str | os.PathLike, dry_run: bool = False, tab: str | None =
     stager clears the box only when it is empty or holds that stage (else reason "box_not_ours").
     Returns {id, staged, exit, bodyHash, ...}: exit 0 staged (staged: true, with surface "app"|"browser" and
     target, the CDP target id) or dry-run (result "dry-run"), 1 refused, failed or not proven staged (reason
-    no_app, box_not_empty or box_not_ours when the stager names one), 2 bad file."""
+    no_app, box_not_empty or box_not_ours when the stager names one), 2 bad file. A channelTarget (#317) whose
+    kind this build can't use yet (`drafts targets`) is exit 1, reason structure_unseen, before any page is touched."""
     try:
         sf = read_stage_file(path)
         prev = read_prev_stage_file(replace_if_box) if replace_if_box is not None else None
@@ -3516,11 +3531,20 @@ def stage_file(path: str | os.PathLike, dry_run: bool = False, tab: str | None =
         return {"id": None, "staged": False, "exit": 2, "error": str(exc)}
     out = {"id": sf["id"], "to": sf["destination"], "thread_id": sf["threadId"], "bodyHash": sf["bodyHash"],
            **({"members": sf["members"]} if sf["members"] else {})}
+    channel = sf["channelTarget"]
+    if channel:
+        import teams_channel_target as tct
+        out.update(thread_id=channel["channelId"], channelTarget=channel)
+        no = tct.refusal(channel)
+        if no:
+            return {**out, "staged": False, "exit": 1, "reason": tct.UNSEEN, "error": no}
     if (ddir(sf["id"]) / "draft.json").exists():
         return {**out, "staged": False, "exit": 1, "error": f"{sf['id']} is also a whosaid draft: stage it with "
                 "`whosaid drafts stage`, or use a new id"}
     if sf["members"]:  # #315: New message to exactly these people; a chat they already have is chat_exists
         argv = ["--chat", ", ".join(sf["members"]), "--new-chat", "--only-new-chat", "--md", sf["body_file"]]
+    elif channel:
+        argv = ["--chat", sf["destination"], "--channel-target", json.dumps(channel), "--md", sf["body_file"]]
     else:
         argv = ["--chat", sf["destination"], "--thread-id", sf["threadId"], "--md", sf["body_file"]]
     for a in sf["attachments"]:
@@ -3574,6 +3598,9 @@ def stage_file(path: str | os.PathLike, dry_run: bool = False, tab: str | None =
     if sf["members"] and res.get("new_chat") is not True:
         return {**out, "staged": False, "exit": 1, "stager": tail[0],
                 "error": "the stager did not say the open chat is a new chat for these members: not staged"}
+    if channel and res.get("channelTarget") != channel:
+        return {**out, "staged": False, "exit": 1, "stager": tail[0],
+                "error": "the stager did not say it staged into this channel target: not staged"}
     warn = mention_warning(sf["id"], res)
     # where it staged (#302); a WHOSAID_DRAFTS_STAGER that doesn't say gives null
     return {**out, "staged": True, "exit": 0, "result": "staged", "surface": res.get("surface"),
@@ -4356,7 +4383,8 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--force", action="store_true",
                    help="stage a new-chat draft even though its text already went out in some chat")
     a = sub.add_parser("stage-file", help="stage one draft kept outside this store from a stage file (JSON: id, "
-                                          "destination, threadId, body_file, attachments, mentions); never sends")
+                                          "destination, threadId or channelTarget, body_file, attachments, mentions); never "
+                                          "sends")
     a.add_argument("file")
     a.add_argument("--dry-run", action="store_true")
     a.add_argument("--tab")
@@ -4370,6 +4398,9 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--app-only", action="store_true",
                    help="stage only in the Teams desktop app; when it doesn't answer: exit 1, reason no_app, "
                         "nothing touched (no browser fallback)")
+    a = sub.add_parser("targets", help="what this whosaid can stage and send to: chat, channel-post, channel-reply, "
+                                       "and why not for the rest. Describes the build, touches nothing")
+    a.add_argument("--json", action="store_true", help="accepted; the output is always JSON")
     a = sub.add_parser("posted", help="read-only: your own recent posts in a thread, from the offline Teams cache; "
                                       "with --body-file, which of them are that body (exit 0 one, 1 none, 3 several)")
     a.add_argument("--thread", required=True, help="Teams thread id (19:...@thread.v2)")
@@ -4397,7 +4428,7 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--expect-mentions", help="approved ordered JSON mentions array (required for multiple mentions)")
     a.add_argument("--snapshot", action="store_true",
                    help="send the fleet outbox snapshot receipt in --approval-file (its body_file, attachments and "
-                        "threadId), not a draft from this outbox")
+                        "threadId or channelTarget), not a draft from this outbox")
     a.add_argument("--dry-run", action="store_true", help="every check, no input dispatched, nothing logged")
     a.add_argument("--tab")
     a.add_argument("--cdp-port", type=int)
@@ -4645,6 +4676,10 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"delivered: {r['error']}", file=sys.stderr)
             print(json.dumps(r))
             return int(r["exit"])
+        elif c == "targets":
+            import teams_channel_target
+            print(json.dumps(teams_channel_target.targets()))
+            return 0
         elif c == "stage-file":
             r = stage_file(args.file, args.dry_run, args.tab, args.replace, args.app_only, args.replace_if_box)
             if r.get("error"):

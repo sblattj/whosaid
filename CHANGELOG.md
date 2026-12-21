@@ -9,8 +9,10 @@ All notable changes to whosaid are documented here. This project adheres to
 ### Added
 - `whosaid teams channel-newest --channel ID [--root ID] [--json]` returns the newest message id and time of one Teams channel, or of one thread in it, from the desktop app's cache. A cache that is missing, too old, or does not hold that channel or thread is reported as unknown with exit 4, never as "no new messages". `whosaid teams target-kind --id ID` says whether an id is a channel or a chat (#317).
 - `whosaid teams compose-dom capture --channel` reads the structure of an open Teams channel or thread, with channel and message ids as opaque labels (#317).
+- A stage file and a snapshot receipt can name a Teams channel post or a reply to one thread with `channelTarget`. Both are refused for now, with `reason: "structure_unseen"` and no page touched: the staging and sending code has only run on a made-up page, and a real channel's compose box has not been checked. `whosaid drafts targets --json` lists what the installed version can send to (#317).
 
 ### Changed
+- `drafts stage-file` and `drafts send` take a channel only as a `channelTarget`; a channel's id as `threadId` is refused (#317).
 - `whosaid teams compose-dom capture` keeps only known interface words in a control's name, element name, role and `contenteditable`; anything else prints as `?` (#317).
 
 ### Fixed

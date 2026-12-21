@@ -659,7 +659,10 @@ whosaid drafts html                             # review page of every open draf
   names `members` instead of `threadId` in both the stage file and the receipt: it stages into New message
   (`reason: "chat_exists"` when they already have a chat), and the send makes the chat once and names its new
   `thread_id` in the receipt. `whosaid teams find --members-file F --json` lists the chats you share with those
-  people, with their members, from the Teams cache, so an outbox can reuse one instead (#315). `whosaid drafts posted --thread T [--since ISO] [--body-file F [--mention NAME ...]]` checks, read-only
+  people, with their members, from the Teams cache, so an outbox can reuse one instead (#315). A Teams channel post or
+  a reply to one thread is named with `channelTarget`; this version refuses both (`reason: "structure_unseen"`)
+  because a real channel's compose box has not been checked yet, and `whosaid drafts targets --json` lists what it can
+  send to (#317). `whosaid drafts posted --thread T [--since ISO] [--body-file F [--mention NAME ...]]` checks, read-only
   from the Teams cache, whether your own post with that body is in the chat (`--mention` for a post
   staged with picker mentions, which the stager types first, #284). The contract and the
   output are in [docs/fleet-snapshot-send.md](docs/fleet-snapshot-send.md). `whosaid drafts arrived --thread T --since ISO --body-file F`
@@ -796,7 +799,8 @@ whosaid drafts html                             # review page of every open draf
   `CHIP_REMOVE_SEL`, `MENTION_SEL`, `PREVIEW_REMOVE_SEL`) matches in it, computed in the page.
   `compose-dom capture --channel` reads an open channel or thread instead: the elements around every compose
   box, its controls and each message's attributes, with channel and message ids as `channel#1` and
-  `message#2`, so it shows which attributes agree and never an id.
+  `message#2`, so it shows which attributes agree and never an id. A person reads each capture file from start to
+  end before it leaves the machine it was made on.
   `whosaid teams compose-dom diff WEB.json DESKTOP.json [--expect PAIR] [--json]` lists each
   selector that matches differently on the two sides and the `data-tid`s only one side has. It exits 1
   when the editor, Attach or Send is not exactly one control on a side (a match that only wraps another,

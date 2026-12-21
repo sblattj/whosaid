@@ -1,0 +1,127 @@
+<!doctype html>
+<!-- A hand-written stand-in for a Teams channel (#317): made-up names and ids, no real data. Layout comes from
+     data-rect="x,y,w,h", like chat.html. The rows, panes and message attributes are the ones
+     contrib/teams-scraper reads; the compose box, its Post and Reply buttons and the id on them are GUESSES (the
+     UNVERIFIED block of lib/teams_channel_target.py), so a pass here says nothing about the real page.
+     The one compose box is a new post under the channel's posts, or a reply when a thread is open beside them, and
+     it keeps its text when it moves. window.__fx: presses = every Post or Reply that went through.
+     ?hidden=1 a hidden tab, ?stuck=1 a press does nothing, ?lost=1 a press empties the box and shows no message,
+     ?twice=1 a press shows two copies, ?far=1 a press posts to another thread, ?subject=1 a filled subject box,
+     ?extra=1 a second text box, ?noid=1 the button names no channel, ?both=1 a Post and a Reply button. -->
+<html><head><title>Activity | Microsoft Teams</title></head><body>
+<div role="tree" data-rect="0,0,200,600">
+  <div role="treeitem" data-item-type="team" data-rect="0,0,200,160"><div>Team A</div>
+    <div role="group">
+      <div role="treeitem" data-item-type="channel" aria-selected="false" data-rect="0,40,200,40"
+        data-testid="sc-channel-list-item-19:general-a@thread.tacv2">General</div>
+      <div role="treeitem" data-item-type="channel" aria-selected="true" data-rect="0,80,200,40"
+        data-testid="sc-channel-list-item-19:builds-a@thread.tacv2">Builds</div>
+    </div>
+  </div>
+  <div role="treeitem" data-item-type="team" data-rect="0,160,200,160"><div>Team B</div>
+    <div role="group">
+      <div role="treeitem" data-item-type="channel" aria-selected="false" data-rect="0,200,200,40"
+        data-testid="sc-channel-list-item-19:general-b@thread.tacv2">General</div>
+    </div>
+  </div>
+</div>
+<div id="posts-col" data-rect="200,0,500,1000">
+  <div data-tid="channel-pane-viewport" id="posts" data-rect="200,0,500,700"></div>
+</div>
+<div id="replies-col" data-rect="0,0,0,0"></div>
+<div id="compose" data-rect="200,700,500,300">
+  <div data-tid="ckeditor" contenteditable="true" role="textbox" data-rect="210,710,480,40"></div>
+  <button data-tid="sendMessageCommands-FilePicker" aria-label="Attach files" data-rect="220,760,30,30"></button>
+</div>
+<script>
+(() => {
+  const q = new URLSearchParams(location.search), on = k => q.get(k) === "1";
+  const fx = window.__fx = {saved: false, sent: false, clicks: [], presses: []};
+  Object.defineProperty(document, "visibilityState", {configurable: true, get: () => on("hidden") ? "hidden" : "visible"});
+  // jsdom has no computed pseudo-element styles
+  const computed = window.getComputedStyle.bind(window);
+  window.getComputedStyle = (n, pseudo) => pseudo ? {content: "none"} : computed(n);
+  const $ = s => document.querySelector(s), el = (tag, attrs) => {
+    const e = document.createElement(tag);
+    Object.entries(attrs).forEach(([k, v]) => e.setAttribute(k, v));
+    return e;
+  };
+  // channel id -> its posts, each [root id, text, replies]
+  const data = {
+    "19:general-a@thread.tacv2": [
+      ["1765400000001", "the staging build is ready", [["1765400000002", "which branch?"]]],
+      ["1765400100001", "release notes draft", [["1765400100002", "looks fine"], ["1765400100003", "same here"]]],
+      ["1765400200001", "nobody answered this one", []]],
+    "19:builds-a@thread.tacv2": [["1765400300001", "nightly passed", [["1765400300002", "good"]]]],
+    "19:general-b@thread.tacv2": [["1765400400001", "welcome", [["1765400400002", "hi all"]]]],
+  };
+  const box = $("#compose"), ed = $('#compose [data-tid="ckeditor"]'), col = $("#replies-col");
+  let channel = "19:builds-a@thread.tacv2", thread = null;
+  const message = (mid, chain, text, rect) => {
+    const m = el("div", {"data-mid": mid, "data-reply-chain-id": chain, "data-rect": rect});
+    const b = el("div", {id: "content-" + mid}); b.textContent = text;
+    m.appendChild(b); return m;
+  };
+  const draw = () => {
+    const posts = $("#posts"); posts.replaceChildren(); col.replaceChildren();
+    data[channel].forEach(([root, text, replies], i) => {
+      const p = el("div", {"data-tid": "channel-pane-message", "data-rect": `200,${20 + 90 * i},500,80`});
+      p.appendChild(message(root, root, text, `210,${25 + 90 * i},480,30`));
+      const b = el("button", {"data-tid": "response-summary-button", "data-rect": `210,${60 + 90 * i},100,24`});
+      b.textContent = replies.length ? `${replies.length} replies` : "Reply";
+      b.addEventListener("click", () => fx.openThread(root));
+      p.appendChild(b); posts.appendChild(p);
+    });
+    box.querySelectorAll("button:not([data-tid])").forEach(b => b.remove());
+    const x = thread ? 700 : 200;
+    col.setAttribute("data-rect", thread ? "700,0,500,1000" : "0,0,0,0");
+    if (thread) {
+      const shut = el("button", {"data-tid": "close-l2-view-button", "data-rect": "1150,5,30,30"});
+      shut.addEventListener("click", () => fx.openThread(null));
+      const v = el("div", {"data-tid": "channel-replies-viewport", "data-rect": "700,40,500,660"});
+      const post = data[channel].find(p => p[0] === thread);
+      [[post[0], post[1]], ...post[2]].forEach(([mid, text], i) =>
+        v.appendChild(message(mid, thread, text, `710,${50 + 50 * i},480,40`)));
+      col.append(shut, v, box);
+    } else $("#posts-col").appendChild(box);
+    const at = (e, dx, y, w, h) => e.setAttribute("data-rect", `${x + dx},${y},${w},${h}`);
+    at(box, 0, 700, 500, 300); at(ed, 10, 710, 480, 40); at($("#compose [data-tid$=FilePicker]"), 20, 760, 30, 30);
+    const add = (label, dx) => {
+      const b = el("button", {"aria-label": label});
+      if (!on("noid")) b.setAttribute("data-track-thread-id", channel);
+      at(b, dx, 900, 60, 30); b.addEventListener("click", () => press(label)); box.appendChild(b);
+    };
+    add(thread ? "Reply" : "Post", 400);
+    if (on("both")) add(thread ? "Post" : "Reply", 300);
+    document.querySelectorAll("[data-item-type=channel]").forEach(r =>
+      r.setAttribute("aria-selected", String(r.getAttribute("data-testid").endsWith("item-" + channel))));
+    const row = $("[data-item-type=channel][aria-selected=true]");
+    document.title = `${row.textContent.trim()} | Microsoft Teams`;
+  };
+  const press = label => {
+    const text = ed.innerText;
+    fx.presses.push({label, channel, thread, text});
+    if (on("stuck")) return;
+    ed.innerHTML = "";
+    if (on("lost")) return;
+    const home = data[channel];
+    for (let n = 0; n < (on("twice") ? 2 : 1); n++) {
+      const mid = String(Date.now() + n);
+      if (!thread) home.push([mid, text, []]);
+      else if (on("far")) home[2][2].push([mid, text]);
+      else home.find(p => p[0] === thread)[2].push([mid, text]);
+    }
+    draw();
+  };
+  fx.openThread = root => { thread = root; draw(); };
+  fx.openChannel = id => { channel = id; thread = null; draw(); };
+  document.querySelectorAll("[data-item-type=channel]").forEach(r => r.addEventListener("click", e => {
+    if (e.target.closest("[role=treeitem]") === r) fx.openChannel(r.getAttribute("data-testid").replace(/^.*item-/, ""));
+  }));
+  ed.addEventListener("paste", e => { e.preventDefault(); ed.insertAdjacentHTML("beforeend", e.clipboardData.getData("text/html")); });
+  // a subject line or a second text box, as the app might show them
+  if (on("subject")) { const s = el("div", {}); s.textContent = "a subject"; box.prepend(s); }
+  if (on("extra")) document.body.appendChild(el("div", {contenteditable: "true", role: "textbox", "data-rect": "0,650,100,30"}));
+  draw();
+})();
+</script></body></html>

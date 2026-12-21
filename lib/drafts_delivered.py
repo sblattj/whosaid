@@ -98,7 +98,7 @@ def _inputs(draft_id, thread, since, body_file, mentions, mid) -> dict:
         return {"id": d["id"], "thread": d["thread"], "since": d["since"], "body": d["body"],
                 "mentions": list(mentions or d["mentions"]), "mid": mid or d["mid"]}
     tid = (thread or "").strip()
-    if not drafts.STAGE_FILE_THREAD.match(tid):
+    if not drafts.READ_THREAD.match(tid):
         raise Usage(f"not a Teams thread id: {thread!r} (they look like 19:...@thread.v2, or 48:notes)")
     if not since:
         raise Usage("--since is required: without it an older copy could pass for this send")

@@ -52,10 +52,10 @@ if WHY_NOT:
 class DomTeams:
     """CDP in front of the jsdom bridge: Runtime.evaluate, mouse and keys go to the DOM."""
 
-    def __init__(self, later=False, mode=None):
+    def __init__(self, later=False, mode=None, page="chat.html"):
         from websockets.sync.server import serve
         env = {**os.environ, "NODE_PATH": str(JSDOM_DIR / "node_modules")}
-        self.p = subprocess.Popen(["bun", str(FIX / "bridge.mjs"), str(FIX / "chat.html")] + ([mode] if mode else ["later"] if later else []),
+        self.p = subprocess.Popen(["bun", str(FIX / "bridge.mjs"), str(FIX / page)] + ([mode] if mode else ["later"] if later else []),
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)
         self.lock = threading.Lock()
         self.calls: list[tuple[str, dict]] = []

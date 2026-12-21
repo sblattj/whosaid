@@ -37,8 +37,8 @@ the type `other` that a hidden or background surface reports, is never used. Thi
 ```
 
 - `id`, `destination`, `threadId` and `body_file` are required single-line strings.
-- `threadId` must be a real chat id: `19:...@thread.v2|thread.skype|thread.tacv2|unq.gbl.spaces`, or
-  `48:notes`. A `19:preview-...` id is refused.
+- `threadId` must be a real chat id: `19:...@thread.v2|thread.skype|unq.gbl.spaces`, or `48:notes`. A
+  `19:preview-...` id is refused, and so is a channel's id: see [A channel](#a-channel).
 - `body_file` must be an absolute path to a non-empty UTF-8 file. The text is markdown, as in a whosaid draft.
 - `attachments` lists absolute paths to the **original** files. Teams names each chip after the uploaded
   file, and the sender matches chips by name, so a copy with another name won't match.
@@ -48,6 +48,7 @@ the type `other` that a hidden or background surface reports, is never used. Thi
   shows them; never you) with `threadId` `null` or absent. A stage file with a real `threadId` stages into that
   chat whatever its `members` say (the kit keeps a draft's members once it has found their chat). See
   [A new chat](#a-new-chat).
+- For a channel, give `channelTarget` with `threadId` `null` or absent. See [A channel](#a-channel).
 - `app` (optional) must be `teams`. `bodyHash` (optional) must be the SHA-256 of `body_file`'s bytes;
   a mismatch is refused, since the body changed after the stage file was written. Other keys are ignored.
 
@@ -87,6 +88,8 @@ is sent through the app. A refusal the caller acts on carries a stable `reason`:
 - `box_not_empty`: the compose box already holds text and neither `--replace` nor `--replace-if-box` was given.
 - `box_not_ours`: `--replace-if-box PREV` and the box holds something other than `PREV` (nothing cleared).
 - `chat_exists`: a stage file with `members`, and these people already have a chat (nothing typed).
+- `structure_unseen`: a `channelTarget` of a kind this version can't use yet (no page touched). `drafts send`
+  gives the same `reason`.
 
 The exit codes are:
 
@@ -110,7 +113,8 @@ Sending is off unless `WHOSAID_DRAFTS_SEND=1`. `RECEIPT` is the outbox's snapsho
 | `approval`, `version` | non-blank |
 | `app` | `teams` |
 | `destination` | the chat name |
-| `threadId` | a real chat id, as above; the Send button must carry it. `null` or absent with `members` |
+| `threadId` | a real chat id, as above; the Send button must carry it. `null` or absent with `members` or `channelTarget` |
+| `channelTarget` | optional, for a channel post or a reply to one thread (#317): see [A channel](#a-channel) |
 | `members` | optional, for a chat this send makes (#315): a non-empty list of names, each once. With a real `threadId` it is ignored: an ordinary send into that chat, with the same receipt and echo |
 | `body_file` | absolute path to the approved body |
 | `attachments` | `[{name, hash, path}]`: `name` is a plain file name (the chip name), `hash` the SHA-256 of `path`'s bytes |
@@ -194,6 +198,68 @@ With no chat to reuse:
 The tests drive a fake Teams page. What a real New message pane does after Send (that its Send control
 carries a preview id, and that the open chat then shows the real one) was seen by the stager live, not by
 the sender: the first live new-chat send is the human's own.
+
+## A channel
+
+**Not available yet.** whosaid can name a channel post or a reply to one thread (#317), and the staging and
+sending code for it is written, but it has only ever run on a made-up page. Nobody has captured a real channel's
+compose box, so this version refuses both kinds with exit 1 and `reason: "structure_unseen"`, before it touches
+any page. No flag turns it on. Ask the installed version what it can do:
+
+```
+whosaid drafts targets --json
+{"contract": 1, "targets": ["chat"],
+ "unavailable": {"channel-post": "structure_unseen", "channel-reply": "structure_unseen"}}
+```
+
+Treat a failure, an unknown command, another `contract` or a missing kind as "can't", and offer the text to copy.
+
+The stage file and the receipt name the place with the same object:
+
+```json
+{
+  "destination": "Team A > General",
+  "threadId": null,
+  "channelTarget": {
+    "kind": "channel-reply",
+    "team": "Team A",
+    "channel": "General",
+    "channelId": "19:0123abcd@thread.tacv2",
+    "rootId": "1765400000123"
+  }
+}
+```
+
+- `kind` is `channel-post` (a new post) or `channel-reply` (a reply to one thread). `rootId`, the message id of the
+  thread's first post, goes with a reply only. No other keys.
+- `destination` is exactly `<team> > <channel>`. `members` can't go with it.
+- A channel's id is never a `threadId`. `whosaid teams target-kind --id ID` says which an id is.
+
+What the code does on a page it can use:
+
+1. **Stage** opens the channel by its id in Teams' list, never by a name search, then the thread for a reply. It
+   does not scroll to look for a thread. It won't click a Post or Reply button.
+2. **Send** needs exactly one page that proves all of this: the one channel marked open is `channelId` and reads
+   `team` and `channel`; one text box is visible; it is the channel's new-post box, or the reply box of the thread
+   `rootId`; and one button would post it, a Post or a Reply to match `kind`, naming the channel. Then the
+   compose-box checks of any draft, and the whole proof once more right before it presses the button once.
+   Anything missing, doubled or unexpected is a refusal with nothing pressed.
+3. **Result.** Sent means the box emptied and exactly one new message with this text showed up: a new post, or a
+   message in that thread. The fields are the ones above plus `channelTarget`; `thread_id` is `channelId` and `mid`
+   the new message's id. `approval` echoes `threadId: null` and `channelTarget`. Not confirmed is exit 3: check the
+   channel, and never send it again.
+
+The approval rules are those of a chat: the same words, hashes, card number and label, and one decision sends once.
+
+A kind becomes available in a version that has checked it against a real page's structure. To capture that
+structure, with the channel or thread open:
+
+```
+whosaid teams compose-dom capture --channel --out FILE
+```
+
+It is read-only and leaves out message text, names and ids. **A person reads each capture file from start to end
+before it leaves the machine it was made on.** A file that shows anything recognizable stays there.
 
 ## Was it posted? (`drafts posted`)
 
