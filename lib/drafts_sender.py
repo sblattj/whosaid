@@ -87,7 +87,13 @@ import drafts_stager as ds  # noqa: E402
 
 SWITCH = "WHOSAID_DRAFTS_SEND"
 APPROVAL_WORDS = ("Use send, send it, send now, send N, send draft N, or send <exact draft ID>. "
-                  "You can prefix yes or please and append to <exact staged destination>")
+                  "You can prefix yes or please and append to <exact staged destination>. "
+                  "N is the whole label of the card, with its letter when the approval receipt has one (3b)")
+# #318: an outbox card's label: its number, and from the second version on a letter (3, 3b ... 3z, 3z2, 3z3 ...)
+CARD_LABEL = r"[1-9][0-9]*(?:[b-z](?:[1-9][0-9]*)?)?"
+SEND_CARD = re.compile(r"send (?:draft )?([0-9]+(?:[b-z](?:[1-9][0-9]*)?)?)")
+LIKE_A_CARD = re.compile(r"send (?:draft )?[0-9]+[a-z]?[0-9]*(?:\s|$)")
+FOLDS_TO_ASCII = re.compile("[\u017f\u212a]")  # long s and the Kelvin sign: casefold makes them s and k
 QUOTES = str.maketrans({"’": "'", "‘": "'", "ʼ": "'", "‛": "'", "´": "'", "`": "'",
                        "“": '"', "”": '"', "‟": '"', "„": '"'})
 LOG_REPAIR = ("Stop draft senders and back up .send-log.jsonl in the drafts directory. "
@@ -307,6 +313,11 @@ def append_log(rec: dict) -> None:
 
 # ---- checks that need no browser ----------------------------------------------------------
 
+def receipt_card(rec: dict) -> dict:
+    """The number and label of the card an approval receipt is for, as far as it has them."""
+    return {k: rec[k] for k in ("number", "label") if k in rec}
+
+
 def _read_approval(a) -> dict:
     """The approval record from the flags or --approval-file. Blank fields are refused later."""
     if a.approval_file:
@@ -321,6 +332,7 @@ def _read_approval(a) -> dict:
             raise SendRefused("the approval file must hold one JSON object", 2)
         appr = {k: rec.get(k) for k in ("by", "words", "decision_id", "hash", "id", "threadId")}
         appr["file"] = os.path.abspath(a.approval_file)
+        a.card = receipt_card(rec)  # checked in preflight, not echoed
         if "mentions" in rec:
             appr["mentions"] = rec["mentions"]
         if any(k in rec for k in SNAPSHOT_FIELDS):
@@ -391,25 +403,59 @@ def check_current_draft(m: dict, appr: dict, want: dict) -> dict:
     return current
 
 
-def plain_approval(words: str, m: dict) -> bool:
-    def normalize(value: str) -> str:
-        return " ".join(unicodedata.normalize("NFC", value.translate(QUOTES)).casefold().split())
+def normalize(value: str) -> str:
+    return " ".join(unicodedata.normalize("NFC", value.translate(QUOTES)).casefold().split())
 
+
+def approval_core(words: str, m: dict) -> str | None:
+    """The words normalized, without one leading yes or please and the trailing destination. None for a question."""
     words = normalize(words)
     if words.endswith("?"):
-        return False
+        return None
     suffix = " to " + normalize(m["to"])
     words = words.removesuffix(suffix)
     for prefix in ("yes ", "please "):
         if words.startswith(prefix):
             words = words.removeprefix(prefix)
             break
-    return (words in ("send", "send it", "send now", "send " + normalize(m["id"]))
-            or re.fullmatch(r"send (?:draft )?[0-9]+", words) is not None)
+    return words
 
 
-def preflight(draft_id: str, appr: dict, ws, log: list[dict]) -> tuple[dict, list[str]]:
-    """Everything that can be refused before touching a browser. Returns (draft, refusals)."""
+def words_refusal(words: object, m: dict, card: dict | None = None) -> str | None:
+    """Why the words don't approve this send, else None. card: the approval receipt's number and label, as far as it
+    has them. The words name one whole label and it must be the card's whole label (#318): 186, 186b and 186c are
+    three versions of one draft's text. With no card (the approval flags) there is nothing to compare: a plain
+    number passes and a letter is refused."""
+    card, label = card or {}, None
+    if card:
+        number = card.get("number")
+        if type(number) is not int:
+            return "the receipt's number is missing or not an integer"
+        label = card.get("label", str(number))
+        if "label" in card and not (isinstance(label, str) and re.fullmatch(CARD_LABEL, label)
+                                    and re.match(r"[0-9]+", label)[0] == str(number)):
+            return f"the receipt's label {label!r} is not a label of its card number {number}"
+    core = approval_core(words, m) if isinstance(words, str) else None
+    by_id = core == "send " + normalize(m["id"])
+    named = SEND_CARD.fullmatch(core or "")
+    if named and not named[1].isdigit() and FOLDS_TO_ASCII.search(words):
+        pass
+    elif not named:
+        # with a card, an id that starts like a label ("187 b") is not told apart from one, so it approves nothing
+        if by_id and not (card and LIKE_A_CARD.match(core)) or core in ("send", "send it", "send now"):
+            return None
+    elif label is None:
+        if by_id or named[1].isdigit():
+            return None
+    elif named[1] == label or named[1].isdigit() and (named[1].lstrip("0") or "0") == label:
+        return None
+    else:
+        return f"the words say send {named[1]}, but the receipt's card is {label}"
+    return f"the approver's words are not a plain approval. {APPROVAL_WORDS}"
+
+
+def preflight(draft_id: str, appr: dict, ws, log: list[dict], card: dict | None = None) -> tuple[dict, list[str]]:
+    """Everything that can be refused before touching a browser. Returns (draft, refusals). card: words_refusal."""
     m = drafts.load(draft_id)
     why: list[str] = []
     for k, label in (("by", "who approved (--approved-by)"), ("words", "the approver's words (--approval-words)"),
@@ -417,9 +463,9 @@ def preflight(draft_id: str, appr: dict, ws, log: list[dict]) -> tuple[dict, lis
         v = appr.get(k)
         if not isinstance(v, str) or not v.strip():
             why.append(f"the approval record needs {label}, non-blank")
-    w = appr.get("words")
-    if not isinstance(w, str) or not plain_approval(w, m):
-        why.append(f"the approver's words are not a plain approval. {APPROVAL_WORDS}")
+    refused = words_refusal(appr.get("words"), m, card)
+    if refused:
+        why.append(refused)
     st = drafts.state(m)
     h = drafts.content_hash(m) if m.get("status") in drafts.OPEN else None
     if st != "staged":
@@ -447,7 +493,6 @@ def preflight(draft_id: str, appr: dict, ws, log: list[dict]) -> tuple[dict, lis
 
 # ---- a fleet outbox snapshot receipt (--snapshot) ------------------------------------------
 
-SEND_N = re.compile(r"(?:^|\s)send (?:draft )?([0-9]+)(?:\s|$)")
 SNAPSHOT_TEXT = ("id", "hash", "bodyHash", "words", "by", "decision_id", "approval", "version", "app",
                  "destination", "threadId", "body_file")
 
@@ -484,12 +529,9 @@ def read_snapshot(draft_id: str, path: str) -> dict:
         refuse("the snapshot receipt must specify the Teams app")
     if not members and not REAL_THREAD.fullmatch(rec["threadId"]):
         refuse(f"the snapshot receipt's thread is not a real Teams chat id. {APPROVAL_HELP}")
-    words = rec["words"]
-    if not plain_approval(words, {"to": rec["destination"], "id": draft_id}):
-        raise SendRefused(f"the approver's words are not a plain approval. {APPROVAL_WORDS}")
-    n = SEND_N.search(" ".join(words.translate(QUOTES).casefold().split()))
-    if n and int(n.group(1)) != rec["number"]:
-        refuse(f"the words say send {n.group(1)}, but the receipt is number {rec['number']}")
+    refused = words_refusal(rec["words"], {"to": rec["destination"], "id": draft_id}, receipt_card(rec))
+    if refused:
+        refuse(refused)
     if "adapterHash" in rec and rec["adapterHash"] != rec["hash"]:
         refuse("the approval's adapter hash differs from its content hash")
     mentions = rec.get("mentions", [])
@@ -980,7 +1022,7 @@ def snapshot_inputs(a) -> tuple[dict, dict, dict]:
     if why:
         raise SendRefused("not sending: " + "; ".join(why))
     m, appr = snapshot_draft(snap), snapshot_approval(snap)
-    a.snapshot_meta = {k: snap["rec"][k] for k in ("approval", "number", "version")}
+    a.snapshot_meta = {k: snap["rec"][k] for k in ("approval", "number", "version", "label") if k in snap["rec"]}
     want = expected(m, {**appr, "body": snap["body"]})
     return m, want, appr
 
@@ -1039,7 +1081,7 @@ def send_locked(a, attempt: dict) -> dict:
     else:
         appr = approval_from(a)
         ws = drafts._stage_ws(a.ws)
-        m, why = preflight(a.id, appr, ws, read_log())
+        m, why = preflight(a.id, appr, ws, read_log(), getattr(a, "card", None))
         if why:
             raise SendRefused("not sending: " + "; ".join(why), retry=retryable(why))
         want = None

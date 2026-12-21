@@ -6,6 +6,9 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Fixed
+- `drafts send` refused an outbox card whose label has a letter (`send 186b`). It now reads the whole label from the words and compares it with the approval receipt's whole `label` (#318).
+
 ## [1.77.0] - 2026-12-18
 
 ### Added

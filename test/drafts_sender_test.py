@@ -1616,6 +1616,138 @@ class SnapshotReceipt(SendBase):
                 self.assertEqual(self.log(), [])
         self.no_store("ob-7f3a")
 
+    PLAIN, CARD, LABEL = "not a plain approval", "but the receipt's card is", "the receipt's label"
+    # #318: (the receipt's number and label, or no label), the words that approve it, the words that don't and why
+    CARDS = (
+        ({"number": 186, "label": "186b"},
+         ("send 186b", "send draft 186b", "SEND 186B", "yes send 186b", "please send 186b to Ann Lee",
+          "send", "send it", "send now", "send ob-7f3a"),
+         {"send 186": CARD, "send draft 186": CARD, "send 187b": CARD, "send 186c": CARD, "send 186b2": CARD,
+          "send 0186b": CARD, "yes send 186 to Ann Lee": CARD,
+          "send 186a": PLAIN, "send 186 b": PLAIN, "send 186b and 187": PLAIN, "send 186b send 187": PLAIN,
+          "send 186 send 186b": PLAIN, "send 186bb": PLAIN, "send 186b?": PLAIN, "send 186b.": PLAIN,
+          "send 186b to Bo Chen": PLAIN, "don't send 186b": PLAIN, "186b": PLAIN, "yes": PLAIN, "b": PLAIN, "send <id>": PLAIN}),
+        ({"number": 186, "label": "186z2"}, ("send 186z2", "Send Draft 186Z2"),
+         {"send 186z": CARD, "send 186": CARD, "send 186z3": CARD, "send 186z22": CARD, "send 186b2": CARD,
+          "send 186z02": PLAIN, "send 186z 2": PLAIN}),
+        ({"number": 186, "label": "186"}, ("send 186", "send draft 186", "send it", "send 0186"),
+         {"send 186b": CARD, "send 187": CARD, "send 186a": PLAIN, "send 18 6": PLAIN}),
+        ({"number": 186}, ("send 186", "send draft 186", "send it", "send 0186"),
+         {"send 186b": CARD, "send 186z2": CARD, "send 187": CARD, "send 186a": PLAIN}),
+        *(({"number": 186, "label": label}, (),
+           dict.fromkeys(("send 186", "send 186b", "send 187b", "send it"), "the receipt's label"))
+          for label in ("187b", "187", "86b", "0186b", "186a", "186B", "186 b", "186bb", "186b\n", "b", "", None, 186,
+                        ["186b"])),
+    )
+
+    def test_send_card_names_the_whole_label(self):
+        for card, passes, refusals in self.CARDS:
+            for words in passes:
+                with self.subTest(card=card, words=words, want="approved"):
+                    snap = dsend.read_snapshot("ob-7f3a", str(self.snapshot(**card, words=words)))
+                    self.assertEqual(snap["rec"]["words"], words)
+            for words, why in refusals.items():
+                with self.subTest(card=card, words=words, want="refused"):
+                    with self.assertRaises(dsend.SendRefused) as refused:
+                        dsend.read_snapshot("ob-7f3a", str(self.snapshot(**card, words=words)))
+                    self.assertIn(why, str(refused.exception))
+
+    def test_a_draft_id_that_reads_as_a_label_is_checked_as_one(self):
+        for words, label, ok in (("send 187b", "187b", True), ("send 187b", "188b", False)):
+            with self.subTest(label=label):
+                receipt = self.snapshot(draft_id="187b", number=int(label[:3]), label=label, words=words)
+                if ok:
+                    dsend.read_snapshot("187b", str(receipt))
+                else:
+                    with self.assertRaisesRegex(dsend.SendRefused, self.CARD):
+                        dsend.read_snapshot("187b", str(receipt))
+
+    def test_a_draft_id_that_starts_like_a_label_approves_no_card(self):
+        for draft_id, card, ok in (("187 b", {"number": 186, "label": "186b"}, False),
+                                   ("187 x", {"number": 4}, False), ("186a", {"number": 186, "label": "186b"}, False),
+                                   ("186b and 187", {"number": 186, "label": "186b"}, False),
+                                   ("20261201-1200-dns", {"number": 186, "label": "186b"}, True)):
+            with self.subTest(draft_id=draft_id, card=card):
+                refused = dsend.words_refusal(f"send {draft_id}", {"id": draft_id, "to": "Ann Lee"}, card)
+                self.assertIsNone(refused) if ok else self.assertIn(self.PLAIN, refused)
+        with self.assertRaisesRegex(dsend.SendRefused, self.PLAIN):
+            dsend.read_snapshot("187 b", str(self.snapshot("187 b", number=186, label="186b", words="send 187 b")))
+
+    def test_only_ascii_letters_and_any_length_of_number_are_read(self):
+        m = {"id": "ob-7f3a", "to": "Ann Lee"}
+        for words, label, why in (("send 186s", "186s", None), ("send 186\u017f", "186s", self.PLAIN),
+                                  ("send 186k", "186k", None), ("send 186\u212a", "186k", self.PLAIN),
+                                  ("send " + "9" * 5000, "186", self.CARD), ("send 000186", "186", None)):
+            with self.subTest(words=words[:12], label=label):
+                refused = dsend.words_refusal(words, m, {"number": 186, "label": label})
+                self.assertIsNone(refused) if why is None else self.assertIn(why, refused)
+        self.assertIsNone(dsend.words_refusal("send 0", m, {"number": 0}))
+
+    def test_lettered_card_sends_once_and_another_label_reads_no_page(self):
+        fake = self.fake(tid=SNAP_TID)
+        for words in ("send 186", "send 186c"):
+            out = self.cli("ob-7f3a", self.snapshot(number=186, label="186b", words=words), fake)
+            self.assertEqual((out["exit"], out["sent"]), (1, False), out)
+            self.assertIn(self.CARD, out["error"])
+        self.assertEqual((fake.calls, self.log()), ([], []))
+        receipt = self.snapshot(number=186, label="186b", words="send 186b")
+        out = self.cli("ob-7f3a", receipt, fake)
+        self.assertEqual((out["exit"], out["sent"], out["approval"]["words"]), (0, True, "send 186b"), out)
+        self.assertNotIn("label", out["approval"])  # the outbox compares the echo key by key
+        fake.one_press(self)
+        self.assertEqual(self.log()[0]["snapshot"],
+                         {"approval": "a" * 12, "number": 186, "version": "b" * 12, "label": "186b"})
+
+    def test_the_outbox_read_back_receipt_still_reads(self):
+        # an outbox reads the box back before any approval: bare "send", number 0, no label, and only a dry run
+        fake = self.fake(tid=SNAP_TID)
+        out = self.cli("ob-7f3a", self.snapshot(number=0, words="send", by="readback", version="readback"), fake,
+                       "--dry-run")
+        self.assertEqual((out["exit"], out["result"]), (0, "dry-run"), out)
+        fake.no_input(self)
+
+    def test_approval_file_of_a_store_draft_names_the_whole_label(self):
+        # the same receipt without --snapshot: the draft is in this store, the card is still the receipt's
+        did = self.staged(to="My notes", mentions=())
+        m = drafts.load(did)
+        rec = {"id": did, "hash": drafts.content_hash(m), "threadId": m["thread_id"], "by": "Test Approver",
+               "decision_id": "D-318"}
+        fake = self.fake(mentions=(), text=BOX_TEXT.removeprefix("Ann Lee "))
+        receipt = self.root / "store-approval.json"
+        for card, words, why in (
+                ({"number": 186, "label": "186b"}, "send 186b", None),
+                ({"number": 186, "label": "186b"}, "send it", None),
+                ({"number": 186, "label": "186"}, "send 186", None),
+                ({"number": 186}, "send 186", None),
+                ({}, "send 186", None),
+                ({"number": 186, "label": "186b"}, "send 186", self.CARD),
+                ({"number": 186, "label": "186b"}, "send 186c", self.CARD),
+                ({"number": 186, "label": "186b"}, "send 186a", self.PLAIN),
+                ({"number": 186, "label": "186"}, "send 186b", self.CARD),
+                ({"number": 186}, "send 186b", self.CARD),
+                ({"number": 186}, "send 187", self.CARD),
+                ({"number": 186, "label": "187b"}, "send 187b", self.LABEL),
+                ({"label": "186b"}, "send 186b", "the receipt's number"),
+                ({"number": "186"}, "send 186", "the receipt's number"),
+                ({}, "send 186b", self.PLAIN)):
+            with self.subTest(card=card, words=words):
+                receipt.write_text(json.dumps({**rec, **card, "words": words}))
+                out = drafts.send(did, approval_file=str(receipt), dry_run=True, cdp_port=fake.port)
+                self.assertEqual(out["exit"], 1 if why else 0, out)
+                if why:
+                    self.assertIn(why, out["error"])
+        fake.no_input(self)
+
+    def test_the_approval_flags_name_no_letter(self):
+        did = self.staged(to="My notes")
+        fake = self.fake()
+        for words in ("send 186b", "send draft 186b", "send 186z2"):
+            with self.subTest(words=words):
+                out = self.send(fake, did, words=words, dry_run=True)
+                self.assertEqual((out["exit"], out["sent"]), (1, False), out)
+                self.assertIn(self.PLAIN, out["error"])
+        self.assertEqual(fake.calls, [])
+
     def test_an_id_that_is_also_a_store_draft_refuses(self):
         did = self.staged()
         fake = self.fake(tid=SNAP_TID)

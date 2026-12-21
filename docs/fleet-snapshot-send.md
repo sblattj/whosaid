@@ -105,7 +105,8 @@ Sending is off unless `WHOSAID_DRAFTS_SEND=1`. `RECEIPT` is the outbox's snapsho
 | `hash` | the approved content hash; equals `bodyHash` unless `adapterHash` is present, in which case it equals `adapterHash` |
 | `bodyHash` | SHA-256 of `body_file`'s bytes, checked when the receipt is read and again right before the press |
 | `words`, `by`, `decision_id` | the approver's words, name and decision id. `words` must be a plain send: `send`, `send it`, `send now`, `send N`, `send draft N`, `send <id>`, optionally `yes`/`please` before and ` to <destination>` after |
-| `number` | integer; when `words` is `send N`, `N` must equal it |
+| `number` | integer; the card's number |
+| `label` | optional; the card's whole label: `number`, then for a later version of the card a letter `b` to `z` and maybe a number (`186`, `186b`, `186z2`), lower case. Any other value is refused. When `words` is `send N`, `N` must be this whole label (case ignored); without a `label`, `N` must equal `number` |
 | `approval`, `version` | non-blank |
 | `app` | `teams` |
 | `destination` | the chat name |
@@ -121,7 +122,7 @@ send, or when the id already has a send attempt. Then it runs the same compose-b
 draft: the text, the formatting, the links, the mentions and the attachment chips must match. It
 reads the receipt again just before the press and refuses if anything changed. It presses Send
 once. It records `attempt` and `sent` (or `unconfirmed`) lines in `<drafts dir>/.send-log.jsonl`,
-with `snapshot: {approval, number, version}` on the attempt.
+with `snapshot: {approval, number, version}`, and `label` when the receipt has one, on the attempt.
 
 ### Output
 
