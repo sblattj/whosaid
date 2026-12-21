@@ -2281,7 +2281,7 @@ JS_COMPOSE_STATE = (
     // Teams web's own code block (#319): <pre class="language-x skipProofing" itemid="codeBlockEditor-<uuid>"
     // spellcheck="false"> holding one bare <code> of text and bare <br>. Only that exact shape; a pre with any other
     // class or attribute refuses. Its text is compared exactly (codeText), since squash() drops every space.
-    const codeBlockId=/^codeBlockEditor-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+    const codeBlockId=/^codeBlockEditor-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
     const teamsCodeBlock=p=>{
       const c=p.firstChild, names=[...p.classList];
       return p.localName==='pre' && p.namespaceURI===htmlNamespace && !p.shadowRoot &&
@@ -2595,6 +2595,10 @@ JS_COMPOSE_STATE = (
       if(tag==='pre' && !codeBlock && [...n.attributes].some(a=>a.name!=='class' && a.name!=='style')){
         unexpected.push('attribute on pre');
       }
+      // a div or p would show as its own line without changing codeText
+      if(tag==='pre' && [...n.querySelectorAll('*')].some(d=>d.localName!=='code' && d.localName!=='br')){
+        unexpected.push('element in pre');
+      }
       if(!codeLanguage && !codeBlock && !pspan && !teamsMention(n) &&
          [...n.classList].some(name=>!editorClass(n,name) && !(n===mention && name==='mention'))){
         unexpected.push('class on '+tag);
@@ -2743,7 +2747,7 @@ def compare(want: dict, box: dict | None, chips: list[str] | None) -> list[str]:
 def compose_want(md: str, mentions: list[str]) -> dict:
     """What staging md with these picked mentions puts in the compose box, in compare()'s terms: the mentions
     (in order), then the rendered text, its links, formatting and colors."""
-    plain = strip_mention_literals(md, mentions)
+    plain = strip_mention_literals(md, mentions).rstrip("\r\n")  # as stage() pastes it
     h = md_to_html(plain)
     links = [htmllib.unescape(x) for x in re.findall(r'<a href="([^"]*)"', h)]
     code = [htmllib.unescape(x).replace("\u00a0", " ") for x in re.findall(r"<pre><code>(.*?)</code></pre>", h, re.S)]

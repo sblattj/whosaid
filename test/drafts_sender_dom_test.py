@@ -741,6 +741,7 @@ class TeamsCodeBlockAgainstFixtureDom(FixtureSendCase):
             "title": "p.title='fixture'",
             "no itemid": "p.removeAttribute('itemid')",
             "other itemid": "p.setAttribute('itemid','fixture')",
+            "other case itemid": "p.setAttribute('itemid',p.getAttribute('itemid').toUpperCase())",
             "no spellcheck": "p.removeAttribute('spellcheck')",
             "spellcheck true": "p.setAttribute('spellcheck','true')",
             "class on code": "c.className='language-plaintext'",
@@ -754,6 +755,12 @@ class TeamsCodeBlockAgainstFixtureDom(FixtureSendCase):
             "text beside code": "p.append(' ')",
             "second code": "p.append(document.createElement('code'))",
         }, "unexpected elements or formatting")
+
+    def test_elements_in_a_bare_pre_refuse(self):
+        # a block element shows as its own line, which the code text would not see
+        bare = "[...p.attributes].forEach(a=>p.removeAttribute(a.name)); c.textContent=c.textContent;"
+        self.refuses({tag: bare + f"const x=document.createElement('{tag}'); x.append(c.firstChild); c.prepend(x)"
+                      for tag in ("div", "p", "span")}, "element in pre")
 
     def test_attributes_on_a_bare_pre_refuse(self):
         self.refuses({

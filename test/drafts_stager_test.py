@@ -3649,6 +3649,9 @@ class FinalNewlineCompareTest(unittest.TestCase):
         md = "Hi **Ann**, see [the doc](https://example.com/d).\n\n- one\n- two"
         self.assertEqual(ds.compose_want(md + "\n", ["Ann Lee"]), ds.compose_want(md, ["Ann Lee"]))
 
+    def test_unclosed_fence_with_a_final_newline(self):
+        self.assertEqual(ds.compose_want("Hi\n\n```\ncode\n", [])["code"], ["code"])
+
 
 if __name__ == "__main__":
     unittest.main()
