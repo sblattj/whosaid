@@ -92,6 +92,7 @@ APPROVAL_WORDS = ("Use send, send it, send now, send N, send draft N, or send <e
 # #318: an outbox card's label: its number, and from the second version on a letter (3, 3b ... 3z, 3z2, 3z3 ...)
 CARD_LABEL = r"[1-9][0-9]*(?:[b-z](?:[1-9][0-9]*)?)?"
 SEND_CARD = re.compile(r"send (?:draft )?([0-9]+(?:[b-z](?:[1-9][0-9]*)?)?)")
+CARDS_IN_WORDS = re.compile(r"(?<!\S)" + SEND_CARD.pattern + r"(?!\S)")
 LIKE_A_CARD = re.compile(r"send (?:draft )?[0-9]+[a-z]?[0-9]*(?:\s|$)")
 FOLDS_TO_ASCII = re.compile("[\u017f\u212a]")  # long s and the Kelvin sign: casefold makes them s and k
 QUOTES = str.maketrans({"’": "'", "‘": "'", "ʼ": "'", "‛": "'", "´": "'", "`": "'",
@@ -421,6 +422,10 @@ def approval_core(words: str, m: dict) -> str | None:
     return words
 
 
+def same_card(named: str, label: str) -> bool:
+    return named == label or named.isdigit() and (named.lstrip("0") or "0") == label
+
+
 def words_refusal(words: object, m: dict, card: dict | None = None) -> str | None:
     """Why the words don't approve this send, else None. card: the approval receipt's number and label, as far as it
     has them. The words name one whole label and it must be the card's whole label (#318): 186, 186b and 186c are
@@ -443,11 +448,15 @@ def words_refusal(words: object, m: dict, card: dict | None = None) -> str | Non
     elif not named:
         # with a card, an id that starts like a label ("187 b") is not told apart from one, so it approves nothing
         if by_id and not (card and LIKE_A_CARD.match(core)) or core in ("send", "send it", "send now"):
+            # the id or the destination can hold a "send 187" of its own: any card in the words must be this one
+            for other in CARDS_IN_WORDS.findall(normalize(words)) if card else ():
+                if not same_card(other, label):
+                    return f"the words say send {other}, but the receipt's card is {label}"
             return None
     elif label is None:
         if by_id or named[1].isdigit():
             return None
-    elif named[1] == label or named[1].isdigit() and (named[1].lstrip("0") or "0") == label:
+    elif same_card(named[1], label):
         return None
     else:
         return f"the words say send {named[1]}, but the receipt's card is {label}"
@@ -576,11 +585,17 @@ def snapshot_members(rec: dict, refuse) -> list[str] | None:
     return [" ".join(x.split()) for x in mem]
 
 
+def snapshot_card(rec: dict) -> dict:
+    """The outbox's approval and card, for the send log. In the draft too, so the recheck compares them."""
+    return {k: rec[k] for k in ("approval", "number", "version", "label") if k in rec}
+
+
 def snapshot_draft(snap: dict) -> dict:
     """The draft the sender works on, built from the snapshot only."""
     rec = snap["rec"]
     return {"id": rec["id"], "to": rec["destination"], "thread_id": rec.get("threadId"), "mentions": snap["mentions"],
-            "pages": snap["names"], "snapshot": True, **({"members": snap["members"]} if snap["members"] else {})}
+            "pages": snap["names"], "snapshot": snapshot_card(rec),
+            **({"members": snap["members"]} if snap["members"] else {})}
 
 
 def snapshot_approval(snap: dict) -> dict:
@@ -1022,7 +1037,7 @@ def snapshot_inputs(a) -> tuple[dict, dict, dict]:
     if why:
         raise SendRefused("not sending: " + "; ".join(why))
     m, appr = snapshot_draft(snap), snapshot_approval(snap)
-    a.snapshot_meta = {k: snap["rec"][k] for k in ("approval", "number", "version", "label") if k in snap["rec"]}
+    a.snapshot_meta = snapshot_card(snap["rec"])
     want = expected(m, {**appr, "body": snap["body"]})
     return m, want, appr
 

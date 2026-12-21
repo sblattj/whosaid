@@ -600,7 +600,9 @@ whosaid drafts html                             # review page of every open draf
   - `send`, `send it`, `send now`, `send N`, `send draft N`, or `send <exact draft ID>`. In these forms `N` is a number,
     or the whole label of the outbox card in the approval file (`186b`, `186z2`) when it has a `label`. It must be
     that card's own label: `send 186`, `send 186b` and `send 186c` name three versions of one draft. The approval
-    flags and the MCP tool carry no card, so there `N` is a plain number.
+    flags and the MCP tool carry no card, so there `N` is a plain number. An approval file that has a `number` or a
+    `label` needs `number` as an integer. With such a file, a draft ID that starts like a card label (`187b`) can't
+    stand in for the card: use `send` or the card's label.
   - You can prefix one `yes` or `please` and append ` to <exact staged destination>`. For example, `yes send it`
     and, for a draft staged to My notes, `Send 20261201 to my notes`. Matching ignores case and
     differences in whitespace and normalizes quote characters and canonically equivalent Unicode

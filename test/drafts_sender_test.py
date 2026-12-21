@@ -1666,6 +1666,8 @@ class SnapshotReceipt(SendBase):
         for draft_id, card, ok in (("187 b", {"number": 186, "label": "186b"}, False),
                                    ("187 x", {"number": 4}, False), ("186a", {"number": 186, "label": "186b"}, False),
                                    ("186b and 187", {"number": 186, "label": "186b"}, False),
+                                   ("draft 187 b", {"number": 186, "label": "186b"}, False),
+                                   ("187b2 x", {"number": 186, "label": "186b"}, False),
                                    ("20261201-1200-dns", {"number": 186, "label": "186b"}, True)):
             with self.subTest(draft_id=draft_id, card=card):
                 refused = dsend.words_refusal(f"send {draft_id}", {"id": draft_id, "to": "Ann Lee"}, card)
@@ -1673,10 +1675,27 @@ class SnapshotReceipt(SendBase):
         with self.assertRaisesRegex(dsend.SendRefused, self.PLAIN):
             dsend.read_snapshot("187 b", str(self.snapshot("187 b", number=186, label="186b", words="send 187 b")))
 
+    def test_a_card_named_inside_the_id_or_the_destination_must_be_this_card(self):
+        plain, lettered = {"number": 186}, {"number": 186, "label": "186b"}
+        for words, draft_id, to, card, why in (
+                ("send x send 187", "x send 187", "Ann Lee", plain, self.CARD),
+                ("send x send 187", "x send 187", "Ann Lee", lettered, self.CARD),
+                ("send x send 186c", "x send 186c", "Ann Lee", lettered, self.CARD),
+                ("send x send 186", "x send 186", "Ann Lee", plain, None),
+                ("send it to Team send 187", "ob-7f3a", "Team send 187", plain, self.CARD),
+                ("send to Team send draft 187", "ob-7f3a", "Team send draft 187", lettered, self.CARD),
+                ("send 186 to Team send 187", "ob-7f3a", "Team send 187", plain, None),
+                ("send 186b to Team send 187", "ob-7f3a", "Team send 187", lettered, None),
+                ("send it to Team send 187", "ob-7f3a", "Team send 187", None, None)):
+            with self.subTest(words=words, card=card):
+                refused = dsend.words_refusal(words, {"id": draft_id, "to": to}, card)
+                self.assertIsNone(refused) if why is None else self.assertIn(why, refused or "sent")
+
     def test_only_ascii_letters_and_any_length_of_number_are_read(self):
         m = {"id": "ob-7f3a", "to": "Ann Lee"}
         for words, label, why in (("send 186s", "186s", None), ("send 186\u017f", "186s", self.PLAIN),
                                   ("send 186k", "186k", None), ("send 186\u212a", "186k", self.PLAIN),
+                                  ("send \uff11\uff18\uff16b", "186b", self.PLAIN),
                                   ("send " + "9" * 5000, "186", self.CARD), ("send 000186", "186", None)):
             with self.subTest(words=words[:12], label=label):
                 refused = dsend.words_refusal(words, m, {"number": 186, "label": label})
@@ -1765,6 +1784,19 @@ class SnapshotReceipt(SendBase):
         receipt.parent.joinpath("body").write_text(MD + "x")
         with self.assertRaisesRegex(dsend.SendRefused, "content changed after approval"):
             dsend.recheck_snapshot(m, appr, want)
+
+    def test_another_card_in_the_receipt_during_send_refuses(self):
+        first = {"number": 186, "label": "186b", "words": "send it"}
+        for change in ({"label": "186c"}, {"number": 187, "label": "187b"}, {"version": "c" * 12},
+                       {"approval": "c" * 12}):
+            with self.subTest(change=change):
+                snap = dsend.read_snapshot("ob-7f3a", str(self.snapshot(**first)))
+                m, appr = dsend.snapshot_draft(snap), dsend.snapshot_approval(snap)
+                want = dsend.expected(m, {**appr, "body": snap["body"]})
+                self.assertEqual(dsend.recheck_snapshot(m, appr, want), m)
+                self.snapshot(**{**first, **change})
+                with self.assertRaisesRegex(dsend.SendRefused, "changed during send"):
+                    dsend.recheck_snapshot(m, appr, want)
 
     def test_confirmed_press_without_message_id_is_sent_with_the_native_receipt_shape(self):
         for mentions, box in ((("Ann Lee",), BOX_TEXT), (None, BOX_TEXT.removeprefix("Ann Lee "))):
