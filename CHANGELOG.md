@@ -7,6 +7,7 @@ All notable changes to whosaid are documented here. This project adheres to
 ## [Unreleased]
 
 ### Fixed
+- A mention of a name ending in L can be staged.
 - `drafts send` accepts the code block Teams' own compose editor makes (its `pre` carries language and
   `skipProofing` classes, an `itemid` and `spellcheck="false"`) instead of refusing `class on pre`. Code block
   text is now compared exactly, line breaks and indents included; any other class or attribute on a `pre`

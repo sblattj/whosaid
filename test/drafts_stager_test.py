@@ -348,6 +348,58 @@ class Args(unittest.TestCase):
         self.assertEqual(r.returncode, 2, r.stderr)
         self.assertNotIn("Traceback", r.stderr)
 
+    def test_enter_guard_key_enter(self):
+        self.assertTrue(ds._is_enter({"key": "Enter"}))
+
+    def test_enter_guard_key_return(self):
+        self.assertTrue(ds._is_enter({"key": "Return"}))
+
+    def test_enter_guard_key_cr(self):
+        self.assertTrue(ds._is_enter({"key": "\r"}))
+
+    def test_enter_guard_key_lf(self):
+        self.assertTrue(ds._is_enter({"key": "\n"}))
+
+    def test_enter_guard_code_enter(self):
+        self.assertTrue(ds._is_enter({"code": "Enter"}))
+
+    def test_enter_guard_code_keypad_enter(self):
+        self.assertTrue(ds._is_enter({"code": "NumpadEnter"}))
+
+    def test_enter_guard_windows_vk_13(self):
+        self.assertTrue(ds._is_enter({"windowsVirtualKeyCode": 13}))
+
+    def test_enter_guard_windows_vk_36(self):
+        self.assertTrue(ds._is_enter({"windowsVirtualKeyCode": 36}))
+
+    def test_enter_guard_native_vk_13(self):
+        self.assertTrue(ds._is_enter({"nativeVirtualKeyCode": 13}))
+
+    def test_enter_guard_native_vk_36(self):
+        self.assertTrue(ds._is_enter({"nativeVirtualKeyCode": 36}))
+
+    def test_enter_guard_native_vk_76_keypad(self):
+        self.assertTrue(ds._is_enter({"nativeVirtualKeyCode": 76}))
+
+    def test_enter_guard_commands(self):
+        self.assertTrue(ds._is_enter({"commands": []}))
+
+    def test_enter_guard_text_cr(self):
+        self.assertTrue(ds._is_enter({"text": "\r"}))
+
+    def test_enter_guard_text_lf(self):
+        self.assertTrue(ds._is_enter({"text": "\n"}))
+
+    def test_enter_guard_unmodified_text_cr(self):
+        self.assertTrue(ds._is_enter({"unmodifiedText": "\r"}))
+
+    def test_enter_guard_unmodified_text_lf(self):
+        self.assertTrue(ds._is_enter({"unmodifiedText": "\n"}))
+
+    def test_enter_guard_lets_the_letter_l_through(self):
+        self.assertFalse(ds._is_enter({"key": "l", "code": "KeyL", "windowsVirtualKeyCode": 76, "text": "l",
+                                       "unmodifiedText": "l"}))
+
     def test_enter_is_refused_at_the_choke_point(self):
         for p in ({"key": "Enter"}, {"key": "x", "code": "Enter"}, {"key": "Return"},
                   {"key": "x", "windowsVirtualKeyCode": 13}, {"key": "x", "text": "a\n"}):

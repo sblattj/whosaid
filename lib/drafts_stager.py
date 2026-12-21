@@ -707,10 +707,11 @@ def md_to_html(md: str) -> str:
 
 def _is_enter(params: dict) -> bool:
     """True for anything on Input.dispatchKeyEvent that could commit a message: Enter/Return by key, code,
-    virtual key code (13 win, 36/76 mac), a newline in text/unmodifiedText, or ANY editing `commands`."""
+    virtual key code (13/36 as windows; 13/36/76 as native, where 76 is the mac keypad Enter and as a windows code is
+    the letter L), a newline in text/unmodifiedText, or ANY editing `commands`."""
     return (str(params.get("key", "")).lower() in ("enter", "return", "\r", "\n")
             or str(params.get("code", "")).lower() in ("enter", "numpadenter")
-            or params.get("windowsVirtualKeyCode") in (13, 36, 76)
+            or params.get("windowsVirtualKeyCode") in (13, 36)
             or params.get("nativeVirtualKeyCode") in (13, 36, 76)
             or "commands" in params
             or any(c in str(params.get(k, "")) for k in ("text", "unmodifiedText") for c in "\r\n"))

@@ -279,6 +279,19 @@ class MentionAgainstFixtureDom(unittest.TestCase):
         return subprocess.run([sys.executable, SCRIPT, "--chat", "Ann Lee", "--md", str(self.md), "--cdp-port",
                                str(f.port), *extra], capture_output=True, text=True, env=env, timeout=90)
 
+    def test_name_ending_in_l_stages(self):
+        # 76 is the letter L as a Windows key code, and only the keypad Enter as a mac native one
+        f = DomTeams()
+        try:
+            r = self.run_stager(f, "--mention", "Ana Bell")
+            st = f.state()
+        finally:
+            f.close()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((st.get("mentions"), st["sent"]), (["Ana Bell"], False))
+        keys = [q for m, q in f.calls if m == "Input.dispatchKeyEvent"]
+        self.assertFalse([k for k in keys if k.get("key") in ("Enter", "\n", "\r")])
+
     def test_one_letter_last_name_is_found_by_first_name_and_picked_exactly(self):
         f = DomTeams()
         try:
