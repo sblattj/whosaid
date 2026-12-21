@@ -387,6 +387,127 @@ class Plumbing(unittest.TestCase):
         self.assertEqual(str(tc.cache_dir(p)), "/x/IndexedDB")
 
 
+def words_store():
+    """A WrappedIndexDB stand-in that serves fixture.json from the store dir it is handed."""
+    def records(rows):
+        return [type("R", (), {"value": r, "key": type("K", (), {"value": "k"})()})() for r in rows]
+
+    class Db:
+        def __init__(self, stores):
+            self.stores, self.object_store_names = stores, list(stores)
+
+        def __getitem__(self, name):
+            return type("S", (), {"iterate_records": lambda _s: records(self.stores[name])})()
+
+    class Store:
+        def __init__(self, ldb, _blob):
+            self.dbs = json.loads((Path(ldb) / "fixture.json").read_text())
+            self.database_ids = [type("D", (), {"name": f"Teams:{n}:x", "dbid_no": n})() for n in self.dbs]
+
+        def __getitem__(self, name):
+            return Db(self.dbs[name])
+    return Store
+
+
+class NamedStore(unittest.TestCase):
+    """A cache given as one <origin>.leveldb path is the store read, however newer the one beside it is."""
+
+    THREAD = "19:4b2e9f0a1c3d5e77@thread.v2"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        env = patch.dict(os.environ, {"WHOSAID_CACHE_DIR": str(self.root / "c")})
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("WHOSAID_TEAMS_ORIGIN", None)
+        os.environ.pop("WHOSAID_TEAMS_CACHE", None)
+        reader = patch.object(_idb(), "WrappedIndexDB", words_store())
+        reader.start()
+        self.addCleanup(reader.stop)
+        self.d = self.root / "IndexedDB"
+        self.classic = self.store(self.d, CLASSIC, "classic words", 600)
+        self.cloud = self.store(self.d, CLOUD, "cloud words", 60)
+
+    def store(self, parent, origin, words, age):
+        ldb = parent / f"{origin}.leveldb"
+        ldb.mkdir(parents=True)
+        t = self.THREAD
+        sent = int((time.time() - age) * 1000)
+        msg = {"conversationId": t, "id": str(sent), "originalArrivalTime": sent, "creator": SELF,
+               "content": words, "messageType": "Text", "version": str(sent)}
+        dbs = {"replychain-manager": {"replychains": [{"conversationId": t, "messageMap": {"a": msg}}]},
+               "conversation-manager": {"conversations": [
+                   {"id": t, "type": "Chat", "threadProperties": {"topic": "Team A"},
+                    "members": [{"id": SELF}, {"id": BOB}]}]}}
+        f = ldb / "fixture.json"
+        f.write_text(json.dumps(dbs))
+        os.utime(f, (time.time() - age,) * 2)
+        return ldb
+
+    def words(self, path=None):
+        return [m["text"] for m in tc.load(path)["messages"]]
+
+    def named(self, ldb):
+        return patch.dict(os.environ, {"WHOSAID_TEAMS_CACHE": str(ldb)})
+
+    def test_live_reads_the_named_store(self):
+        with self.named(self.classic):
+            self.assertEqual([m["text"] for m in tc.messages()["messages"]], ["classic words"])
+        self.assertEqual([m["text"] for m in tc.messages(path=str(self.classic))["messages"]], ["classic words"])
+
+    def test_posted_reads_the_named_store(self):
+        import drafts
+        with self.named(self.classic):
+            got = drafts.posted(self.THREAD)
+        self.assertEqual([p["text"] for p in got["posts"]], ["classic words"])
+
+    def test_the_dir_cache_dir_returned_keeps_the_named_store(self):
+        # the calls channel-newest makes: cache_dir, then _leveldb and read_store on the dir it returned
+        d = tc.cache_dir(str(self.classic))
+        self.assertEqual(tc._leveldb(tc.cache_dir(d)), self.classic)
+        chain = tc.read_store(d)["replychains"][0]
+        self.assertEqual(chain["messageMap"]["a"]["content"], "classic words")
+        self.assertEqual(tc.status(str(self.classic))["origin"], "teams.microsoft.com")
+
+    def test_naming_the_parent_after_a_store_reads_the_newest(self):
+        self.words(str(self.classic))
+        self.assertEqual(self.words(str(self.d)), ["cloud words"])
+        self.assertEqual(self.words(self.d), ["cloud words"])
+        with self.named(self.classic):
+            self.words()
+        with self.named(self.d):
+            self.assertEqual(self.words(), ["cloud words"])
+
+    def test_two_named_stores_each_give_their_own(self):
+        other = self.root / "Other" / "IndexedDB"
+        other_classic = self.store(other, CLASSIC, "other newer words", 60)
+        other_cloud = self.store(other, CLOUD, "other older words", 600)
+        first, second = tc.cache_dir(str(self.classic)), tc.cache_dir(str(other_cloud))
+        same_dir = tc.cache_dir(str(self.cloud))
+        self.assertEqual([tc._leveldb(x) for x in (first, second, same_dir)],
+                         [self.classic, other_cloud, self.cloud])
+        self.assertEqual(self.words(str(other_classic)), ["other newer words"])
+        self.assertEqual(self.words(str(other_cloud)), ["other older words"])
+        self.assertEqual(self.words(str(self.classic)), ["classic words"])
+
+    def test_the_origin_override_wins_over_a_named_store(self):
+        with patch.dict(os.environ, {"WHOSAID_TEAMS_ORIGIN": "teams.cloud.microsoft"}):
+            self.assertEqual(self.words(str(self.classic)), ["cloud words"])
+        # forced to the older store, so only the override can pick it
+        with patch.dict(os.environ, {"WHOSAID_TEAMS_ORIGIN": "teams.microsoft.com"}):
+            self.assertEqual(self.words(str(self.cloud)), ["classic words"])
+
+    def test_data_saved_under_the_named_key_before_the_fix_is_not_reused(self):
+        d = tc.cache_dir(str(self.classic))
+        old = tc.fingerprint(d) + ":rosters1:account1:images1:server1"  # the key 1.77.0 wrote
+        saved = tc._cache_file()
+        saved.parent.mkdir(parents=True)
+        saved.write_text(json.dumps({"fingerprint": old, "data": {"messages": [{"text": "cloud words"}]}}))
+        self.assertEqual(self.words(str(self.classic)), ["classic words"])
+
+
 class NamesMatchParticipants(unittest.TestCase):
     """#264: a chat's folder title names its real participants: a 1:1 never keeps an inherited name for someone
     else, and an untitled group is named from its roster, not for the one member who happened to post."""

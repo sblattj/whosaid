@@ -24,6 +24,7 @@ All notable changes to whosaid are documented here. This project adheres to
   text is now compared exactly, line breaks and indents included; any other class or attribute on a `pre`
   refuses (fixes #319).
 - `drafts send` refused an outbox card whose label has a letter (`send 186b`). It now reads the whole label from the words and compares it with the approval receipt's whole `label` (#318).
+- When `WHOSAID_TEAMS_CACHE` or `--cache` names one `.indexeddb.leveldb` store, that store is now the one read, not a newer one beside it.
 
 ## [1.77.0] - 2026-12-18
 

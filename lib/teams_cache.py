@@ -89,17 +89,23 @@ class CopyError(CacheError):
 
 # ---- where and how fresh -------------------------------------------------------------
 
-_PINNED: dict[Path, str] = {}  # IndexedDB dir -> origin, for a cache given as one <origin>.leveldb path
+class _CacheDir(type(Path())):
+    """An IndexedDB dir as cache_dir() returns it. It carries the store a <origin>.leveldb path named, so passing
+    it back to cache_dir() keeps that choice, while the same folder named afresh carries none."""
+
+    pinned: str | None = None
 
 
 def cache_dir(path: str | os.PathLike | None = None) -> Path:
     """The IndexedDB directory holding <origin>.leveldb (see origin())."""
-    p = Path(os.path.expanduser(str(path or os.environ.get("WHOSAID_TEAMS_CACHE") or DEFAULT_CACHE)))
+    raw = path or os.environ.get("WHOSAID_TEAMS_CACHE") or DEFAULT_CACHE
+    if isinstance(raw, _CacheDir) and not raw.name.endswith(".indexeddb.leveldb"):
+        return raw
+    p = _CacheDir(os.path.expanduser(str(raw)))
     if p.name.endswith(".indexeddb.leveldb"):
-        _PINNED[p.parent] = p.name[: -len(".leveldb")]
-        p = p.parent
-    else:
-        _PINNED.pop(p, None)
+        d = p.parent
+        d.pinned = p.name[: -len(".leveldb")]
+        return d
     return p
 
 
@@ -131,8 +137,9 @@ def origin(d: Path) -> str:
     forced = os.environ.get("WHOSAID_TEAMS_ORIGIN")
     if forced:
         return _origin_name(forced)
-    if d in _PINNED:
-        return _PINNED[d]
+    pinned = getattr(d, "pinned", None)
+    if pinned:
+        return pinned
     present = [o for o in ORIGINS if (d / f"{o}.leveldb").is_dir()]
     if not present:
         return ORIGIN
@@ -149,7 +156,7 @@ def _leveldb(d: Path) -> Path:
 
 def _missing(d: Path) -> str:
     """The 'no Teams cache' message, naming every origin looked for."""
-    if os.environ.get("WHOSAID_TEAMS_ORIGIN") or d in _PINNED:
+    if os.environ.get("WHOSAID_TEAMS_ORIGIN") or getattr(d, "pinned", None):
         return f"no Teams cache at {_leveldb(d)}"
     return f"no Teams cache in {d} (looked for {' and '.join(f'{o}.leveldb' for o in ORIGINS)})"
 
@@ -651,7 +658,7 @@ def load(path=None, channels: bool = False, use_cache: bool = True, notes: bool 
     d = cache_dir(path)
     if not _leveldb(d).is_dir():
         raise CacheError(f"{_missing(d)} (set WHOSAID_TEAMS_CACHE)")
-    fp = fingerprint(d) + (":channels" if channels else "") + (":notes" if notes else "") + ":rosters1:account1:images1:server1"  # bump when decode()'s output grows
+    fp = fingerprint(d) + (":channels" if channels else "") + (":notes" if notes else "") + ":rosters1:account1:images1:server1:named1"  # bump when decode()'s output grows
     cf = _cache_file()
     if use_cache:
         try:
