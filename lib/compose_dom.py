@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Teams web vs the Teams desktop app: diff the two compose boxes the stager drives (#281).
 
-    whosaid teams compose-dom capture [--port N] [--target TEXT] [--out FILE]
+    whosaid teams compose-dom capture [--channel] [--port N] [--target TEXT] [--out FILE]
     whosaid teams compose-dom diff WEB.json DESKTOP.json [--expect PAIR] [--json]
 
 capture reads one compose footer (data-tid=message-pane-footer, else the stager's compose root) over a
@@ -10,6 +10,11 @@ DOM. Nothing is typed, clicked, focused or sent. Port: --port, else $WHOSAID_TEA
 Teams app; use 9222 or your browser's port for Teams web). It prints a capture: the footer's skeleton
 (tag, data-tid, role, contenteditable and flags per node; no text, no ids, no names; inside the editor
 nothing) plus what each stager selector matches in it, computed in the page with today's selectors.
+
+capture --channel reads an open Teams channel or thread the same way: for every compose box the elements around it
+and its controls, for each message its attributes. A channel or message id reads as "channel#1" or "message#2", so
+it shows which attributes agree and never the id. Both captures keep only words on UI_WORDS in a control's name; any
+other word, a person's or a channel's name included, reads "?".
 
 diff compares a Teams web capture with a desktop one, selector by selector (EDITOR_SEL, ATTACH_SEL,
 SEND_GUARD, CHIP_SEL...: the constants in drafts_stager.py, never copies). A selector that matches
@@ -51,6 +56,35 @@ LABEL_OK = re.compile(r"^(send|attach files|remove attachment|remove url preview
                       r"discard draft|(show|hide) formatting options)$", re.I)
 # data-tids that carry a person's address or a file name after a fixed prefix: the suffix is dropped.
 TID_SUFFIX = ("people-picker-selected-user-", "file-chiclet-")
+# A live capture keeps only the words of a data-tid (or element name) that are on this list: Teams can build one
+# from a person, a team, a channel or a message id, and nothing in the name itself says which part that is. Any
+# other word, and any number of two or more digits, becomes "?" ("reply-1765400000123" reads "reply-?"). A new
+# Teams control therefore shows up with a "?" in it: add its word here once a person has looked at it. Keep words
+# that are also common names off the list.
+UI_WORDS = frozenset("""
+a actions activity add all announcement app area attach attachment author avatar background bar block body bold bottom
+box bubble bulleted button cancel card channel channels chat chiclet ck ckeditor close code collapse collapsed color
+column command commands compose container content conversation count create delete delivery dialog discard dismiss div
+draft drafts edit editor emoji enter expand expanded extension favorite feed fields file flyout focus font footer
+format formatting forward fun gif group gutter header hidden hide highlight horizontal hyperlink icon image in indent
+inline input insert italic item l label layout left link list loop main mention mentions menu message messages meta more
+my name new notice notification numbered open options out outdent overflow pane panel people picker placeholder
+popup post posts preview quote react reactions readonly recipient redo remove replies reply response rich right role
+root row rule sc scroll search section selected semo send share show side simplified size slot start sticker strike
+style subject submit summary surface tab table tabs team teams text thread title toggle tooltip toolbar top tree type
+underline undo unified url user users video view viewport well window wrapper
+alt aria autocomplete busy chain checked class contenteditable controls current data describedby dir disabled expandedby
+flowto fui has haspopup height href id is itemid itemscope itemtype keyshortcuts labelledby lang level live mid mine
+modal multiline orientation owns parent posinset pressed ref required roledescription self setsize skip
+spellcheck src tabindex tid track value valuemax valuemin valuenow width
+""".split())
+ARIA_ROLES = frozenset("""
+alert application article banner button cell checkbox columnheader combobox complementary contentinfo dialog document
+feed figure form grid gridcell group heading img link list listbox listitem log main menu menubar menuitem
+menuitemcheckbox menuitemradio navigation none note option presentation progressbar radio radiogroup region row rowgroup
+scrollbar search searchbox separator slider spinbutton status switch tab table tablist tabpanel textbox timer toolbar
+tooltip tree treegrid treeitem
+""".split())
 
 
 def selectors() -> dict[str, str]:
@@ -63,15 +97,25 @@ def selectors_hash(sels: dict[str, str]) -> str:
     return hashlib.sha256(json.dumps(sels, sort_keys=True).encode()).hexdigest()[:12]
 
 
+# keep: {words, roles} for a live page, null for a committed skeleton (nothing private in it). maskName keeps the
+# separators and the known words; cleanTag is an HTML element's own name, or the masked name of a made-up one.
+MASK_JS = r"""const maskName=v=>keep?v.replace(/[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+|[^A-Za-z0-9_*-]+/g,w=>
+  /^[0-9]$/.test(w)||keep.words.includes(w.toLowerCase())?w:'?').replace(/\?{2,}/g,'?'):v;
+const cleanTag=n=>keep&&(n.localName.includes('-')||Object.prototype.toString.call(n)==='[object HTMLUnknownElement]')
+  ?maskName(n.localName):n.localName;
+const cleanRole=n=>{const r=n.getAttribute('role');
+  return r&&/^[a-z ]{1,40}$/.test(r)&&(!keep||r.split(' ').every(w=>!w||keep.roles.includes(w)))?r:(r?'?':null);};
+"""
+
 # What a selector matches, as signatures: the data-tid, else tag plus role. The root counts too. outer: the
 # matches that hold another match of the same selector (Teams wraps the Send button in a toolbar whose
 # aria-label is also "Send"); parity counts only the innermost controls.
-MATCH_FN = r"""((root,sels,suffix)=>{
-const tid=n=>{let t=n.getAttribute('data-tid');if(!t)return null;
+MATCH_FN = r"""((root,sels,suffix,keep)=>{
+""" + MASK_JS + r"""const tid=n=>{let t=n.getAttribute('data-tid');if(!t)return null;
   for(const p of suffix){if(t.startsWith(p)&&t!==p+'close')return p+'*';}
-  return /^[A-Za-z0-9_-]{1,60}$/.test(t)?t:'?';};
-const sig=n=>{const t=tid(n);const r=n.getAttribute('role');
-  return t||(n.localName+(r&&/^[a-z ]{1,40}$/.test(r)?'[role='+r+']':''));};
+  return /^[A-Za-z0-9_-]{1,60}$/.test(t)?maskName(t):'?';};
+const sig=n=>{const t=tid(n);const r=cleanRole(n);
+  return t||(cleanTag(n)+(r&&r!=='?'?'[role='+r+']':''));};
 const out={},outer={};
 for(const [k,s] of Object.entries(sels)){
   const m=[...(root.matches(s)?[root]:[]),...root.querySelectorAll(s)];
@@ -81,16 +125,16 @@ for(const [k,s] of Object.entries(sels)){
 return {matches:out,outer};})"""
 
 # The skeleton walk: whosaid's structure probe (#276/#278), plus the allowed aria-labels; empty flags omitted.
-WALK_FN = r"""((f,e,labelOk,suffix)=>{
-const ok=(v,re)=>v&&re.test(v)?v:(v?'?':null);
+WALK_FN = r"""((f,e,labelOk,suffix,keep)=>{
+""" + MASK_JS + r"""const ok=(v,re)=>v&&re.test(v)?v:(v?'?':null);
 const tidOf=n=>{let t=n.getAttribute('data-tid');if(!t)return null;
-  for(const p of suffix){if(t.startsWith(p)&&t!==p+'close'){t=p+'*';break;}}
-  return ok(t,/^[A-Za-z0-9_*-]{1,60}$/);};
+  for(const p of suffix){if(t.startsWith(p)&&t!==p+'close')return p+'*';}
+  return /^[A-Za-z0-9_-]{1,60}$/.test(t)?maskName(t):(t?'?':null);};
 const walk=(n,d)=>{
-  const o={t:ok(n.localName,/^[a-z][a-z0-9-]{0,40}$/)};
+  const o={t:ok(cleanTag(n),/^[a-z?][a-z0-9?-]{0,40}$/)};
   const set=(k,v)=>{if(v)o[k]=v;};
-  set('tid',tidOf(n));set('role',ok(n.getAttribute('role'),/^[a-z ]{1,40}$/));
-  set('ce',n.getAttribute('contenteditable'));
+  set('tid',tidOf(n));set('role',cleanRole(n));
+  set('ce',ok(n.getAttribute('contenteditable'),/^(true|false|plaintext-only)$/i));
   const al=n.getAttribute('aria-label');set('al',al&&new RegExp(labelOk,'i').test(al)?al:null);
   set('style',n.hasAttribute('style'));
   set('text',[...n.childNodes].some(c=>c.nodeType===3&&c.textContent.trim()));
@@ -101,10 +145,71 @@ const walk=(n,d)=>{
 return walk(f,0);})"""
 
 
+# The plain names a channel's compose controls may have. Kept only when the whole label or button text is one of these.
+CHANNEL_LABEL_OK = re.compile(r"^(post|reply|send|update|start a post|start a new post|start a conversation|new post|"
+                              r"new conversation|post in channel|add a subject|reply in thread|open thread|close thread|"
+                              r"back|attach files|more options)$", re.I)
+# What a channel page is known to hold (contrib/teams-scraper): counted, so a capture says what was open.
+CHANNEL_MARKS = {"channel_pane": '[data-tid="channel-pane-viewport"]', "post": '[data-tid="channel-pane-message"]',
+                 "thread_pane": '[data-tid="channel-replies-viewport"]',
+                 "thread_back": '[data-tid="close-l2-view-button"]',
+                 "thread_open": '[data-tid="response-summary-button"]'}
+
+# --channel: every editor on the page with the elements around it, what carries a channel or message id, and the
+# attributes of each message. An id is never printed: the first channel id seen reads "channel#1", the next different
+# one "channel#2", a message id "message#1", so a capture shows WHICH attributes agree, not what they hold.
+CHANNEL_FN = r"""((edSel,marks,labelOk,suffix,keep)=>{
+""" + MASK_JS + r"""const ok=new RegExp(labelOk,'i');const seen={channel:[],message:[]};
+const label=(kind,v)=>{let i=seen[kind].indexOf(v);if(i<0){seen[kind].push(v);i=seen[kind].length-1;}return kind+'#'+(i+1);};
+const ids=v=>[...(v.match(/19:[^@\s\/|;"]+@thread\.[a-z0-9]+/gi)||[]).map(x=>label('channel',x)),
+  ...(v.match(/(?<![0-9a-f])1[0-9]{12}(?![0-9a-f])/gi)||[]).map(x=>label('message',x))];
+const tid=n=>{const t=n.getAttribute('data-tid');if(!t)return null;
+  for(const p of suffix){if(t.startsWith(p)&&t!==p+'close')return p+'*';}
+  return /^[A-Za-z0-9_-]{1,60}$/.test(t)?maskName(t):'?';};
+const plain=v=>{const t=(v||'').replace(/\s+/g,' ').trim();return ok.test(t)?t:null;};
+const one=n=>{const o={t:cleanTag(n)};const set=(k,v)=>{if(v&&(!Array.isArray(v)||v.length))o[k]=v;};
+  set('tid',tid(n));set('role',cleanRole(n));set('al',plain(n.getAttribute('aria-label')));
+  if(n.matches('button,[role=button]')){set('label',plain(n.innerText||n.textContent));
+    set('off',n.disabled===true||n.getAttribute('aria-disabled')==='true');}
+  const at={};for(const a of n.attributes){if(['data-tid','role','style','class'].includes(a.name))continue;
+    const k=maskName(a.name);const got=ids(a.value);
+    at[k]=[...new Set([...(at[k]||[]),...(got.length?got:/^(true|false)$/.test(a.value)?[a.value]:[])])];}
+  if(Object.keys(at).length)o.attrs=at;
+  set('fui',[...n.classList].filter(c=>/^fui-/.test(c)).map(maskName));
+  const r=n.getBoundingClientRect();set('unseen',!(r.width>0&&r.height>0));return o;};
+const up=n=>{const l=[];for(let p=n;p&&p!==document.documentElement;p=p.parentElement)l.push(one(p));return l;};
+const count={};for(const [k,s] of Object.entries(marks))count[k]=document.querySelectorAll(s).length;
+const boxes=[...document.querySelectorAll(edSel)].map(e=>{
+  let r=e.parentElement;while(r&&r.parentElement&&r.parentElement!==document.body&&
+    !r.querySelector('button,[role=button]'))r=r.parentElement;
+  let wide=r;for(let i=0;i<6&&wide&&wide.parentElement&&wide.parentElement!==document.body;i++){
+    if(wide.parentElement.querySelectorAll(edSel).length>1)break;wide=wide.parentElement;}
+  return {around:up(e),controls:wide?[...wide.querySelectorAll('button,[role=button],input,[role=textbox]')]
+    .filter(n=>n!==e).slice(0,150).map(one):[]};});
+const messages=[...document.querySelectorAll('[data-mid],[data-reply-chain-id]')].slice(0,40).map(m=>({
+  ...one(m),pane:m.closest(marks.thread_pane)?'thread':m.closest(marks.channel_pane)?'channel':null,
+  inside:[...m.querySelectorAll('*')].filter(n=>[...n.attributes].some(a=>ids(a.value).length||/mine|self/i.test(a.name))||
+    /my-?message/i.test(n.getAttribute('class')||'')).slice(0,20).map(one)}));
+const start=[...document.querySelectorAll('button,[role=button]')].filter(b=>plain(b.getAttribute('aria-label'))||
+  plain(b.innerText||b.textContent)).slice(0,40).map(one);
+const rows=[...document.querySelectorAll('[role=treeitem][data-item-type="channel"]')]
+  .filter(n=>n.getAttribute('aria-selected')==='true'||n.getAttribute('aria-current')).slice(0,3).map(one);
+return {channel:true,count,boxes,messages,named_buttons:start,open_row:rows,
+  title_parts:document.title.split(' | ').length,address_ids:ids(location.href.replace(/%3A/gi,':').replace(/%40/g,'@'))};})"""
+
+
+def channel_js() -> str:
+    """One read-only expression: the channel page's structure around each compose box, ids as opaque labels."""
+    keep = json.dumps({"words": sorted(UI_WORDS), "roles": sorted(ARIA_ROLES)})
+    return (f"{CHANNEL_FN}({json.dumps(ds.EDITOR_SEL)},{json.dumps(CHANNEL_MARKS)},"
+            f"{json.dumps(CHANNEL_LABEL_OK.pattern)},{json.dumps(list(TID_SUFFIX))},{keep})")
+
+
 def capture_js(sels: dict[str, str] | None = None) -> str:
     """One read-only expression: the compose footer's skeleton and the selector matches, or footer false."""
     sels = sels or selectors()
     label_ok = LABEL_OK.pattern
+    keep = json.dumps({"words": sorted(UI_WORDS), "roles": sorted(ARIA_ROLES)})
     return ("(()=>{"
             f"const ED=()=>document.querySelector({json.dumps(ds.EDITOR_SEL)});"
             f"const AT={json.dumps(ds.ATTACH_SEL)};"
@@ -112,9 +217,9 @@ def capture_js(sels: dict[str, str] | None = None) -> str:
             "while(n&&n!==document.documentElement){if(n.querySelector(AT))return n;n=n.parentElement}return null};"
             "const e=ED();const f=(e&&e.closest('[data-tid=\"message-pane-footer\"]'))||ROOT();"
             "if(!f)return {footer:false,editor:!!e};"
-            f"return {{footer:true,footerTid:f.getAttribute('data-tid'),editorInFooter:!!(e&&f.contains(e)),"
-            f"tree:{WALK_FN}(f,e,{json.dumps(label_ok)},{json.dumps(list(TID_SUFFIX))}),"
-            f"...{MATCH_FN}(f,{json.dumps(sels)},{json.dumps(list(TID_SUFFIX))})}};"
+            f"return {{footer:true,editorInFooter:!!(e&&f.contains(e)),"
+            f"tree:{WALK_FN}(f,e,{json.dumps(label_ok)},{json.dumps(list(TID_SUFFIX))},{keep}),"
+            f"...{MATCH_FN}(f,{json.dumps(sels)},{json.dumps(list(TID_SUFFIX))},{keep})}};"
             "})()")
 
 
@@ -151,7 +256,7 @@ def match_in_dom_js(tree: dict, sels: dict[str, str] | None = None) -> str:
     The value is {"matches": {name: [signatures]}, "outer": {name: [signatures of matches holding another]}}."""
     return (f"(()=>{{document.body.innerHTML={json.dumps(to_html(tree))};"
             f"return {MATCH_FN}(document.body.firstElementChild,{json.dumps(sels or selectors())},"
-            f"{json.dumps(list(TID_SUFFIX))});}})()")
+            f"{json.dumps(list(TID_SUFFIX))},null);}})()")
 
 
 # ---- the diff -------------------------------------------------------------------------------------------
@@ -266,8 +371,9 @@ def read_only_cdp(ws_url: str):
     return tlt.ReadOnlyCDP(ws_url)
 
 
-def capture(port: int, target: str | None = None, cdp=read_only_cdp) -> dict:
-    """The first Teams page on the port whose compose footer reads back. Read-only."""
+def capture(port: int, target: str | None = None, cdp=read_only_cdp, channel: bool = False) -> dict:
+    """The first Teams page on the port whose compose footer reads back; channel=True: the first one that shows a
+    channel, with or without an open box. Read-only."""
     ver = http_json(port, "/json/version") or {}
     engine = "Edg" if "Edg/" in (ver.get("User-Agent") or "") + (ver.get("Browser") or "") else "Chrome"
     pages = [p for p in http_json(port, "/json/list") if p.get("type") == "page" and p.get("webSocketDebuggerUrl")]
@@ -278,7 +384,7 @@ def capture(port: int, target: str | None = None, cdp=read_only_cdp) -> dict:
     if not pages:
         raise CaptureError(f"no Teams page on port {port}" + (f" matching {target!r}" if target else ""))
     sels = selectors()
-    expr = capture_js(sels)
+    expr = channel_js() if channel else capture_js(sels)
     seen = 0
     for p in pages:
         try:
@@ -292,11 +398,20 @@ def capture(port: int, target: str | None = None, cdp=read_only_cdp) -> dict:
         finally:
             c.close()
         seen += 1
+        if channel:
+            count = r.get("count") if isinstance(r, dict) else None
+            if count and (count.get("channel_pane") or count.get("thread_pane")):
+                return {"side": "desktop" if engine == "Edg" else "web", "engine": engine,
+                        "captured_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **r}
+            continue
         if isinstance(r, dict) and r.get("footer"):
             return {"side": "desktop" if engine == "Edg" else "web", "engine": engine,
                     "captured_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                     "selectors_hash": selectors_hash(sels), "editorInFooter": r.get("editorInFooter"),
                     "tree": r["tree"], "matches": r["matches"], "outer": r["outer"]}
+    if channel:
+        raise CaptureError(f"no channel is open in {seen} Teams page(s) on port {port}: open one first "
+                           "(capture never clicks)", 1)
     raise CaptureError(f"no open compose box in {seen} Teams page(s) on port {port}: open a chat first "
                        "(capture never clicks)", 1)
 
@@ -331,6 +446,8 @@ def main(argv=None) -> int:
     c = sub.add_parser("capture", help="read one compose footer, read-only")
     c.add_argument("--port")
     c.add_argument("--target", help="a page id or a title substring")
+    c.add_argument("--channel", action="store_true", help="read a channel page: every compose box and what is around it, "
+                   "ids as opaque labels")
     c.add_argument("--out", help="write the capture here (else stdout)")
     d = sub.add_parser("diff", help="diff a web capture with a desktop capture")
     d.add_argument("web")
@@ -341,7 +458,7 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     try:
         if a.cmd == "capture":
-            cap = capture(resolve_port(a.port), a.target)
+            cap = capture(resolve_port(a.port), a.target, channel=a.channel)
             text = json.dumps(cap, indent=1)
             if a.out:
                 Path(a.out).write_text(text + "\n")

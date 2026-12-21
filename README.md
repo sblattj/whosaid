@@ -790,9 +790,13 @@ whosaid drafts html                             # review page of every open draf
   none open it exits 1). Port: `--port`, else `WHOSAID_TEAMS_CDP_PORT`, else 9333 (the app); pass
   your browser's port for Teams web. The capture is a skeleton (tag, `data-tid`, role,
   contenteditable and flags per node; no text, nothing inside the editor, aria-labels only for plain
-  control names like Send, `data-tid` suffixes that hold an address or a file name cut to `*`) plus
+  control names like Send, `data-tid` suffixes that hold an address or a file name cut to `*`, and any word of a control's name that is
+  not on the `UI_WORDS` list, a person's, a channel's or an id's part included, printed as `?`) plus
   what each stager selector (`EDITOR_SEL`, `ATTACH_SEL`, `SEND_GUARD`, `CHIP_SEL`,
   `CHIP_REMOVE_SEL`, `MENTION_SEL`, `PREVIEW_REMOVE_SEL`) matches in it, computed in the page.
+  `compose-dom capture --channel` reads an open channel or thread instead: the elements around every compose
+  box, its controls and each message's attributes, with channel and message ids as `channel#1` and
+  `message#2`, so it shows which attributes agree and never an id.
   `whosaid teams compose-dom diff WEB.json DESKTOP.json [--expect PAIR] [--json]` lists each
   selector that matches differently on the two sides and the `data-tid`s only one side has. It exits 1
   when the editor, Attach or Send is not exactly one control on a side (a match that only wraps another,
@@ -1148,6 +1152,8 @@ whosaid teams live                         # newest messages from every chat, la
 whosaid teams live --chat "release" --since 3d --limit 20
 whosaid teams chats --since 7d             # conversations, newest first, with the last message
 whosaid teams find --members-file m.json --json   # chats you share with these people, with their members
+whosaid teams channel-newest --channel 19:...@thread.tacv2 --json   # newest message id and time of one channel
+whosaid teams channel-newest --channel 19:...@thread.tacv2 --root 1765300000456 --json   # or of one thread in it
 whosaid teams sync ~/meetings --dry-run    # what would land in the workspace
 whosaid teams sync ~/meetings              # write cache messages the workspace lacks
 whosaid teams cache-status                 # where the cache is, when Teams last wrote it, whether it holds chats

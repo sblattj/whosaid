@@ -359,6 +359,13 @@ USAGE
                                         but you, and when the cache was written
                                         (the fleet outbox's replies.teams.find).
                                         Exit 1 when the cache can't be read.
+  whosaid teams channel-newest --channel ID [--root ID] [--max-age 900] [--json]
+                                        The newest message of one channel, or of one
+                                        thread in it: ids and times, never text.
+                                        Exit 4 when the cache can't say (missing,
+                                        old, or without that channel or thread).
+  whosaid teams target-kind --id ID [--json]
+                                        Is this Teams id a chat or a channel?
   whosaid teams calendar [--from today|next-week|2d|ISO] [--next-week|--this-week] [--to ISO] [--days 7] [--q TEXT]
                          [--cancelled] [--free] [--ws DIR] [--json]
                                         Your meetings from the same cache (the
@@ -376,7 +383,7 @@ USAGE
                                         (default 15) and prints what Teams pushes. Never
                                         sends a command. --check only listens.
                                         UNVERIFIED protocol (see README); unpair-api removes it.
-  whosaid teams compose-dom capture [--port N] [--target T] [--out F]
+  whosaid teams compose-dom capture [--channel] [--port N] [--target T] [--out F]
   whosaid teams compose-dom diff WEB.json DESKTOP.json [--expect PAIR] [--json]
                                         Read-only (Runtime.evaluate only, no click):
                                         capture one compose footer's skeleton and
@@ -2816,6 +2823,7 @@ cmd_teams() {
       esac
       exec "$WHOSAID_PY" "$REPO_DIR/lib/teams_cache.py" "$@" ;;
     cache-status) exec "$WHOSAID_PY" "$REPO_DIR/lib/teams_cache.py" status "${@:2}" ;;
+    channel-newest|target-kind) exec "$WHOSAID_PY" "$REPO_DIR/lib/teams_channel.py" "$@" ;;
     calendar) exec "$WHOSAID_PY" "$REPO_DIR/lib/teams_calendar.py" "${@:2}" ;;
     launch) WHOSAID_BIN="$REPO_DIR/whosaid" exec "$WHOSAID_PY" "$REPO_DIR/lib/teams_launch.py" "${@:2}" ;;
     compose-dom) exec uv run --quiet --with websockets python "$REPO_DIR/lib/compose_dom.py" "${@:2}" ;;
@@ -2835,7 +2843,7 @@ cmd_teams() {
     log "       whosaid teams live|chats|sync|find|cache-status [...]   (local Teams cache; --help on each)"
     log "       whosaid teams calendar [--from today] [--days 7] [--q TEXT] [--json]   (calendar from the same cache)"
     log "       whosaid teams launch [--port N] [--check] [--force] [--wait S]   (start the Teams app with a DevTools port)"
-    log "       whosaid teams compose-dom capture [--port N] [--out F] | diff WEB DESKTOP [--expect PAIR]   (read-only compose box diff)"
+    log "       whosaid teams compose-dom capture [--channel] [--port N] [--out F] | diff WEB DESKTOP [--expect PAIR]   (read-only compose box diff)"
     log "       whosaid teams transcript-live [--jsonl] [--title T] [--interval S]   (call transcript panel, read-only)"
     log "       whosaid teams open-transcript [--title T] [--dry-run]   (open the transcript panel; allow-listed click only)"
     log "       whosaid teams pair-api [--check] [--listen S] | unpair-api   (Teams local API as a mute source, opt-in)"
