@@ -2278,6 +2278,23 @@ JS_COMPOSE_STATE = (
     const editorClass=(n,name)=>Object.hasOwn(editorClasses,n.localName) && editorClasses[n.localName].includes(name) &&
       !(n.localName==='code' && n.closest('pre'));
     const htmlNamespace='http://www.w3.org/1999/xhtml', svgNamespace='http://www.w3.org/2000/svg';
+    // Teams web's own code block (#319): <pre class="language-x skipProofing" itemid="codeBlockEditor-<uuid>"
+    // spellcheck="false"> holding one bare <code> of text and bare <br>. Only that exact shape; a pre with any other
+    // class or attribute refuses. Its text is compared exactly (codeText), since squash() drops every space.
+    const codeBlockId=/^codeBlockEditor-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+    const teamsCodeBlock=p=>{
+      const c=p.firstChild, names=[...p.classList];
+      return p.localName==='pre' && p.namespaceURI===htmlNamespace && !p.shadowRoot &&
+        p.attributes.length===3 &&
+        names.length===2 && names.includes('skipProofing') &&
+        names.some(name=>/^language-[A-Za-z0-9_+#.-]+$/.test(name)) &&
+        codeBlockId.test(p.getAttribute('itemid')) && p.getAttribute('spellcheck')==='false' &&
+        p.childNodes.length===1 && c.localName==='code' && c.namespaceURI===htmlNamespace &&
+        c.attributes.length===0 && !c.shadowRoot && [...c.childNodes].every(k=>k.nodeType===Node.TEXT_NODE ||
+          (k.localName==='br' && k.namespaceURI===htmlNamespace && k.attributes.length===0));
+    };
+    const codeText=n=>[...n.childNodes].map(c=>c.nodeType===Node.TEXT_NODE ? c.data :
+      c.localName==='br' ? '\n' : c.nodeType===Node.ELEMENT_NODE ? codeText(c) : '').join('');
     const footer=FOOT();
     const fields=['textbox','searchbox','combobox','listbox','checkbox','radio','slider','spinbutton','switch'];
     const payload='[contenteditable],' +
@@ -2573,7 +2590,12 @@ JS_COMPOSE_STATE = (
       if(n===e)continue;
       const codeLanguage=tag==='code' && n.parentElement.localName==='pre' &&
         n.classList.length===1 && /^language-.+$/.test(n.classList[0]);
-      if(!codeLanguage && !pspan && !teamsMention(n) &&
+      const codeBlock=teamsCodeBlock(n);
+      // class and style have their own checks here; any other attribute on a pre is not the stager's or Teams'.
+      if(tag==='pre' && !codeBlock && [...n.attributes].some(a=>a.name!=='class' && a.name!=='style')){
+        unexpected.push('attribute on pre');
+      }
+      if(!codeLanguage && !codeBlock && !pspan && !teamsMention(n) &&
          [...n.classList].some(name=>!editorClass(n,name) && !(n===mention && name==='mention'))){
         unexpected.push('class on '+tag);
       }
@@ -2598,7 +2620,8 @@ JS_COMPOSE_STATE = (
       (!neutral.has(n.localName) && !Object.hasOwn(tags,n.localName)));
     const colors=colorRuns(e,ms);
     return {text:e.innerText,rawText:e.textContent,links:nodes.filter(a=>a.matches('a[href]')&&!a.closest(ms))
-      .map(a=>a.getAttribute('href')),mentions:ments.map(mentionText),markup,colors,unexpected,leftover};
+      .map(a=>a.getAttribute('href')),mentions:ments.map(mentionText),markup,colors,unexpected,leftover,
+      code:nodes.filter(n=>n.localName==='pre').map(p=>codeText(p).replace(/\u00a0/g,' '))};
     """)
 
 
@@ -2669,6 +2692,14 @@ def compare(want: dict, box: dict | None, chips: list[str] | None) -> list[str]:
         why.append("the compose box contains unexpected elements or formatting: " + ", ".join(box["unexpected"]))
     if [[tag, squash(text)] for tag, text in box["markup"]] != want["markup"]:
         why.append(page("the compose box formatting differs from the staged draft"))
+    got_code, want_code = list(box.get("code") or []), want.get("code") or []
+    if got_code != want_code:
+        k = next((j for j in range(min(len(got_code), len(want_code))) if got_code[j] != want_code[j]),
+                 min(len(got_code), len(want_code)))
+        a, b = (x[k] if k < len(x) else "" for x in (want_code, got_code))
+        why.append(page(f"code block {k + 1} differs from the staged draft (staged {len(want_code)} block(s), "
+                        f"{len(a)} chars sha256 {_short_hash(a)}; box {len(got_code)}, {len(b)} chars "
+                        f"sha256 {_short_hash(b)})"))
     got_c, want_c = color_runs(box.get("colors")), want.get("colors") or []
     if got_c != want_c:
         k = next((j for j in range(min(len(got_c), len(want_c))) if got_c[j] != want_c[j]),
@@ -2715,7 +2746,8 @@ def compose_want(md: str, mentions: list[str]) -> dict:
     plain = strip_mention_literals(md, mentions)
     h = md_to_html(plain)
     links = [htmllib.unescape(x) for x in re.findall(r'<a href="([^"]*)"', h)]
-    return {"text": "".join(mentions) + _html_text(h), "links": links, "mentions": list(mentions),
+    code = [htmllib.unescape(x).replace("\u00a0", " ") for x in re.findall(r"<pre><code>(.*?)</code></pre>", h, re.S)]
+    return {"text": "".join(mentions) + _html_text(h), "links": links, "mentions": list(mentions), "code": code,
             "markup": ComposeMarkup(h).elements, "colors": html_color_runs(h)}
 
 

@@ -672,6 +672,96 @@ class InlineCodeClassesInFencedBlockAgainstFixtureDom(FixtureSendCase):
                     self.edit_fixture("ed.querySelector('pre code').removeAttribute('class')")
 
 
+# Teams web's own code block (shape as reported from live Teams web): a <pre> with its language and skipProofing
+# classes, an itemid and spellcheck="false" around a bare <code>; line breaks are <br> and runs of spaces use nbsp.
+TEAMS_CODE_BLOCK = (
+    "const p=ed.querySelector('pre'), c=p.querySelector('code');"
+    "const lines=c.textContent.split('\\n'); c.textContent='';"
+    "lines.forEach((line,i)=>{if(i)c.append(document.createElement('br'));"
+    "if(line)c.append(line.replace(/  /g,'\\u00a0 ').replace(/^ /,'\\u00a0'))});"
+    "p.setAttribute('class','language-plaintext skipProofing');"
+    "p.setAttribute('itemid','codeBlockEditor-00000000-0000-4000-8000-000000000000');"
+    "p.setAttribute('spellcheck','false')")
+
+
+class TeamsCodeBlockAgainstFixtureDom(FixtureSendCase):
+    text = "Example with a code block.\n\n```\ndef f(x):\n    return x  +  1\n\n\tif x < 2 & y:\ndone\n```\n"
+    mentions = ()
+
+    def setUp(self):
+        super().setUp()
+        self.edit_fixture(TEAMS_CODE_BLOCK)
+        self.clean = self.f.ask({"eval": "document.querySelector('#compose [data-tid=ckeditor]').innerHTML"})["value"]
+
+    def refuses(self, cases, reason):
+        for name, edit in cases.items():
+            with self.subTest(name=name):
+                try:
+                    self.edit_fixture("const p=ed.querySelector('pre'), c=p.querySelector('code');" + edit)
+                    r = self.send()
+                    self.assertEqual((r["exit"], r["sent"]), (1, False), r)
+                    self.assertIn(reason, r["error"])
+                    self.assertEqual(self.inputs(), [])
+                    self.assertEqual(drafts.send_log(), [])
+                finally:
+                    self.edit_fixture(f"ed.innerHTML={json.dumps(self.clean)}")
+                    self.assertEqual(self.send(dry_run=True).get("result"), "dry-run")
+
+    def test_teams_own_code_block_sends(self):
+        self.assertIn("<br>", self.clean)
+        self.assertIn("&nbsp;", self.clean)
+        self.assert_confirmed_send()
+
+    def test_another_language_passes(self):
+        self.edit_fixture("ed.querySelector('pre').className='skipProofing language-c#'")
+        self.assert_confirmed_send()
+
+    def test_changed_code_text_refuses(self):
+        self.refuses({
+            "changed character": "c.firstChild.data='def g(x):'",
+            "dropped line": "c.lastChild.previousSibling.remove(); c.lastChild.remove()",
+            "dropped blank line": "[...c.querySelectorAll('br')].find(b=>b.nextSibling?.localName==='br').remove()",
+            "joined lines": "c.querySelector('br').remove()",
+            "extra line break": "c.append(document.createElement('br'))",
+            "lost indent": "const t=c.childNodes[2]; t.data=t.data.replace(/^[\\s\\u00a0]+/,'')",
+            "shorter indent": "const t=c.childNodes[2]; t.data=t.data.slice(1)",
+            "space run collapsed": "const t=c.childNodes[2]; t.data=t.data.replace(/[ \\u00a0]{2}\\+/,' +')",
+            "added zero width space": "c.firstChild.data+='\\u200b'",
+        }, "code block 1 differs")
+
+    def test_other_shapes_on_the_code_block_refuse(self):
+        self.refuses({
+            "extra class on pre": "p.classList.add('fixture-highlight')",
+            "no skipProofing": "p.className='language-plaintext'",
+            "no language": "p.className='skipProofing'",
+            "a class that is no language": "p.className='skipProofing fixture-highlight'",
+            "two languages": "p.className='language-plaintext language-extra'",
+            "other case": "p.className='language-plaintext skipproofing'",
+            "another attribute": "p.setAttribute('data-fixture','1')",
+            "title": "p.title='fixture'",
+            "no itemid": "p.removeAttribute('itemid')",
+            "other itemid": "p.setAttribute('itemid','fixture')",
+            "no spellcheck": "p.removeAttribute('spellcheck')",
+            "spellcheck true": "p.setAttribute('spellcheck','true')",
+            "class on code": "c.className='language-plaintext'",
+            "attribute on code": "c.setAttribute('data-fixture','1')",
+            "attribute on br": "c.querySelector('br').setAttribute('data-fixture','1')",
+            "span in code": "c.append(document.createElement('span'))",
+            "link in code": "const a=document.createElement('a'); a.href='https://example.com/x';"
+                            "a.append(c.firstChild); c.prepend(a)",
+            "link without href": "const a=document.createElement('a'); a.append(c.firstChild); c.prepend(a)",
+            "script in code": "c.append(document.createElement('script'))",
+            "text beside code": "p.append(' ')",
+            "second code": "p.append(document.createElement('code'))",
+        }, "unexpected elements or formatting")
+
+    def test_attributes_on_a_bare_pre_refuse(self):
+        self.refuses({
+            "attribute": "[...p.attributes].forEach(a=>p.removeAttribute(a.name)); p.setAttribute('data-fixture','1')",
+            "spellcheck alone": "p.removeAttribute('class'); p.removeAttribute('itemid')",
+        }, "unexpected elements or formatting")
+
+
 class PostedMessageIdAgainstFixtureDom(FixtureSendCase):
     """The confirm step proves the send by Teams' own message id: exactly one new message of yours, read as the
     draft, whose body is content-<n> and which is your last message. Then mid is n."""

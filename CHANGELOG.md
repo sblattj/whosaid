@@ -7,6 +7,10 @@ All notable changes to whosaid are documented here. This project adheres to
 ## [Unreleased]
 
 ### Fixed
+- `drafts send` accepts the code block Teams' own compose editor makes (its `pre` carries language and
+  `skipProofing` classes, an `itemid` and `spellcheck="false"`) instead of refusing `class on pre`. Code block
+  text is now compared exactly, line breaks and indents included; any other class or attribute on a `pre`
+  refuses (fixes #319).
 - `drafts send` refused an outbox card whose label has a letter (`send 186b`). It now reads the whole label from the words and compares it with the approval receipt's whole `label` (#318).
 
 ## [1.77.0] - 2026-12-18

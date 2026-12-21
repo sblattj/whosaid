@@ -518,6 +518,9 @@ whosaid drafts html                             # review page of every open draf
   whose colored text runs differ from the draft's, slot for slot. The forms come from the Teams web
   client's own code and the jsdom suites; a compose box from a live Teams that refuses one is a bug to
   file.
+- **Code blocks.** `drafts send` accepts a fenced block as the plain `pre` the stager pastes or as Teams'
+  own editor block (language and `skipProofing` classes, `itemid`, `spellcheck="false"`, `<br>` line
+  breaks, `&nbsp;` indents), and compares its text exactly: a lost line break or indent refuses.
 - **Who wrote it.** `new` records the Claude Code session (`CLAUDE_CODE_SESSION_ID`, joined to
   the session registry for its name, cwd and pid) and a resume command. `show` prints it.
 - **Claims first.** Each claim in `claims.json` has a `kind` (code, tech, people, status, said), a
