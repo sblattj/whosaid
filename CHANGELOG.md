@@ -6,6 +6,8 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.78.0] - 2026-12-21
+
 ### Added
 - `whosaid teams channel-newest --channel ID [--root ID] [--json]` returns the newest message id and time of one Teams channel, or of one thread in it, from the desktop app's cache. A cache that is missing, too old, or does not hold that channel or thread is reported as unknown with exit 4, never as "no new messages". `whosaid teams target-kind --id ID` says whether an id is a channel or a chat (#317).
 - `whosaid teams compose-dom capture --channel` reads the structure of an open Teams channel or thread, with channel and message ids as opaque labels (#317).
