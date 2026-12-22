@@ -3184,14 +3184,14 @@ class GarbledMentionTest(DraftsBase):
              "@Wren Sample hi, the note @Wren wrote is in", "today:\n- @Wren Sample flips the flag",
              "- @Wren Sample: flip the flag", "the flag is on.\n\n@Wren Sample can you check?",
              "cc:@Wren Sample please look", "done.@Wren Sample can you check?",
-             "see [@Wren Sample](https://example.com/n)"]
+             "see [@Wren Sample](https://example.com/n)", "run `curl https://example.com/a`, @Wren Sample, then `make`"]
     FINE = ["@Wren Sample can you flip the flag?", "@Wren can you flip the flag?",
             "\n@Wren Sample, can you flip the flag?", "@Wren Sample today:\n- flip the flag\n- tell me",
             "@Wren Sample the notes Wren Sample wrote are in", "@Wren Sample run `Wren Sample` now",
             "run `@Wren Sample` now", "```\nWren Sample @Wren Sample\n```\nthe flag is on",
             "see [Wren Sample notes](https://example.com/n)", "see https://example.com/@Wren",
             "Wren Other can flip it", "ask Wren Sample Junior to flip it", "ask Old Wren Sample to flip it",
-            "Wren Samples are in", "the flag is on"]
+            "Wren Samples are in", "the flag is on", "@Wren Sample open `https://example.com/a` and type `@Wren Sample`"]
     TWO = ["Quill Example", "Wren Sample"]
     TWO_FINE = ["@Quill Example @Wren Sample can you look?", "@Quill, @Wren can you look?"]
     TWO_MOVED = "@Quill Example and @Wren Sample can you look?"
@@ -3256,6 +3256,18 @@ class GarbledMentionTest(DraftsBase):
             with self.subTest(md=md):
                 self.check_passes(md, self.TWO)
         self.check_passes("Wren Sample wrote it", [])
+
+    def test_a_name_that_starts_in_lower_case(self):
+        for name in ("jan de sample", "van der Sample, Jan"):
+            with self.subTest(name):
+                self.check_passes(f"@{name} can you look? {name} wrote it", [name])
+                self.check_refused(f"{name} can you look?", "say the name twice", [name])
+        self.check_passes("@jan can you look? jan de sample wrote it", ["jan de sample"])
+        # a token is one listed name's: a shared first name, or a longer listed name, stands for no shorter one
+        self.check_refused("@jan can you look? jan de sample wrote it", "say the name twice",
+                           ["jan de sample", "jan example"])
+        self.check_refused("@jan de sample can you look? jan de wrote it", "say the name twice",
+                           ["jan de sample", "jan de"])
 
     def test_name_verify_would_add_is_judged_by_lint(self):
         did = self.draft("the notes @Wren wrote are in", [])

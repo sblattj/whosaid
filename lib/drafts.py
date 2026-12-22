@@ -1176,6 +1176,14 @@ def doubled_mentions(md: str, names: list[str]) -> list[str]:
     alone is not looked for, and "Ann Lee Please look" reads as a longer name and passes."""
     import drafts_stager as ds
     tokened = {ds.covered_by(words, names) for words in ds.at_literals(md)}
+    # at_literals sees capitalised names only; the stager also removes "@jan de vries", so look for its forms too
+    forms = {" ".join(n.split()): (n, "") for n in names if n.strip()}
+    for n in ds._first_name_aliases(names).values():
+        forms.setdefault(n.split()[0], (n, r"(?![ \t]*[A-Z])"))
+    if forms:
+        token = re.compile(r"(?<!\w)@(" + "|".join(re.escape(f) + r"(?!\w)" + forms[f][1] for f in
+                                                   sorted(forms, key=len, reverse=True)) + ")")
+        tokened |= {forms[f][0] for _, text in ds._prose_spans(md) for f in token.findall(text)}
     left = "`".join(text for _, text in ds._prose_spans(ds.strip_mention_literals(md, names)))
     left = re.sub(r"!?\[[^\]]*\]\([^)]*\)|\bhttps?://\S+", "`", left)
     out = []
@@ -1204,7 +1212,7 @@ def moved_mentions(md: str, names: list[str]) -> list[str]:
         lead = re.compile("@(?:" + "|".join(map(re.escape, sorted(forms, key=len, reverse=True))) + r")(?!\w)")
         while mt := lead.match(rest):
             rest = rest[mt.end():].lstrip(" \t\r\n,")
-    rest = re.sub(r"(?<=\]\()[^)\s]*|\bhttps?://[^\s)\]]+", "u", rest)
+    rest = re.sub(r"(?<=\]\()[^)\s]*|\bhttps?://[^\s)\]`]+", "u", rest)
     if ds.strip_mention_literals(rest, names) == rest:
         return []
     return [n for n in names if ds.strip_mention_literals(rest, [n]) != rest]
