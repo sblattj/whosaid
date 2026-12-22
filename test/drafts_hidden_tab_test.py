@@ -58,6 +58,9 @@ class Browser(FakeTeams):
         self.top = 1  # the window on top
         self.awake: str | None = None  # a hidden tab another agent keeps awake with focus emulation
         self.awake_window = 1
+        self.held: set[str] = set()  # tabs another client is attached to
+        self.sessions: set = set()  # (connection, tab) of the sender's own sessions
+        self.shows_his = True  # False: a window behind others, whose front tab reads hidden
         self.asleep: list[str] = []  # hibernated tabs: in a window, and no answer from the page
         super().__init__(**kw)
 
@@ -112,6 +115,7 @@ class Browser(FakeTeams):
         finally:
             with self.lock:
                 self.emulating.discard(me)  # the browser ends emulation with its connection
+                self.sessions = {s for s in self.sessions if s[0] != me}
                 self.note()
 
     def act(self, msg, me) -> dict:
@@ -128,13 +132,18 @@ class Browser(FakeTeams):
                     self.press_send()
             return {"result": {}}
         if method == "Target.getTargets":
-            page = lambda t, url: {"targetId": t, "type": "page", "url": url, "title": t}  # noqa: E731
+            held = self.held | {self.awake} | {t for _, t in self.sessions}
+            page = lambda t, url: {"targetId": t, "type": "page", "url": url, "title": t, "attached": t in held}  # noqa: E731
             rows = [page(AGENT, self.url), page(HIS, "https://example.com/his"), page(OTHER, "https://example.com/o")]
             rows += [page(self.awake, "https://example.com/agent2")] if self.awake else []
             rows += [page(t, "https://example.com/asleep") for t in self.asleep]
             return {"result": {"targetInfos": rows + ([{"targetId": "U1", "type": "app", "url": UI}] if self.vivaldi else [])}}
         if method == "Target.attachToTarget":
+            self.sessions.add((me, params["targetId"]))
             return {"result": {"sessionId": "S" + params["targetId"]}}
+        if method == "Target.detachFromTarget":
+            self.sessions.discard((me, params["sessionId"][1:]))
+            return {"result": {}}
         if method == "Browser.getWindowForTarget":
             other = params["targetId"] == OTHER
             if params["targetId"] == self.awake:
@@ -156,9 +165,9 @@ class Browser(FakeTeams):
         if method == "Target.activateTarget":
             self.moves.append((time.monotonic(), params["targetId"]))
             if self.can_activate:
-                self.top = 2 if params["targetId"] == OTHER else 1
+                self.top = {OTHER: 2, self.awake: self.awake_window}.get(params["targetId"], 1)
                 self.keyboard = params["targetId"]
-                if self.keyboard != OTHER:
+                if self.top == 1:
                     self.front = self.keyboard
             self.note()
             return {"result": {}}
@@ -175,6 +184,7 @@ class Browser(FakeTeams):
         if tab == self.awake:
             return {"front_state": ["visible", True], "visibility": "visible", "has_focus": True}.get(op)
         shown = tab == self.front and (not self.minimized or self.minimized_reads_visible) or tab == OTHER
+        shown = shown and (tab != HIS or self.shows_his)
         if op == "front_state":
             return ["visible" if shown else "hidden", tab == self.keyboard]
         if op == "visibility" and tab != AGENT:
@@ -261,6 +271,7 @@ class Hidden(SendBase):
         m = drafts.load(did)
         cmd = [str(ROOT / "whosaid"), "drafts", "send"] if cli else [sys.executable, base.SENDER]
         env = {} if cli else {"TEAMS_OUTBOX_LOCK": str(self.root)}
+        kw.setdefault("preexec_fn", lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))  # also when run with & itself
         return subprocess.Popen([*cmd, did, "--approved-by", "a", "--approval-words", "send it", "--decision-id", f"D-{did}",
                                  "--expect-hash", drafts.content_hash(m), "--expect-thread-id", m["thread_id"],
                                  "--cdp-port", str(f.port)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -698,13 +709,44 @@ class Front(Hidden):
         f = self.browser(emulation=False)
         self.silent(f, HIS)
         self.refused_unmoved(f, "could not tell which tab was in front")
-        for silent, why in ((HIS, "which tab was in front, so"), (OTHER, "where the keyboard was, so")):
-            with self.subTest(silent=silent):  # what does answer is a tab another agent keeps awake
+        for silent, pid, why in ((HIS, 111, "which tab was in front"), (HIS, 222, "which tab was in front, so"),
+                                 (OTHER, 111, "where the keyboard was")):
+            with self.subTest(silent=silent, pid=pid):  # what does answer is a tab another agent keeps awake
                 f = self.browser(emulation=False)
-                f.awake, f.awake_window, f.keyboard = "T4", 1 if silent == HIS else 4, silent
-                self.origin("T4")
-                self.silent(f, silent)
-                self.refused_unmoved(f, why)
+                f.awake, f.awake_window, f.keyboard, f.pid = "T4", 1 if silent == HIS else 4, silent, pid
+                f.asleep = [silent]
+                out = self.send(f, self.staged(to=f"{silent}{pid}"), decision=f"{silent}{pid}")
+                self.not_sent(out, f, "front", why)
+                self.assertEqual(f.moves, [])
+
+    def test_only_a_tab_another_agent_keeps_awake_answers(self):
+        for case in ("keyboard in the address bar", "his window reads hidden"):
+            with self.subTest(case):
+                f = self.browser(emulation=False)
+                if case.startswith("keyboard"):
+                    f.awake, f.awake_window, f.keyboard, why = "T4", 4, None, "where the keyboard was"
+                else:
+                    f.awake, f.pid, f.shows_his, why = "T4", 222, False, "which tab was in front"
+                out = self.send(f, self.staged(to=case), decision=case)
+                self.not_sent(out, f, "front", why)
+                self.assertEqual(f.moves, [])
+
+    def test_his_own_tab_with_another_client_on_it(self):
+        for tab, why in ((HIS, "which tab was in front"), (OTHER, "where the keyboard was")):
+            with self.subTest(tab):
+                f = self.browser(emulation=False)
+                f.held, f.keyboard = {tab}, tab
+                out = self.send(f, self.staged(to=tab), decision=tab)
+                self.not_sent(out, f, "front", why)
+                self.assertEqual(f.moves, [])
+
+    def test_he_looks_at_a_tab_an_agent_opened(self):
+        f = self.browser(emulation=False)
+        self.origin(HIS)
+        f.asleep = ["Z1"]
+        out = self.send(f, self.staged())
+        self.steps(out, "front")
+        self.back(f)
 
     def test_hibernated_tabs_change_nothing(self):
         f = self.browser(emulation=False)

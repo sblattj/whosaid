@@ -7,7 +7,7 @@ All notable changes to whosaid are documented here. This project adheres to
 ## [Unreleased]
 
 ### Added
-- `drafts send` works from a Teams tab that is hidden behind another tab or in a minimized window, when an agent opened that tab with cdp-toolkit. It first makes the page act as visible without moving anything on your screen. If that fails, it waits for a pause in typing and brings the tab forward for at most 5 seconds, then puts your own tab and app back. If both fail, nothing is pressed and the error names the failed step. Any other hidden tab is refused, as before. Measured in a headless Vivaldi; a Vivaldi with real windows was not measured, and neither was a real Teams send.
+- `drafts send` works from a Teams tab that is hidden behind another tab or in a minimized window, when an agent opened that tab with cdp-toolkit. It first makes the page act as visible without moving anything on your screen. If that fails, it waits for a pause in typing and brings the tab forward for at most 5 seconds, then puts your own tab and app back; it does that only when it is certain which tab and keyboard focus to put back. If both fail, nothing is pressed and the error names the failed step. Any other hidden tab is refused, as before. Measured in a headless Vivaldi; a Vivaldi with real windows was not measured, and neither was a real Teams send.
 - `WHOSAID_SEND_REPORT_TAB=1` adds `tab_step` to the result of `drafts send`: how the page was visible (`visible`, `quiet`, `front` or `none`) and which step failed. `WHOSAID_FRONT_LOCK` names the lock of the front step.
 
 ### Changed

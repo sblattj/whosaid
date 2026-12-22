@@ -34,7 +34,8 @@ hidden tab is yours: it is left alone and the send is refused. The steps, in ord
    app come back. Input while it is in front stops the send before the press. A minimized window is never
    brought forward. Nothing is brought forward either unless it is certain what to put back: which tab was in
    front in that window and, when the browser is the front app, which tab had the keyboard. With the keyboard in
-   the address bar or a panel, or two tabs side by side in that window, the send is refused.
+   the address bar or a panel, two tabs side by side in that window, or another debugging client attached to one
+   of those tabs (an agent at work in it, or its developer tools open), the send is refused.
 3. Neither worked: nothing is pressed, and the error names the step, for example
    `the Teams tab stayed hidden (failed step: front): not sent, you were typing: the keyboard or mouse was in use`.
 

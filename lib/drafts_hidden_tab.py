@@ -308,11 +308,12 @@ class HiddenTab:
     async def _what_is_in_front(self) -> None:
         """What to put back: the one visible tab in the agent tab's window and, when the browser is the front app, the
         one tab that has the keyboard. Known for certain, or nothing is moved. A hidden tab another agent keeps awake
-        with focus emulation reads visible and focused too, so two such tabs are no answer. A hibernated tab never
-        answers (measured in Vivaldi), so a silent one is no answer only when the tab that did may be such an agent's."""
+        with focus emulation reads visible and focused too. Emulation lasts only while its client is attached, and the
+        browser says which tabs have one: such a tab is never taken at its word. A tab that doesn't answer (a
+        hibernated one never does) is no answer."""
         o = self.other
-        tabs = [t["targetId"] for t in (await o.send("Target.getTargets")).get("targetInfos", [])
-                if t.get("type") == "page"]
+        listed = [t for t in (await o.send("Target.getTargets")).get("targetInfos", []) if t.get("type") == "page"]
+        tabs = [t["targetId"] for t in listed]
         gate = asyncio.Semaphore(64)
 
         async def ask(tid: str):
@@ -330,7 +331,7 @@ class HiddenTab:
                 except (ds.StagerError, TimeoutError, KeyError, TypeError, IndexError) as exc:
                     if win is None and isinstance(exc, ds.StagerError):
                         return None  # in no window
-                    return tid, win, None, None
+                    return tid, win, False, False
                 finally:
                     if sid:
                         try:
@@ -341,10 +342,9 @@ class HiddenTab:
 
         rows = [r for r in await asyncio.gather(*(ask(t) for t in tabs)) if r]
         mine = next((win for tid, win, _, _ in rows if tid == self.target), None)
-        mute = {r[0]: r[1] for r in rows if r[2] is None}
-        if mute:  # a tab closed meanwhile is none of them
-            now = {t["targetId"] for t in (await o.send("Target.getTargets")).get("targetInfos", [])}
-            mute = {tid: win for tid, win in mute.items() if tid in now}
+        # looked at before and after our own sessions, which are closed again by now
+        listed += (await o.send("Target.getTargets")).get("targetInfos", [])
+        held = {t["targetId"] for t in listed if t.get("attached") is not False}
 
         def shown(win) -> list[str]:
             return [r[0] for r in rows if r[1] == win and r[2]]
@@ -354,8 +354,7 @@ class HiddenTab:
             return bounds.get("windowState") == "minimized"
 
         here = shown(mine)
-        if (mine is None or len(here) != 1 or None in mute.values()
-                or mine in mute.values() and agent_opened(here[0])):
+        if mine is None or len(here) != 1 or here[0] in held:
             raise StepFailed("front", "could not tell which tab was in front, so it could not be put back")
         if await minimized(self.target):
             raise StepFailed("front", "its window is minimized, and it could not be put back that way")
@@ -368,8 +367,8 @@ class HiddenTab:
             if self.app not in [p.get("id") for p in procs if p.get("type") == "browser"]:
                 return  # the keyboard is in another app, whatever a page says
         focused = [r for r in rows if r[3]]
-        if (len(focused) != 1 or len(shown(focused[0][1])) != 1 or await minimized(focused[0][0])
-                or mute and agent_opened(focused[0][0])):
+        if (len(focused) != 1 or focused[0][0] in held or len(shown(focused[0][1])) != 1
+                or await minimized(focused[0][0])):
             raise StepFailed("front", "could not tell where the keyboard was, so it could not be put back")
         self.holder = focused[0][0]
         if self.holder not in here:
