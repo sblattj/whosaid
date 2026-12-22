@@ -54,6 +54,11 @@ class Browser(FakeTeams):
         self.on_op: dict = {}
         self.refocus_works = True
         self.minimized_reads_visible = False
+        self.pid = 111  # the browser is the front app, unless a test says otherwise
+        self.top = 1  # the window on top
+        self.awake: str | None = None  # a hidden tab another agent keeps awake with focus emulation
+        self.awake_window = 1
+        self.asleep: list[str] = []  # hibernated tabs: in a window, and no answer from the page
         super().__init__(**kw)
 
     # hidden is worked out here, never set
@@ -95,6 +100,8 @@ class Browser(FakeTeams):
             for raw in ws:
                 msg = json.loads(raw)
                 op = OP_RE.match(msg.get("params", {}).get("expression", ""))
+                if op and msg.get("sessionId", "")[1:] in self.asleep:
+                    continue
                 if self.slow.get(op.group(1) if op else msg["method"]):
                     threading.Thread(target=answer, args=(msg,), daemon=True).start()
                 else:
@@ -123,13 +130,20 @@ class Browser(FakeTeams):
         if method == "Target.getTargets":
             page = lambda t, url: {"targetId": t, "type": "page", "url": url, "title": t}  # noqa: E731
             rows = [page(AGENT, self.url), page(HIS, "https://example.com/his"), page(OTHER, "https://example.com/o")]
+            rows += [page(self.awake, "https://example.com/agent2")] if self.awake else []
+            rows += [page(t, "https://example.com/asleep") for t in self.asleep]
             return {"result": {"targetInfos": rows + ([{"targetId": "U1", "type": "app", "url": UI}] if self.vivaldi else [])}}
         if method == "Target.attachToTarget":
             return {"result": {"sessionId": "S" + params["targetId"]}}
         if method == "Browser.getWindowForTarget":
             other = params["targetId"] == OTHER
+            if params["targetId"] == self.awake:
+                return {"result": {"windowId": self.awake_window, "bounds": {
+                    "windowState": "minimized" if self.awake_window == 3 else "normal"}}}
             return {"result": {"windowId": 2 if other else 1, "bounds": {
                 "windowState": "minimized" if self.minimized and not other else "normal"}}}
+        if method == "SystemInfo.getProcessInfo":
+            return {"result": {"processInfo": [{"type": "renderer", "id": 5}, {"type": "browser", "id": self.pid}]}}
         if method == "Emulation.setFocusEmulationEnabled":
             if params["enabled"]:
                 self.emulated += 1
@@ -142,6 +156,7 @@ class Browser(FakeTeams):
         if method == "Target.activateTarget":
             self.moves.append((time.monotonic(), params["targetId"]))
             if self.can_activate:
+                self.top = 2 if params["targetId"] == OTHER else 1
                 self.keyboard = params["targetId"]
                 if self.keyboard != OTHER:
                     self.front = self.keyboard
@@ -157,6 +172,8 @@ class Browser(FakeTeams):
         if op in self.on_op:
             self.on_op[op](self)
         tab = (session or "S" + AGENT)[1:]
+        if tab == self.awake:
+            return {"front_state": ["visible", True], "visibility": "visible", "has_focus": True}.get(op)
         shown = tab == self.front and (not self.minimized or self.minimized_reads_visible) or tab == OTHER
         if op == "front_state":
             return ["visible" if shown else "hidden", tab == self.keyboard]
@@ -587,12 +604,133 @@ class Front(Hidden):
         f.on_op["layout"] = hand
         self.sent_by_hand(f, "is not the open chat")
 
+    def test_sent_by_hand_then_something_else_typed(self):
+        """The sent message shows late, and the box holds the next one already."""
+        f = self.browser(emulation=False)
+
+        def hand(fake):
+            if not fake.sent:
+                fake.sent, fake.text, fake.links, fake.mentions, fake.chips = 1, "thanks", [], [], []
+        f.on_op["layout"] = hand
+        self.sent_by_hand(f, "compose box")
+
+    def test_sent_by_hand_and_not_shown_yet(self):
+        f = self.browser(emulation=False)
+        f.slow["layout"] = 9
+        real = f.act
+
+        def act(msg, me):
+            if msg["method"] == "Target.activateTarget" and msg["params"]["targetId"] == AGENT:
+                f.sent, f.text, f.links, f.mentions, f.chips = 1, "", [], [], []
+            return real(msg, me)
+        f.act = act
+        self.sent_by_hand(f, "still read hidden in front")
+
+    def test_sent_by_hand_at_the_very_end_of_the_front(self):
+        """Whether it was sent is looked at once the user can't press Send there any more."""
+        f = self.browser(emulation=False)
+        f.slow["layout"] = 9
+        real = f.act
+
+        def act(msg, me):
+            if msg["method"] == "Target.activateTarget" and msg["params"]["targetId"] == HIS:
+                f.press_send()
+            return real(msg, me)
+        f.act = act
+        self.sent_by_hand(f, "still read hidden in front")
+
+    def test_no_retry_while_the_tab_is_still_in_front(self):
+        f = self.browser(emulation=False)
+        f.slow["layout"] = 9
+        real = f.act
+
+        def act(msg, me):
+            out = real(msg, me)
+            if msg["method"] == "Target.activateTarget":
+                f.can_activate = False
+            return out
+        f.act = act
+        out = self.send(f, self.staged())
+        self.steps(out, "none", "put-back")
+        self.assertEqual((out["exit"], out["retry"], f.front), (1, False, AGENT), out)
+        f.no_input(self)
+
+    def refused_unmoved(self, f, why):
+        out = self.send(f, self.staged(to=why), decision=why)
+        self.not_sent(out, f, "front", why)
+        self.steps(out, "none", "front")
+        self.assertEqual(f.moves, [])
+        self.assertFalse((self.root / "fg.lock").exists())
+
+    def test_the_keyboard_is_in_no_page(self):
+        """The address bar, a new tab or a panel, in the other window."""
+        f = self.browser(emulation=False)
+        f.keyboard, f.top = None, 2
+        self.refused_unmoved(f, "could not tell where the keyboard was")
+
+    @unittest.skipUnless(MAC, "the front app is read on macOS only")
+    def test_another_app_has_the_keyboard(self):
+        f = self.browser(emulation=False)
+        f.keyboard, f.pid = None, 222
+        f.awake, f.awake_window = "T4", 3  # its focus is not the user's
+        f.on_op["layout"] = lambda fake: self.app.write_text("222")
+        out = self.send(f, self.staged())
+        self.assertEqual(out["exit"], 0, out)
+        self.steps(out, "front")
+        self.assertEqual(([t for _, t in f.moves], f.front, self.app.read_text()), ([AGENT, HIS], HIS, "111"))
+
+    def silent(self, f, tab):
+        real = f.evaluate
+
+        def evaluate(expr, session):
+            if session == "S" + tab and "op:front_state" in expr:
+                f.lock.release()
+                time.sleep(2)
+                f.lock.acquire()
+            return real(expr, session)
+        f.evaluate = evaluate
+
+    def test_a_tab_that_does_not_answer(self):
+        f = self.browser(emulation=False)
+        f.keyboard, f.top = OTHER, 2
+        self.silent(f, OTHER)
+        self.refused_unmoved(f, "could not tell where the keyboard was")
+        f = self.browser(emulation=False)
+        self.silent(f, HIS)
+        self.refused_unmoved(f, "could not tell which tab was in front")
+        for silent, why in ((HIS, "which tab was in front, so"), (OTHER, "where the keyboard was, so")):
+            with self.subTest(silent=silent):  # what does answer is a tab another agent keeps awake
+                f = self.browser(emulation=False)
+                f.awake, f.awake_window, f.keyboard = "T4", 1 if silent == HIS else 4, silent
+                self.origin("T4")
+                self.silent(f, silent)
+                self.refused_unmoved(f, why)
+
+    def test_hibernated_tabs_change_nothing(self):
+        f = self.browser(emulation=False)
+        f.asleep = [f"Z{i}" for i in range(80)]
+        out = self.send(f, self.staged())
+        self.assertEqual(out["exit"], 0, out)
+        self.steps(out, "front")
+        self.back(f)
+
+    def test_a_tab_another_agent_keeps_awake(self):
+        for window, pid, why in ((1, 111, "which tab was in front"), (1, 222, "which tab was in front, so"),
+                                 (2, 111, "where the keyboard was"), (3, 111, "where the keyboard was, so")):
+            for keyboard in (HIS, None):
+                with self.subTest(window=window, pid=pid, keyboard=keyboard):
+                    f = self.browser(emulation=False)
+                    f.awake, f.awake_window, f.pid, f.keyboard = "T4", window, pid, keyboard
+                    out = self.send(f, self.staged(to=f"{window}{pid}{keyboard}"), decision=f"{window}{pid}{keyboard}")
+                    self.not_sent(out, f, "front", why)
+                    self.assertEqual(f.moves, [])
+
     def test_the_keyboard_was_in_another_window(self):
         f = self.browser(emulation=False)
-        f.keyboard = OTHER
+        f.keyboard, f.top = OTHER, 2
         out = self.send(f, self.staged())
         self.steps(out, "front")
-        self.assertEqual((f.keyboard, f.front), (OTHER, HIS))
+        self.assertEqual((f.keyboard, f.front, f.top), (OTHER, HIS, 2))
 
         class Loses(Browser):
             def act(self, msg, me):
@@ -627,6 +765,33 @@ class Front(Hidden):
         self.assertEqual(out["exit"], 1, out)
         self.steps(out, "front", "put-back")
         self.back(f)
+
+    def test_a_stop_while_everything_is_put_back(self):
+        """After a good send, a stop signal can't leave emulation on or the result unsaid."""
+        with self.patched("import drafts_hidden_tab as d\n_c=d.HiddenTab._close\nasync def c(self):\n"
+                          f" open({str(self.root / 'closing')!r},'w').close(); await d.asyncio.sleep(1); await _c(self)\n"
+                          f" open({str(self.root / 'closed')!r},'w').close()\nd.HiddenTab._close=c"):
+            f = self.browser()
+            p = self.popen(f, self.staged())
+            end = time.monotonic() + 20
+            while not (self.root / "closing").exists() and time.monotonic() < end:
+                time.sleep(0.01)
+            p.send_signal(signal.SIGTERM)
+            out, err = p.communicate(timeout=20)
+        self.assertTrue((self.root / "closed").exists(), out + err)
+        self.assertEqual((p.returncode, json.loads(out)["sent"]), (0, True), out + err)
+        self.back(f)
+
+    @unittest.skipUnless(MAC, "zsh and bash start a job with & that way")
+    def test_a_job_that_ignores_ctrl_c_still_does(self):
+        f = self.browser()
+        p = self.popen(f, self.staged(), preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_IGN))
+        end = time.monotonic() + 20
+        while not f.emulated and time.monotonic() < end:
+            time.sleep(0.01)
+        p.send_signal(signal.SIGINT)
+        out, err = p.communicate(timeout=20)
+        self.assertEqual((p.returncode, json.loads(out)["sent"]), (0, True), out + err)
 
     def slow_back(self, f):
         """The browser takes the front app, and each tab switch takes a moment."""

@@ -32,7 +32,9 @@ hidden tab is yours: it is left alone and the send is refused. The steps, in ord
 2. **front**, only when the quiet step failed: once the keyboard and mouse have been still for 2 seconds
    (macOS; waited for at most 30 seconds), the tab comes forward for at most 5 seconds, then your own tab and
    app come back. Input while it is in front stops the send before the press. A minimized window is never
-   brought forward.
+   brought forward. Nothing is brought forward either unless it is certain what to put back: which tab was in
+   front in that window and, when the browser is the front app, which tab had the keyboard. With the keyboard in
+   the address bar or a panel, or two tabs side by side in that window, the send is refused.
 3. Neither worked: nothing is pressed, and the error names the step, for example
    `the Teams tab stayed hidden (failed step: front): not sent, you were typing: the keyboard or mouse was in use`.
 
@@ -42,8 +44,8 @@ than half a second the send is refused, since the page may have changed. No step
 here runs again after the press, so none can lead to a second one. `--dry-run` tries only the quiet step.
 
 You can press Send yourself while the tab is in front. So a refusal after that says `retry: true` only when,
-with your tab back, the same chat is still open, its box still has text, and the message is not in the chat (a
-channel: its messages were read and it is not there).
+with your tab back, the same chat is still open, its box still holds the draft, and the message is not in the
+chat.
 
 - `WHOSAID_SEND_REPORT_TAB=1` adds `tab_step` to the JSON result:
   `{"way": "visible" | "quiet" | "front" | "none", "failed": null | "quiet" | "front" | "put-back"}`. `put-back`

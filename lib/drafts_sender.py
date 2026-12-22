@@ -948,6 +948,15 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
                 return await find_channel_page(c, channel, same, only, a.cdp_port)
             return await find_chat_page(c, tid, only, a.cdp_port)
 
+        attachment_counts = Counter(os.path.basename(path) for path in want["pages"])
+        compose_state = ds.op("compose_state", ds.compose_state_js(channel),
+                              attachmentCounts=list(attachment_counts.items()))
+
+        async def diff() -> list[str]:
+            box = await c.ev(compose_state)
+            chips = await c.ev(ds.op("footer_chip_names", ds.JS_FOOTER_CHIP_NAMES))
+            return compare(want, box, chips)
+
         async def stayed_hidden(exc: dht.StepFailed) -> SendRefused:
             return SendRefused(f"the Teams tab stayed hidden (failed step: {exc.step}): {exc.why}"[:199],
                                retry=tab.took or await unsent())  # once in front, it is looked at after the give-back
@@ -958,16 +967,15 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
             seen = await own_matches(c, want["markdown"])
             return not (seen["ids"] or seen["no_id"])
 
-        async def unsent() -> bool:
+        async def unsent(same_box: bool = True) -> bool:
             """For a hidden tab: the draft did not go out by hand meanwhile, so staging and sending it again can't post
-            it twice (#291). Once the tab was in front of the user, their chat must still be open with text in its box:
-            a message sent a moment ago may not show yet, but it empties the box. Unreadable is a no."""
+            it twice (#291). same_box: the target must still be open with the draft in its box, since a message sent a
+            moment ago may not show yet but has left the box. Unreadable is a no."""
             try:
                 async with asyncio.timeout(4):
-                    if tab.took and not channel:
+                    if same_box or tab.took:
                         await find_page(target)
-                        box = await c.ev(ds.op("compose_state", ds.compose_state_js(channel), attachmentCounts=[]))
-                        if not box or not squash(box["text"]):
+                        if await diff():
                             return False
                     return await not_there()
             except Exception:  # noqa: BLE001
@@ -999,15 +1007,6 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
                 target, c.session, btn = await find_page(target)
             press_tid = btn["id"] if channel else btn["tid"]  # the Send control's own id: the chat's, or a new chat's 19:preview- id
 
-            attachment_counts = Counter(os.path.basename(path) for path in want["pages"])
-            compose_state = ds.op("compose_state", ds.compose_state_js(channel),
-                                  attachmentCounts=list(attachment_counts.items()))
-
-            async def diff() -> list[str]:
-                box = await c.ev(compose_state)
-                chips = await c.ev(ds.op("footer_chip_names", ds.JS_FOOTER_CHIP_NAMES))
-                return compare(want, box, chips)
-
             async def aimed() -> None:
                 """Refuse unless Send for the approved target is what is under the pointer."""
                 if channel:  # the whole proof again, then what is under the pointer
@@ -1030,7 +1029,7 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
             async def refusal_retry(why: list[str]) -> bool:
                 # A box that differs because the draft already went out (sent by hand) is never a retry:
                 # a re-stage and send would post it twice (#291)
-                return retryable(why) and await (unsent() if tab else not_there())
+                return retryable(why) and await (unsent(same_box=False) if tab else not_there())
 
             why = await diff()
             if why:
@@ -1127,7 +1126,7 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
         except SendRefused as exc:
             if tab and tab.took and exc.retry:
                 await tab.give_back()  # first: until then the user can still press Send in it
-                exc.retry = await unsent()
+                exc.retry = tab.step["failed"] != "put-back" and await unsent()
             raise
         finally:
             try:
@@ -1321,8 +1320,10 @@ async def interruptible(coro):
     same SendInterrupted. The sender's
     own handlers are put back afterwards."""
     loop, task = asyncio.get_running_loop(), asyncio.current_task()
-    # SIGINT too: asyncio's own handler lets a second Ctrl-C break off the cleanup, with the user's tab still away
-    sigs = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+    sigs = [signal.SIGTERM, signal.SIGHUP]
+    if signal.getsignal(signal.SIGINT) != signal.SIG_IGN:  # a job started with & ignores it, and still does
+        # asyncio's own handler lets a second Ctrl-C break off the cleanup, with the user's tab still away
+        sigs.append(signal.SIGINT)
     before = {sig: signal.getsignal(sig) for sig in sigs}
     _signalled.clear()
     _signal_raised.clear()
