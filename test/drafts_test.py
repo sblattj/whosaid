@@ -1596,6 +1596,111 @@ class SentCheckGapsTest(DraftsBase):
         self.assertEqual(drafts.load(old)["status"], "sent")
 
 
+class FileOnlyMessageTest(DraftsBase):
+    """A Teams message that is only a file is a new message in the chat, and never a draft's own text."""
+
+    LABEL = "[file: dns records.pdf]"
+    TID = "19:dm@unq.gbl.spaces"
+
+    def setUp(self):
+        super().setUp()
+        self.ws = self.root / "ws"
+        self.ws.mkdir()
+
+    def staged(self, text=LABEL, hours=0):
+        """A staged draft whose text reads just like the label, so only the flag can tell them apart."""
+        from datetime import timezone
+        did = drafts.new("Test Person", "dns records", [str(self.page)], thread_id=self.TID)["id"]
+        drafts.write(did, text=text, **GOOD_CLAIMS)
+        drafts.verify(did)
+        r = drafts.stage([did], ws=self.ws)
+        self.assertEqual([x["id"] for x in r["staged"]], [did], r)
+        m = drafts.load(did)
+        m["staged_at"] = (datetime.now(timezone.utc) - timedelta(hours=hours, seconds=30)).isoformat(
+            timespec="milliseconds").replace("+00:00", "Z")
+        drafts.save(m)
+        return did
+
+    def live(self, rows, fn):
+        """fn() with ROWS (self, text, file_only) in the Teams cache, a second apart, just now."""
+        import teams_cache
+        now = int(datetime.now().timestamp() * 1000) - 20_000
+        msgs = [{"chat_id": self.TID, "chat": "Test Person", "author": "Me Self" if mine else "Test Person",
+                 "self": mine, "epoch_ms": now + i * 1000, "at": f"t{i}", "message_id": f"f{i}", "text": text,
+                 **({"file_only": True} if only else {})} for i, (mine, text, only) in enumerate(rows)]
+        data = {"messages": msgs, "chats": {}, "self": {"name": "Me Self"},
+                "rosters": {self.TID: {"members": ["Test Person"], "one_on_one": True}}}
+        with patch.dict(os.environ, {"WHOSAID_TEAMS_CACHE": ""}), \
+                patch.object(teams_cache, "_leveldb", return_value=self.root), \
+                patch.object(teams_cache, "load", return_value=data), \
+                patch.object(teams_cache, "name_chats", return_value={self.TID: "Test Person"}), \
+                patch.object(teams_cache, "messages", return_value={"messages": msgs}):
+            return fn()
+
+    def test_control_the_same_text_typed_is_the_draft(self):
+        did = self.staged()
+        r = self.live([(True, self.LABEL, False)], lambda: drafts.sent_check(self.ws))
+        self.assertEqual([x["id"] for x in r["sent"]], [did], r)
+
+    def test_a_file_never_marks_a_draft_sent(self):
+        did = self.staged()
+        r = self.live([(True, self.LABEL, True)], lambda: drafts.sent_check(self.ws))
+        self.assertEqual((r["sent"], r["probably_sent"]), ([], []), r)
+        self.assertEqual(drafts.load(did)["status"], "staged")
+
+    def test_a_file_never_matches_in_the_guard_the_context_or_the_text_lookups(self):
+        did = self.staged()
+        m = drafts.load(did)
+
+        def look():
+            return (drafts._stage_sent_guard(self.ws, m, True), drafts.chat_context(self.ws, m)["already_sent"],
+                    drafts.sent_text(self.ws, m), drafts.find_sent(self.ws, m)[0],
+                    drafts.audit(self.ws, did)["drafts"][0].get("message"))
+        self.assertEqual(self.live([(True, self.LABEL, True)], look), (None,) * 5)
+        self.assertTrue(all(self.live([(True, self.LABEL, False)], look)), "control: typed text matches in each")
+
+    def test_a_file_before_the_text_does_not_hide_a_rewritten_send(self):
+        self.staged("Hi, can you add the two DNS records for the staging hosts today?")
+        rows = [(True, self.LABEL, True), (True, "hey, could you put both DNS records in for staging today", False)]
+        r = self.live(rows, lambda: drafts.sent_check(self.ws))
+        self.assertEqual([x["mid"] for x in r["probably_sent"]], ["f1"], r)
+
+    def test_a_file_counts_as_a_new_message(self):
+        did = self.staged("Hi, can you add the two DNS records?", hours=60)
+        m = drafts.load(did)
+        self.assertIsNotNone(self.live([], lambda: drafts.stale_staged(m, self.ws, 48)))
+        self.assertIsNone(self.live([(True, self.LABEL, True)], lambda: drafts.stale_staged(m, self.ws, 48)))
+        self.assertIs(self.live([], lambda: drafts.replied_since_staged(m, self.ws)), False)
+        self.assertIs(self.live([(False, self.LABEL, True)], lambda: drafts.replied_since_staged(m, self.ws)), True)
+        ctx = self.live([(True, "hello", False), (False, self.LABEL, True)], lambda: drafts.chat_context(self.ws, m))
+        self.assertTrue(ctx["reply_since_ours"])
+        self.assertEqual(ctx["recent"][-1]["text"], self.LABEL)
+
+    def test_an_edit_down_to_only_a_file_carries_the_flag(self):
+        now = datetime.now()
+        folder = self.ws / now.strftime("%Y-%m-%d-%H%M")
+        folder.mkdir()
+        (folder / "teams.diarization.json").write_text(json.dumps({
+            "base": "teams", "source": {"kind": "teams-chat", "chat_name": "Test Person"}, "names": {},
+            "roles": {"Me_Self": "self"}, "segments": [{"start": 0, "end": 0, "speaker": "Me_Self", "mid": "m0",
+                                                       "epoch_ms": int(now.timestamp() * 1000), "text": "words"}]}))
+        row = {"epoch_ms": 0, "at": "", "speaker": "Me_Self", "self": True, "text": self.LABEL, "mid": "m0",
+               "folder": "(teams cache)", "edited_ms": 5}
+        for flag in ({"file_only": True}, {}):
+            with patch.object(drafts, "_live_chat_messages", return_value=[{**row, **flag}]):
+                got = drafts.chat_messages(self.ws, "Test Person")
+            self.assertEqual([bool(x.get("file_only")) for x in got], [bool(flag)])
+
+    def test_a_file_is_never_a_recap(self):
+        name = "[file: my takeaways - 1. add the dns records 2. move the job over.pdf]"
+        did = self.staged("Hi, can you add the two DNS records?")
+        m = drafts.load(did)
+        text = "My takeaways:\n1. add the dns records\n2. move the nightly job over"
+        self.assertIsNotNone(self.live([(False, text, False)], lambda: drafts.find_recap(self.ws, m)), "control")
+        with patch.object(drafts, "recap_points", return_value=["a b", "c d"]):
+            self.assertIsNone(self.live([(False, name, True)], lambda: drafts.find_recap(self.ws, m)))
+
+
 class AuditTest(DraftsBase):
     """#232: `drafts audit` searches every chat for a send that was edited or went to another chat, with
     one verdict per draft and its evidence; it never closes a draft. stage refuses a new-chat draft whose

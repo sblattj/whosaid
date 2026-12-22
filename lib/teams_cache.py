@@ -38,7 +38,7 @@ and [teams.chat_names] "<chat id>" = "Name" in whosaid.toml overrides both.
 
 Inline images stay "[image]" in the text; `live --json` adds attachments per message
 (source_id, url, alt, and a local copy's path/mime/size when the app's service worker
-CacheStorage holds the image; see ImageResolver).
+CacheStorage or, on the Mac, its HTTP disk cache holds the image; see ImageResolver).
 
 Decoding uses the vendored MIT ccl_chromium_reader (lib/vendor/README.md). Stdlib only.
 """
@@ -56,6 +56,7 @@ import struct
 import sys
 import tempfile
 import time
+import unicodedata
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
@@ -68,6 +69,9 @@ ORIGIN = "https_teams.microsoft.com_0.indexeddb"  # the desktop app's origin, an
 ORIGINS = (ORIGIN, "https_teams.cloud.microsoft_0.indexeddb")  # Teams web now runs at teams.cloud.microsoft
 DEFAULT_CACHE = (Path.home() / "Library/Containers/com.microsoft.teams2/Data/Library/Application Support"
                  / "Microsoft/MSTeams/EBWebView/WV2Profile_tfw/IndexedDB")
+# The new Mac app's HTTP disk cache: chat pictures its service worker never stored are often here
+HTTP_IMAGE_CACHE = (Path.home() / "Library/Containers/com.microsoft.teams2/Data/Library/Caches/Microsoft/MSTeams"
+                    / "EBWebView/WV2Profile_tfw/Cache/Cache_Data")
 SCRAPER = "teams-local-cache@1"
 CACHE_VERSION = 2  # 2: messages carry edited_ms (#209)
 TEXT_TYPES = frozenset({"RichText/Html", "Text", "RichText", "RichText/Media_Card"})
@@ -433,6 +437,46 @@ def html_to_text(content: str, message_type: str = "RichText/Html") -> str:
     return _parse_html(content, message_type)[0]
 
 
+FILE_NAME_MAX = 120
+
+
+def clean_file_name(name: str) -> str:
+    """A file name safe to print and to put in a "[file: name]" label: it is whatever its sender typed. One line,
+    no control or invisible direction characters, round brackets for square ones, the middle cut when too long."""
+    s = " ".join(name.split())
+    s = "".join(c for c in s if unicodedata.category(c) not in ("Cc", "Cf", "Cs", "Co", "Cn"))
+    s = " ".join(s.replace("[", "(").replace("]", ")").split())
+    if len(s) > FILE_NAME_MAX:
+        s = s[:FILE_NAME_MAX - 13] + "\u2026" + s[-12:]
+    return s or "unnamed file"
+
+
+def file_refs(props: dict) -> list[dict]:
+    """The files attached to one message (properties.files, a JSON string or a list), in order:
+    {name (cleaned), type (the extension, lower case, or None), preview (an image ref, or None)}. Never a link to
+    the file."""
+    files = props.get("files")
+    if isinstance(files, str):
+        try:
+            files = json.loads(files)
+        except (ValueError, RecursionError):
+            return []
+    out = []
+    for f in files if isinstance(files, list) else []:
+        if not isinstance(f, dict):
+            continue
+        name = str(_first(f.get("fileName"), f.get("title")) or "").strip()
+        if not name:
+            continue
+        ext = f.get("fileType") or f.get("type")
+        ext = ext.lower().lstrip(".") if isinstance(ext, str) else ""
+        shot = f.get("filePreview")
+        url = shot.get("previewUrl") if isinstance(shot, dict) else None
+        out.append({"name": clean_file_name(name), "type": ext if re.fullmatch(r"[a-z0-9_+-]{1,12}", ext) else None,
+                    "preview": image_ref({"src": url, "alt": None}) if isinstance(url, str) and url else None})
+    return out
+
+
 def html_images(content: str, message_type: str = "RichText/Html") -> list[dict]:
     """The inline image refs of one message body, in order ([] when it has none)."""
     return _parse_html(content, message_type)[1]
@@ -473,7 +517,10 @@ def decode(raw: dict, channels: bool = False, notes: bool = False) -> dict:
     notes keeps the self-chat (48:notes), which is skipped otherwise.
     messages: {chat_id, author, author_mri, self, epoch_ms, server_ms (server arrival, else the id), message_id,
               text, edited, edited_ms,
-              images (inline image refs {source_id, url, alt}, only when the message has some)}
+              images (inline image refs {source_id, url, alt}, only when the message has some),
+              files (attached files {name, type, preview}, only when the message has some),
+              file_only (True, only on a message that is nothing but files: its text is our "[file: name]" label,
+              not something the author typed)}
     chats:    {id: {id, kind, topic, members: [names], name (left-rail guess), last_ms}}
     """
     kinds = CHAT_KINDS | (CHANNEL_KINDS if channels else frozenset())
@@ -531,6 +578,10 @@ def decode(raw: dict, channels: bool = False, notes: bool = False) -> dict:
         if m.get("deletionInfo") or props.get("deletetime") or props.get("deletedTime"):
             continue
         text, images = _parse_html(m.get("content") or "", m.get("messageType") or "")
+        files = file_refs(props)
+        file_only = not text and bool(files)
+        if file_only:
+            text = " ".join(f"[file: {f['name']}]" for f in files)
         if not text:
             continue
         try:
@@ -546,7 +597,8 @@ def decode(raw: dict, channels: bool = False, notes: bool = False) -> dict:
         out.append({"chat_id": cid, "author": author, "author_mri": creator, "self": bool(creator) and creator == self_mri,
                     "epoch_ms": ms, "server_ms": server_ms, "message_id": mid, "text": text,
                     "edited": bool(props.get("edittime") or props.get("editedTime")),
-                    "edited_ms": _edit_ms(props), **({"images": images} if images else {})})
+                    "edited_ms": _edit_ms(props), **({"images": images} if images else {}),
+                    **({"files": files} if files else {}), **({"file_only": True} if file_only else {})})
         c = chats.setdefault(cid, {"id": cid, "kind": kind or "Chat",
                                    "topic": ((conv.get("threadProperties") or {}).get("topic") or "").strip(),
                                    "members": set(), "last_ms": 0})
@@ -658,7 +710,7 @@ def load(path=None, channels: bool = False, use_cache: bool = True, notes: bool 
     d = cache_dir(path)
     if not _leveldb(d).is_dir():
         raise CacheError(f"{_missing(d)} (set WHOSAID_TEAMS_CACHE)")
-    fp = fingerprint(d) + (":channels" if channels else "") + (":notes" if notes else "") + ":rosters1:account1:images1:server1:named1"  # bump when decode()'s output grows
+    fp = fingerprint(d) + (":channels" if channels else "") + (":notes" if notes else "") + ":rosters1:account1:images1:files1:server1:named1"  # bump when decode()'s output grows
     cf = _cache_file()
     if use_cache:
         try:
@@ -695,7 +747,8 @@ def load(path=None, channels: bool = False, use_cache: bool = True, notes: bool 
 # Cache entry file (<hash>_0) per request: a 24-byte header (magic, version, key length,
 # key hash), the request URL as the key, then the response body (stream 1) up to an EOF
 # record. An inline image the app has shown may sit there under its AMS URL
-# (.../objects/<id>/views/imgo). We read those files and copy the body out; Teams' own
+# (.../objects/<id>/views/imgo). The new Mac app's HTTP disk cache holds the same kind of
+# files, more of them (HttpImageIndex). We read those files and copy the body out; Teams' own
 # files are never written, and nothing is fetched from the network.
 
 _SC_MAGIC = 0xFCFB6D1BA7725C30
@@ -722,6 +775,14 @@ def image_cache_storage(path=None) -> Path:
     if env:
         return Path(os.path.expanduser(env))
     return cache_dir(path).parent / "Service Worker" / "CacheStorage"
+
+
+def http_image_cache(path=None) -> Path | None:
+    """The app's HTTP disk cache, the second place to look for a picture. None when WHOSAID_TEAMS_IMAGE_CACHE names
+    the one place to look, or when the messages come from another store than the Mac app's own."""
+    if os.environ.get("WHOSAID_TEAMS_IMAGE_CACHE") or str(cache_dir(path)) != str(DEFAULT_CACHE):
+        return None
+    return HTTP_IMAGE_CACHE
 
 
 def images_out_dir() -> Path:
@@ -878,12 +939,106 @@ class TeamsFetcher:
             self.cdp = None
 
 
-class ImageResolver:
-    """Finds an inline image in the app's cache and copies it out, read-only toward Teams. With a
-    fetcher, an image the cache lacks is fetched through the running app instead."""
+HTTP_SCAN_SECONDS = 5  # reading new entry headers in the HTTP disk cache, per run
+_INDEX_VERSION = 1
 
-    def __init__(self, storage: Path | None, out: Path, fetcher: TeamsFetcher | None = None):
-        self.storage, self.out, self.fetcher = storage, out, fetcher
+
+def _view_rank(url: str) -> int:
+    """The full-size view first, then the original, then whatever was cached."""
+    return 0 if "imgpsh_fullsize" in url else 1 if url.endswith("/imgo") else 2
+
+
+class HttpImageIndex:
+    """Which entry files of the app's HTTP disk cache hold which AMS object, read-only toward Teams.
+
+    The folder holds thousands of entries named by a hash of their key, so an entry's header is read once and
+    remembered (object ids and entry names only) in ~/.cache/whosaid/teams-image-index.json. While the folder's
+    mtime stands, a hit or a miss needs no listing; after a change only names not seen before are read. One run
+    spends at most HTTP_SCAN_SECONDS on it, keeps what it learned, and the next run goes on from there."""
+
+    def __init__(self, folder: Path, index: Path):
+        self.folder, self.index = folder, index
+        self._objects: dict[str, list] | None = None
+
+    def _load(self) -> tuple[set[str], dict[str, list], int | None]:
+        try:
+            d = json.loads(self.index.read_text())
+            if d["version"] == _INDEX_VERSION and d["folder"] == str(self.folder):
+                objects = {str(k): [[int(r), str(n)] for r, n in v] for k, v in d["objects"].items()}
+                return set(d["seen"]), objects, d["mtime_ns"]
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            pass
+        return set(), {}, None
+
+    def _save(self, seen: set[str], objects: dict[str, list], mtime_ns: int | None) -> None:
+        tmp = None
+        try:
+            self.index.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=self.index.parent, prefix=".img-index-")  # mode 0600
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump({"version": _INDEX_VERSION, "folder": str(self.folder), "mtime_ns": mtime_ns,
+                           "seen": sorted(seen), "objects": objects}, fh)
+            os.replace(tmp, self.index)
+        except OSError:
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+
+    def _scan(self) -> dict[str, list]:
+        seen, objects, known_mtime = self._load()
+        deadline = time.monotonic() + HTTP_SCAN_SECONDS
+        listed: set[str] = set()
+        done = False  # every entry listed and read
+        try:
+            mtime = os.stat(self.folder).st_mtime_ns  # before the listing: a later change shows next time
+            if mtime == known_mtime:
+                return objects
+            with os.scandir(self.folder) as entries:
+                unread = False
+                for e in entries:
+                    if time.monotonic() > deadline:
+                        break
+                    if not e.name.endswith("_0"):
+                        continue
+                    listed.add(e.name)
+                    if e.name in seen:
+                        continue
+                    key = _cache_key(Path(e.path)) if e.is_file(follow_symlinks=False) else None
+                    if key is None:  # torn, or still being written: tried again next run
+                        unread = True
+                        continue
+                    seen.add(e.name)
+                    url = key.rsplit(" ", 1)[-1].split("?", 1)[0]  # the page's origin comes first
+                    m = _OBJECT_ID_RE.search(url)
+                    if m:
+                        objects.setdefault(m.group(1), []).append([_view_rank(url), e.name])
+                else:
+                    done = True
+        except OSError:  # no folder, or no permission to read it
+            return objects
+        if done:  # forget entries the app dropped
+            seen &= listed
+            objects = {k: kept for k, v in objects.items() if (kept := [x for x in v if x[1] in listed])}
+        self._save(seen, objects, mtime if done and not unread else None)
+        return objects
+
+    def files(self, source_id: str) -> list[Path]:
+        """The entry files of one object, best view first ([] when there is none)."""
+        if self._objects is None:
+            self._objects = self._scan()
+        return [self.folder / n for _, n in sorted(self._objects.get(source_id) or [])]
+
+
+class ImageResolver:
+    """Finds an inline image in the app's cache and copies it out, read-only toward Teams: the service worker's
+    CacheStorage first, then (http, for an image with an AMS object id) the HTTP disk cache. With a
+    fetcher, an image both lack is fetched through the running app instead."""
+
+    def __init__(self, storage: Path | None, out: Path, fetcher: TeamsFetcher | None = None,
+                 http: HttpImageIndex | None = None):
+        self.storage, self.out, self.fetcher, self.http = storage, out, fetcher, http
         self._keys: list[tuple[str, Path]] | None = None
 
     def keys(self) -> list[tuple[str, Path]]:
@@ -902,8 +1057,7 @@ class ImageResolver:
         for k, f in self.keys():
             if (sid and (f"/objects/{sid}/" in k or f"/hostedContents/{sid}/" in k)) or (url and k == url.split("?", 1)[0]):
                 hits.append((k, f))
-        # the full-size view first, then the original, then whatever was cached
-        hits.sort(key=lambda h: (0 if "imgpsh_fullsize" in h[0] else 1 if h[0].endswith("/imgo") else 2, h[0]))
+        hits.sort(key=lambda h: (_view_rank(h[0]), h[0]))
         return hits[0][1] if hits else None
 
     def store(self, blob: bytes) -> tuple[Path, str] | None:
@@ -926,7 +1080,8 @@ class ImageResolver:
             return None
         return dest, mime
 
-    def resolve(self, ref: dict) -> dict:
+    def resolve(self, ref: dict, fetch: bool = True) -> dict:
+        """The attachments entry of one ref. fetch=False: from disk only, even with a fetcher."""
         entry = {"kind": "image", "path": None, "mime": None, "size": None,
                  "source_id": ref.get("source_id"), "url": ref.get("url"), "alt": ref.get("alt")}
         if not (ref.get("source_id") or ref.get("url")):
@@ -934,7 +1089,13 @@ class ImageResolver:
         f = self.find(ref)
         blob = _cache_body(f) if f else None
         got = self.store(blob) if blob else None
-        if got is None and self.fetcher is not None and fetchable(ref.get("url")):
+        if got is None and self.http is not None and ref.get("source_id") and not _HOSTED_ID_RE.search(ref.get("url") or ""):
+            for f in self.http.files(ref["source_id"]):
+                blob = _cache_body(f)
+                got = self.store(blob) if blob else None
+                if got is not None:
+                    break
+        if got is None and fetch and self.fetcher is not None and fetchable(ref.get("url")):
             blob = self.fetcher.fetch(ref["url"])
             got = self.store(blob) if blob else None
         if got is None:
@@ -947,6 +1108,14 @@ class ImageResolver:
 def attachments(refs: list[dict], resolver: ImageResolver) -> list[dict]:
     """INBOX's attachments field for one message's image refs, in message order."""
     return [resolver.resolve(r) for r in refs]
+
+
+def file_attachments(files: list[dict], resolver: ImageResolver) -> list[dict]:
+    """One entry per attached file. The file itself is not in the app's cache, so path, mime and size stay None;
+    preview is the picture the app shows for it (an image entry, like an inline image's), or None. It is only looked
+    up on disk: --fetch-images is for pictures in the text, never for anything of an attached file."""
+    return [{"kind": "file", "name": f["name"], "type": f["type"], "path": None, "mime": None, "size": None,
+             "preview": resolver.resolve(f["preview"], fetch=False) if f.get("preview") else None} for f in files]
 
 
 # ---- naming chats against a workspace --------------------------------------------------
@@ -1139,7 +1308,8 @@ def messages(chat: str | None = None, since_ms: int | None = None, limit: int | 
     """Newest messages, oldest first, optionally of chats whose name matches `chat`.
 
     A message with inline images carries attachments: [{kind, path, mime, size, source_id,
-    url, alt}], one per image in order. With images=True an image the app has cached is
+    url, alt}], one per image in order, then one {kind: 'file', name, type, preview} per attached file
+    (its path is always None; preview is an image entry or None). With images=True an image the app has cached is
     copied to images_out_dir() and path/mime/size describe that file; else they are None.
     fetch_images=True (implies images) also fetches an image the cache lacks through the running
     Teams app's DevTools port (read-only GET, Teams hosts only) and adds images_fetch:
@@ -1151,8 +1321,11 @@ def messages(chat: str | None = None, since_ms: int | None = None, limit: int | 
     if fetch_images and fetcher is None:
         import teams_live_transcript as tlt
         fetcher = TeamsFetcher(port if port is not None else tlt.resolve_port(None))
-    resolver = ImageResolver(image_cache_storage(path) if images or fetch_images else None, images_out_dir(),
-                             fetcher if fetch_images else None)
+    look = images or fetch_images
+    http = http_image_cache(path) if look else None
+    resolver = ImageResolver(image_cache_storage(path) if look else None, images_out_dir(),
+                             fetcher if fetch_images else None,
+                             HttpImageIndex(http, _cache_file().parent / "teams-image-index.json") if http else None)
     for m in data["messages"]:
         if since_ms is not None and m["epoch_ms"] < since_ms:
             continue
@@ -1166,9 +1339,10 @@ def messages(chat: str | None = None, since_ms: int | None = None, limit: int | 
         rows = rows[-int(limit):]
     try:
         for r in rows:  # only the rows returned: copy images out of the app's cache for these alone
-            refs = r.pop("images", None)
-            if refs:
-                r["attachments"] = attachments(refs, resolver)
+            found = attachments(r.pop("images", None) or [], resolver)
+            found += file_attachments(r.pop("files", None) or [], resolver)
+            if found:
+                r["attachments"] = found
     finally:
         if resolver.fetcher is not None:
             resolver.fetcher.close()
@@ -1237,7 +1411,10 @@ def relabel_folders(ws: Path, names: dict[str, str], dry_run: bool = False) -> l
 
 def sync(ws: str | os.PathLike, since_ms: int | None = None, dry_run: bool = False, path=None,
          channels: bool = False, tz: str | None = None) -> dict:
-    """Ingest cache messages the workspace does not have yet (by message id) into chat-day folders."""
+    """Ingest cache messages the workspace does not have yet (by message id) into chat-day folders.
+
+    A message that is only a file is left out: a transcript turn is something a person said, and search,
+    commitments and suggested replies read these folders as such. `live` shows it."""
     import teams_chat
     ws = Path(ws).expanduser()
     if not ws.is_dir():
@@ -1248,7 +1425,7 @@ def sync(ws: str | os.PathLike, since_ms: int | None = None, dry_run: bool = Fal
     have, _, _ = workspace_names(ws)
     edits = workspace_edits(ws)
     # new ids, plus known ones edited since they were ingested (#209): re-ingest replaces the text by id
-    new = [m for m in data["messages"] if (since_ms is None or m["epoch_ms"] >= since_ms)
+    new = [m for m in data["messages"] if not m.get("file_only") and (since_ms is None or m["epoch_ms"] >= since_ms)
            and (m["message_id"] not in have or _edited_since(m, edits.get(m["message_id"])))]
     res = {"ok": True, **_meta(data), "workspace": str(ws), "new_messages": len(new), "folders": [],
            "dry_run": dry_run, "relabeled": relabeled}

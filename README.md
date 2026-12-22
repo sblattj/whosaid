@@ -1178,7 +1178,25 @@ AMS object id (or Graph `hostedContents` id) and `url` its https source (`null` 
 (`EBWebView/WV2Profile_tfw/Service Worker/CacheStorage`, or `WHOSAID_TEAMS_IMAGE_CACHE`) holds the
 image, it is copied read-only to `~/.cache/whosaid/teams-images/<sha256>.<ext>` (mode 600), and
 `path`, `mime` (png, jpeg, gif or webp) and `size` describe that copy. Otherwise all three are
-`null`, and nothing is fetched from the network unless you ask. The key is left out when a message has no images.
+`null`, and nothing is fetched from the network unless you ask. The key is left out when a message has no images or files.
+
+On a Mac, an image with an AMS object id that is not there is also looked up in the new Teams app's HTTP disk cache
+(`~/Library/Containers/com.microsoft.teams2/.../WV2Profile_tfw/Cache/Cache_Data`), read-only. The first look reads the
+header of every entry, 5 seconds at most per run, and remembers which entry holds which image in
+`~/.cache/whosaid/teams-image-index.json` (object ids and entry names only), so later runs are fast. A missing or
+unreadable folder just leaves `path` at `null`. Setting `WHOSAID_TEAMS_IMAGE_CACHE`, or reading another store than the
+Mac app's, turns this second look off.
+
+Each file attached to a message adds one more entry after the images:
+`{"kind": "file", "name", "type", "path": null, "mime": null, "size": null, "preview"}`. `type` is the file's
+extension. The file itself is not in the app's cache, so `path` is always `null` and no link is given. `preview` is an
+image entry like the ones above for the picture Teams shows of it (image files have one), else `null`; it is never
+fetched, also not with `--fetch-images`. The name is cleaned first: one line, no control characters, `(` and `)` for
+square brackets, 120 characters at most.
+
+A message that is only a file has the text `[file: name]` and `"file_only": true`. It counts as a new message for
+`whosaid drafts`, but never as a draft's own text, and `teams sync` leaves it out: a file name is not something the
+person said, so it stays out of search, commitments and suggested replies.
 
 `--fetch-images` (off by default; `fetch_images=true` on the MCP tool) also fetches each image the
 cache lacks through the running Teams app's DevTools port (`whosaid teams launch`; `--port`, else

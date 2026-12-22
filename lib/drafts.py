@@ -572,7 +572,7 @@ def find_recap(ws: Path, m: dict) -> dict | None:
     created = _ms(m.get("created_at")) or int(time.time() * 1000)
     ours = [x["epoch_ms"] for x in msgs if x["self"] and x["epoch_ms"] < created]
     since = max(ours) if ours else -1
-    theirs = [x for x in msgs if not x["self"] and x["epoch_ms"] > since and RECAP_RE.search(x["text"] or "")]
+    theirs = [x for x in msgs if not x["self"] and not x.get("file_only") and x["epoch_ms"] > since and RECAP_RE.search(x["text"] or "")]
     for x in reversed(theirs):
         pts = recap_points(x["text"])
         if len(pts) >= 2:
@@ -1772,6 +1772,11 @@ def same_message(draft_text: str, chat_text: str) -> bool:
     return sum(bl.size for bl in sm.get_matching_blocks() if bl.size >= 4) / len(x) >= 0.9
 
 
+def _is_draft_text(draft_text: str, x: dict) -> bool:
+    """same_message against a chat message, never true for one that is only a file: its text is a label."""
+    return not x.get("file_only") and same_message(draft_text, x["text"])
+
+
 def _self_speakers(sidecar: dict) -> set[str]:
     roles = sidecar.get("roles") or {}
     mine = {s for s, r in roles.items() if r == "self"}
@@ -1844,7 +1849,7 @@ def chat_messages(ws: Path, chat: str, since_ms: int | None = None, days: int = 
         if old is None:
             out.append(x)
         elif x.get("edited_ms") and (x["edited_ms"] > (old.get("edited_ms") or 0)):
-            old.update(text=x["text"], edited_ms=x["edited_ms"])  # edited after the last ingest
+            old.update(text=x["text"], edited_ms=x["edited_ms"], file_only=bool(x.get("file_only")))  # edited after the last ingest
     return sorted(out, key=lambda x: x["epoch_ms"])
 
 
@@ -1867,7 +1872,8 @@ def _live_chat_messages(ws: Path, chat: str, floor_ms: int, thread_id: str | Non
         return []
     return [{"epoch_ms": m["epoch_ms"], "at": m["at"], "speaker": m["author"].replace(" ", "_"),
              "self": m["self"], "text": m["text"], "mid": m["message_id"], "folder": "(teams cache)",
-             "edited_ms": m.get("edited_ms")} for m in sorted(rows, key=lambda m: m["epoch_ms"])]
+             "edited_ms": m.get("edited_ms"), **({"file_only": True} if m.get("file_only") else {})}
+            for m in sorted(rows, key=lambda m: m["epoch_ms"])]
 
 
 def draft_chat_messages(ws: Path, m: dict, since_ms: int | None = None) -> list[dict]:
@@ -1971,7 +1977,7 @@ def chat_context(ws: Path, m: dict, n: int = 5) -> dict:
     msgs = draft_chat_messages(ws, m)
     created = _ms(m.get("created_at")) or 0
     sent = next((x for x in reversed(msgs) if x["self"] and x["epoch_ms"] >= created - 300_000
-                 and same_message(_draft_text(m), x["text"])), None)
+                 and _is_draft_text(_draft_text(m), x)), None)
     ours = next((x for x in reversed(msgs) if x["self"]), None)
     prob = None if sent else probably_sent(ws, m, msgs)
     return {"chat": m["to"], "ingested": len(msgs), "newest_at": msgs[-1]["at"] if msgs else None,
@@ -1991,7 +1997,7 @@ PROBABLY_SENT_MIN_RATIO = 0.2
 
 
 def probably_sent(ws: Path | None, m: dict, msgs: list[dict] | None = None) -> dict | None:
-    """{at, mid, folder, ratio, text}: the first own message in the draft's chat at or after staged_at,
+    """{at, mid, folder, ratio, text}: the first own message (a file alone is not one) in the draft's chat at or after staged_at,
     within PROBABLY_SENT_WINDOW_MS of it, that same_message rejects. None without a workspace, a
     staged_at, or such a message."""
     staged = _ms(m.get("staged_at"))
@@ -1999,7 +2005,7 @@ def probably_sent(ws: Path | None, m: dict, msgs: list[dict] | None = None) -> d
         return None
     if msgs is None:
         msgs = draft_chat_messages(ws, m, since_ms=staged)
-    first = next((x for x in msgs if x["self"] and x["epoch_ms"] >= staged), None)
+    first = next((x for x in msgs if x["self"] and not x.get("file_only") and x["epoch_ms"] >= staged), None)
     if first is None or first["epoch_ms"] > staged + PROBABLY_SENT_WINDOW_MS:
         return None
     text = _draft_text(m)
@@ -2076,7 +2082,7 @@ def sent_check(ws: Path, draft_id: str | None = None, backfill: bool = False, by
         _learn_thread_id(ws, m, res)
         since = (_ms(m.get("staged_at")) or _ms(m.get("created_at")) or 0) - 300_000
         msgs = draft_chat_messages(ws, m, since_ms=since)
-        hit = next((x for x in msgs if x["self"] and same_message(_draft_text(m), x["text"])), None)
+        hit = next((x for x in msgs if x["self"] and _is_draft_text(_draft_text(m), x)), None)
         prob = None if hit else probably_sent(ws, m, msgs)
         if prob:  # reported, never closed: `mark-sent ID` confirms it and stores this message
             res["probably_sent"].append({"id": m["id"], "to": m["to"], **prob,
@@ -2128,7 +2134,7 @@ def _check_edit(ws: Path, m: dict, res: dict, by: str | None = None) -> None:
     flagged = bool(x.get("edited_ms")) and x["edited_ms"] >= staged_ms - 60_000
     def near(a: str) -> float:
         return difflib.SequenceMatcher(None, _plain(a), _plain(x["text"]), autojunk=False).ratio()
-    by_text = (_plain(e["to_text"]) != _plain(e["from_text"]) and same_message(e["to_text"], x["text"])
+    by_text = (_plain(e["to_text"]) != _plain(e["from_text"]) and _is_draft_text(e["to_text"], x)
                and near(e["to_text"]) > near(e["from_text"]))
     if not (flagged or by_text):
         res["edit_not_seen"].append({"id": m["id"], "to": m["to"], "why": "the message still holds the old text "
@@ -2330,7 +2336,7 @@ def all_chat_messages(ws: Path, since_ms: int) -> dict:
         msgs.append({"epoch_ms": ms, "at": datetime.fromtimestamp(ms / 1000, timezone.utc).isoformat()[:19] + "Z",
                      "speaker": (x.get("author") or "").replace(" ", "_"), "self": bool(x.get("self")),
                      "text": x.get("text") or "", "mid": mid, "folder": "(teams cache)", "chat": c["name"],
-                     "chat_id": cid, "chat_key": key})
+                     "chat_id": cid, "chat_key": key, **({"file_only": True} if x.get("file_only") else {})})
     return {"messages": sorted(msgs, key=lambda x: x["epoch_ms"]), "chats": chats, "notes": notes}
 
 
@@ -2439,7 +2445,7 @@ def audit_one(ws: Path, m: dict, pool: dict, tiers: tuple[str, ...] = ("exact", 
     chats = pool["chats"]
     cands, excluded = [], []
     for x in pool["messages"]:
-        if not x["self"] or x["epoch_ms"] < floor:
+        if not x["self"] or x.get("file_only") or x["epoch_ms"] < floor:
             continue
         sc = audit_score(texts, x["text"])
         if not sc or sc["tier"] not in tiers:
@@ -3198,7 +3204,7 @@ def _stage_sent_guard(wsp: Path, m: dict, dry_run: bool) -> dict | None:
         if d["status"] == "staged":  # the chat may hold an earlier revision: the one that was staged
             texts += [revision_text(d, r["n"]) for r in revisions(d)]
         hit = next((x for x in reversed(draft_chat_messages(wsp, d, since_ms=since))
-                    if x["self"] and any(t.strip() and same_message(t, x["text"]) for t in texts)), None)
+                    if x["self"] and any(t.strip() and _is_draft_text(t, x) for t in texts)), None)
         if not hit:
             continue
         if not dry_run:
@@ -3382,7 +3388,8 @@ def posted(thread_id: str, since: str | None = None, body_file: str | os.PathLik
     out["self"] = {"name": (data.get("self") or {}).get("name")}
     out["posts"] = [{"mid": str(m.get("message_id")), "message_id": m.get("message_id"), "mine": True,
                      "epoch_ms": int(m["epoch_ms"]),
-                     "server_ms": m.get("server_ms"), "at": _iso_z(int(m["epoch_ms"])), "text": readback_norm(m.get("text") or "")} for m in rows]
+                     "server_ms": m.get("server_ms"), "at": _iso_z(int(m["epoch_ms"])), "text": readback_norm(m.get("text") or ""),
+                     **({"file_only": True} if m.get("file_only") else {})} for m in rows]
     if body is None:
         return {**out, "exit": 0}
     matched, near = [], []
@@ -3390,6 +3397,9 @@ def posted(thread_id: str, since: str | None = None, body_file: str | os.PathLik
     forms = _body_links(md)
     body = _link_split(body)[0]
     for m, p in zip(rows, out["posts"]):
+        if m.get("file_only"):  # its text is a label, never the body
+            p["matches"] = False
+            continue
         key, links = _link_split(readback_norm(m.get("text") or ""))
         if keys is None:
             p["matches"] = any(key == f and _same_links(links, u) for f, u in forms)
@@ -4115,7 +4125,7 @@ def sent_text(ws: Path | None, m: dict) -> dict | None:
     since = (_ms(m.get("staged_at")) or _ms(m.get("created_at")) or 0) - 300_000
     texts = [revision_text(m, r["n"]) for r in revisions(m)] or [_draft_text(m)]
     for x in reversed(draft_chat_messages(ws, m, since_ms=since)):
-        if x["self"] and any(edit_match(t, x["text"]) for t in texts if t.strip()):
+        if x["self"] and not x.get("file_only") and any(edit_match(t, x["text"]) for t in texts if t.strip()):
             return x
     return None
 

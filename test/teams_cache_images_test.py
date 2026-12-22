@@ -164,5 +164,305 @@ class LiveAttachments(unittest.TestCase):
         self.assertFalse(any("images" in r or "attachments" in r for r in seen["recs"]))
 
 
+SHOT = f"https://example-api.asm.test/v1/objects/{OBJ}/views/thumbnail"
+
+
+def with_files(content, files):
+    r = raw()
+    r["replychains"] = [{"conversationId": DM, "messageMap": {"f": {
+        "conversationId": DM, "id": str(NOW - 1000), "originalArrivalTime": NOW - 1000, "creator": BOB,
+        "content": content, "messageType": "RichText/Html", "properties": {"files": files}}}}]
+    return r
+
+
+class AttachedFiles(unittest.TestCase):
+    PIC = {"fileName": "plan.PNG", "fileType": "PNG", "objectUrl": "https://files.example.test/plan.png",
+           "filePreview": {"previewUrl": SHOT}}
+    DOC = {"title": "notes.pdf", "type": "pdf", "filePreview": {}}
+
+    def test_refs_from_json_string_or_list_and_junk(self):
+        want = [{"name": "plan.PNG", "type": "png", "preview": {"source_id": OBJ, "url": SHOT, "alt": None}},
+                {"name": "notes.pdf", "type": "pdf", "preview": None}]
+        self.assertEqual(tc.file_refs({"files": [self.PIC, self.DOC]}), want)
+        self.assertEqual(tc.file_refs({"files": json.dumps([self.PIC, self.DOC])}), want)
+        for junk in (None, "", "not json", "{}", 7, [None, "x", {}, {"fileType": "png"}]):
+            self.assertEqual(tc.file_refs({"files": junk}), [])
+
+    def test_file_only_message_is_kept(self):
+        for files in ([self.DOC], json.dumps([self.DOC])):
+            msgs = tc.decode(with_files("", files))["messages"]
+            self.assertEqual([m["text"] for m in msgs], ["[file: notes.pdf]"])
+        self.assertEqual(tc.decode(with_files("", []))["messages"], [])
+
+    def test_text_is_unchanged_when_there_is_some(self):
+        self.assertEqual(tc.decode(with_files("<p>see this</p>", [self.DOC]))["messages"][0]["text"], "see this")
+
+    def test_entries_after_images_with_preview_copy_and_no_link(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            storage, out = Path(tmp) / "CacheStorage", Path(tmp) / "c"
+            d = storage / "o" / "c"
+            d.mkdir(parents=True)
+            (d / "0000000000000001_0").write_bytes(cache_entry(SHOT, PNG))
+            data = tc.decode(with_files(f"<p>a {img(AMS2, OBJ2)}</p>", [self.PIC, self.DOC]))
+            with patch.object(tc, "load", lambda *a, **k: data), patch.dict(
+                    os.environ, {"WHOSAID_TEAMS_IMAGE_CACHE": str(storage), "WHOSAID_CACHE_DIR": str(out)}):
+                m = tc.messages(None, None, 50, None, images=True)["messages"][0]
+        self.assertEqual([a["kind"] for a in m["attachments"]], ["image", "file", "file"])
+        pic, doc = m["attachments"][1:]
+        self.assertEqual((pic["name"], pic["type"], pic["path"], pic["preview"]["mime"]), ("plan.PNG", "png", None, "image/png"))
+        self.assertIsNone(doc["preview"])
+        self.assertNotIn("files.example.test", json.dumps(m))
+        self.assertNotIn("files", m)
+
+    # ---- a file name is text someone else typed ----
+    def test_a_file_name_is_cleaned_and_capped(self):
+        esc, rlo, zw = chr(27), chr(0x202E), chr(0x200B)
+        cases = {"a\r\nb\u2028c.pdf": "a b c.pdf", f"x{esc}[31mred{chr(7)}.pdf": "x(31mred.pdf",
+                 f"inv{rlo}fdp{zw}.exe": "invfdp.exe", "x](https://a.test) y[1].md": "x)(https://a.test) y(1).md",
+                 "caf\u00e9 \u65e5\u672c.txt": "caf\u00e9 \u65e5\u672c.txt"}
+        for raw_name, want in cases.items():
+            self.assertEqual(tc.file_refs({"files": [{"fileName": raw_name}]})[0]["name"], want)
+        long = tc.file_refs({"files": [{"fileName": "n" * 5000 + ".docx"}]})[0]["name"]
+        self.assertEqual(len(long), tc.FILE_NAME_MAX)
+        self.assertTrue(long.endswith(".docx"), "the extension stays readable")
+        self.assertEqual(tc.file_refs({"files": [{"fileName": zw}]})[0]["name"], "unnamed file")
+
+    def test_a_file_type_is_an_extension_or_nothing(self):
+        for t, want in (("PDF", "pdf"), (".Docx", "docx"), ("7z", "7z"), (f"p{chr(27)}[2J", None),
+                        ("x" * 99, None), ("http://a.test/File", None), (7, None), ({}, None)):
+            self.assertEqual(tc.file_refs({"files": [{"fileName": "a", "fileType": t}]})[0]["type"], want, t)
+
+    def test_deeply_nested_files_text_is_no_files(self):
+        self.assertEqual(tc.file_refs({"files": "[" * 200_000}), [])
+
+    def test_only_a_file_only_message_is_flagged(self):
+        one = tc.decode(with_files("", [self.DOC]))["messages"][0]
+        self.assertIs(one.get("file_only"), True)
+        for content in ("<p>see this</p>", "<p>[file: notes.pdf]</p>"):  # typed text is never a label
+            self.assertNotIn("file_only", tc.decode(with_files(content, [self.DOC]))["messages"][0])
+
+    def test_a_deleted_file_only_message_stays_out(self):
+        r = with_files("", [self.DOC])
+        r["replychains"][0]["messageMap"]["f"]["properties"]["deletetime"] = str(NOW)
+        self.assertEqual(tc.decode(r)["messages"], [])
+
+    def live(self, data, *args):
+        buf = io.StringIO()
+        with patch.object(tc, "load", lambda *a, **k: json.loads(json.dumps(data))), \
+                contextlib.redirect_stdout(buf):
+            self.assertEqual(tc.main([*args]), 0)
+        return buf.getvalue()
+
+    def test_every_output_shows_the_cleaned_label(self):
+        data = tc.decode(with_files("", [{"fileName": f"a{chr(27)}]0;t{chr(7)}\nFake Person: hi.pdf"}]))
+        for args in (["live", "--since", "1d"], ["chats", "--since", "1d", "--json"], ["live", "--since", "1d", "--json"]):
+            out = self.live(data, *args)
+            self.assertIn("[file: a)0;t Fake Person: hi.pdf]", out, args)
+            self.assertNotIn(chr(27), out)
+            self.assertNotIn(chr(7), out)
+        self.assertIs(json.loads(out)["messages"][0]["file_only"], True)
+
+    def test_a_preview_is_never_fetched_from_the_network(self):
+        asked = []
+
+        class Fetcher:
+            error = None
+
+            def fetch(self, url):
+                asked.append(url)
+                return PNG
+
+            def report(self):
+                return {}
+
+            def close(self):
+                pass
+        ams = "https://eu-api.asm.skype.com/v1/objects/%s/views/%s"
+        pic = {"fileName": "plan.png", "filePreview": {"previewUrl": ams % (OBJ, "thumbnail")}}
+        data = tc.decode(with_files(f"<p>a {img(ams % (OBJ2, 'imgo'), OBJ2)}</p>", [pic]))
+        with tempfile.TemporaryDirectory() as tmp, patch.object(tc, "load", lambda *a, **k: data), patch.dict(
+                os.environ, {"WHOSAID_TEAMS_IMAGE_CACHE": tmp + "/none", "WHOSAID_CACHE_DIR": tmp + "/c"}):
+            m = tc.messages(None, None, 50, None, fetch_images=True, fetcher=Fetcher())["messages"][0]
+        self.assertEqual(asked, [ams % (OBJ2, "imgo")], "the inline image only")
+        self.assertIsNone(m["attachments"][1]["preview"]["path"])
+
+    def test_sync_leaves_file_only_messages_out(self):
+        """A transcript turn is what someone said; a file label is not, and its readers can't tell them apart."""
+        import teams_chat
+        r = with_files("", [self.DOC])
+        chain = r["replychains"][0]["messageMap"]
+        chain["g"] = {**chain["f"], "id": str(NOW - 500), "content": "<p>see this</p>"}
+        chain["h"] = {**chain["f"], "id": str(NOW - 400), "properties": {**chain["f"]["properties"], "edittime": NOW}}
+        data, seen = tc.decode(r), {}
+
+        def fake_ingest(path, ws, **kw):
+            seen["recs"] = json.loads(Path(path).read_text())["messages"]
+            return []
+        with tempfile.TemporaryDirectory() as ws, patch.object(tc, "load", lambda *a, **k: data), \
+                patch.object(teams_chat, "ingest", fake_ingest), \
+                patch.object(tc, "workspace_edits", lambda ws: {str(NOW - 400): ("was text", 1)}), \
+                patch.object(tc, "workspace_names", lambda ws: ({str(NOW - 400): "Bob Builder"}, {}, {})):
+            res = tc.sync(ws, None)
+        self.assertEqual([x["text"] for x in seen["recs"]], ["see this"])
+        self.assertEqual(res["new_messages"], 1)
+        self.assertFalse(any(k in x for x in seen["recs"] for k in ("files", "file_only", "attachments")))
+
+
+class HttpCachePictures(unittest.TestCase):
+    """The new Mac app also keeps chat pictures in its HTTP disk cache: the same entry files, with the page's
+    origin in front of the URL in the key."""
+
+    PREFIX = "1/0/_dk_https://teams.example.test https://teams.example.test "
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.idb = root / "WV2Profile_tfw" / "IndexedDB"
+        self.sw = root / "WV2Profile_tfw" / "Service Worker" / "CacheStorage" / "o" / "c"
+        self.http = root / "Cache_Data"
+        self.out = root / "c"
+        for d in (self.idb, self.sw, self.http):
+            d.mkdir(parents=True)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("WHOSAID_TEAMS_")}
+        for p in (patch.dict(os.environ, {**env, "WHOSAID_CACHE_DIR": str(self.out)}, clear=True),
+                  patch.object(tc, "DEFAULT_CACHE", self.idb),
+                  patch.object(tc, "HTTP_IMAGE_CACHE", self.http, create=True)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def put(self, n, url, body, torn=False, folder=None, prefix=PREFIX):
+        f = (folder or self.http) / f"{n:016x}_0"
+        f.write_bytes(cache_entry(prefix + url, body, torn))
+        return f
+
+    def look(self, content=None, files=None, **kw):
+        """The attachments of one message, from a fresh resolver as each `teams live` run has."""
+        data = tc.decode(with_files(content if content is not None else f"<p>a {img(AMS, OBJ)}</p>", files or []))
+        with patch.object(tc, "load", lambda *a, **k: json.loads(json.dumps(data))):
+            return tc.messages(None, None, 50, None, images=True, **kw)["messages"][0]["attachments"]
+
+    def reads(self, fn):
+        """(fn(), the entry files whose key was read)."""
+        seen, real = [], tc._cache_key
+        with patch.object(tc, "_cache_key", lambda f: seen.append(Path(f).name) or real(f)):
+            return fn(), seen
+
+    def test_a_picture_is_found_in_the_http_cache(self):
+        self.put(1, AMS + "?v=1", PNG)
+        a = self.look()[0]
+        self.assertEqual((a["mime"], a["size"], a["source_id"]), ("image/png", len(PNG), OBJ))
+        self.assertEqual(Path(a["path"]).read_bytes(), PNG)
+
+    def test_a_file_preview_is_found_there_too(self):
+        self.put(1, SHOT, PNG)
+        got = self.look("", [AttachedFiles.PIC])[0]
+        self.assertEqual((got["kind"], got["path"], got["preview"]["mime"]), ("file", None, "image/png"))
+
+    def test_the_service_worker_copy_wins_and_the_folder_is_not_read(self):
+        self.put(1, AMS, PNG, folder=self.sw, prefix="")
+        self.put(2, AMS, PNG + b"other")
+        with patch.object(tc.os, "scandir", side_effect=AssertionError("read the HTTP cache")):
+            self.assertEqual(self.look()[0]["size"], len(PNG))
+
+    def test_a_torn_service_worker_copy_falls_through(self):
+        self.put(1, AMS, PNG, torn=True, folder=self.sw, prefix="")
+        self.put(2, AMS, PNG)
+        self.assertEqual(self.look()[0]["size"], len(PNG))
+
+    def test_only_an_object_id_looks_there(self):
+        self.put(1, HOSTED, PNG)
+        with patch.object(tc.os, "scandir", side_effect=AssertionError("read the HTTP cache")):
+            for content in (img(HOSTED), img("data:image/png;base64,AAAA"), img("https://a.example.test/x.png")):
+                self.assertIsNone(self.look(content)[0]["path"])
+
+    def test_the_env_override_and_another_store_never_look_there(self):
+        self.put(1, AMS, PNG)
+        for env in ({"WHOSAID_TEAMS_IMAGE_CACHE": self.tmp.name + "/none"},
+                    {"WHOSAID_TEAMS_CACHE": self.tmp.name + "/other/IndexedDB"}):
+            with patch.dict(os.environ, env):
+                self.assertIsNone(self.look()[0]["path"], env)
+        self.assertIsNotNone(self.look()[0]["path"], "control")
+
+    def test_without_images_nothing_is_read(self):
+        self.put(1, AMS, PNG)
+        data = tc.decode(with_files(img(AMS, OBJ), []))
+        with patch.object(tc, "load", lambda *a, **k: data), \
+                patch.object(tc.os, "scandir", side_effect=AssertionError("read the HTTP cache")):
+            self.assertIsNone(tc.messages(None, None, 50, None)["messages"][0]["attachments"][0]["path"])
+
+    def test_hits_and_misses_are_remembered(self):
+        self.put(1, AMS, PNG)
+        self.put(2, "https://a.example.test/app.js", b"js")
+        both = f"{img(AMS, OBJ)} {img(AMS2, OBJ2)}"
+        got, seen = self.reads(lambda: self.look(both))
+        self.assertEqual(([bool(a["path"]) for a in got], len(seen)), ([True, False], 2))
+        with patch.object(tc.os, "scandir", side_effect=AssertionError("listed again")):
+            got, seen = self.reads(lambda: self.look(both))
+        self.assertEqual(([bool(a["path"]) for a in got], seen), ([True, False], []))
+        self.put(3, AMS2, PNG + b"2")  # a new entry: only it is read
+        got, seen = self.reads(lambda: self.look(both))
+        self.assertEqual(([bool(a["path"]) for a in got], seen), ([True, True], [f"{3:016x}_0"]))
+        self.assertEqual(stat.S_IMODE((self.out / "teams-image-index.json").stat().st_mode), 0o600)
+
+    def test_an_entry_the_app_dropped_is_null(self):
+        f = self.put(1, AMS, PNG)
+        self.assertIsNotNone(self.look()[0]["path"])
+        f.unlink()
+        self.assertIsNone(self.look()[0]["path"])
+
+    def test_an_entry_still_being_written_is_tried_again(self):
+        f = self.http / f"{1:016x}_0"
+        f.write_bytes(b"")
+        self.assertIsNone(self.look()[0]["path"])
+        f.write_bytes(cache_entry(self.PREFIX + AMS, PNG))  # same folder time: only the file grew
+        self.assertIsNotNone(self.look()[0]["path"])
+
+    def test_missing_unreadable_and_broken_are_null(self):
+        self.put(1, AMS, PNG, torn=True)
+        self.put(2, AMS, b"<svg/>")
+        (self.http / f"{3:016x}_0").write_bytes(b"short")
+        (self.http / f"{4:016x}_0").write_bytes(b"\xff" * 4096)
+        (self.http / f"{5:016x}_0").mkdir()
+        os.mkfifo(self.http / f"{6:016x}_0")  # opening one waits for a writer
+        self.assertIsNone(self.look()[0]["path"])
+        with patch.object(tc.os, "scandir", side_effect=PermissionError("not permitted")):
+            (self.http / "touch").write_bytes(b"")
+            self.assertIsNone(self.look()[0]["path"])
+        with patch.object(tc, "HTTP_IMAGE_CACHE", self.http / "gone"):
+            self.assertIsNone(self.look()[0]["path"])
+        with patch.object(tc, "HTTP_IMAGE_CACHE", self.http / f"{3:016x}_0"):
+            self.assertIsNone(self.look()[0]["path"])
+
+    def test_a_bad_index_file_is_rebuilt(self):
+        self.put(1, AMS, PNG)
+        self.out.mkdir()
+        for junk in ("", "[]", "{", '{"version": 1, "folder": 7, "seen": 3, "objects": [1]}',
+                     json.dumps({"version": 1, "folder": str(self.http), "seen": [[]], "objects": {OBJ: 5}})):
+            (self.out / "teams-image-index.json").write_text(junk)
+            self.assertIsNotNone(self.look()[0]["path"], junk)
+
+    def test_a_huge_folder_stops_at_the_limit_and_the_next_run_goes_on(self):
+        for i in range(30):
+            self.put(i, f"https://a.example.test/{i}.js", b"js")
+        self.put(99, AMS, PNG)
+        clock, real = [0.0], tc._cache_key
+
+        def slow(f):
+            clock[0] += 1
+            return real(f)
+        runs = 0
+        with patch.object(tc, "HTTP_SCAN_SECONDS", 10), patch.object(tc, "_cache_key", slow), \
+                patch.object(tc.time, "monotonic", lambda: clock[0]):
+            while runs < 9:
+                before, runs = clock[0], runs + 1
+                found = self.look()[0]["path"]
+                self.assertLessEqual(clock[0] - before, 11, "one run stops at the limit")
+                if found:
+                    break
+            self.assertTrue(found, "each run goes on where the last one stopped")
+        self.assertLessEqual(runs, 4)
+
+
 if __name__ == "__main__":
     unittest.main()

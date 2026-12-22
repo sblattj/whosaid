@@ -60,6 +60,16 @@ class PostedTest(PostedBase):
                          "Head > quoted it x _y_ one a b")  # the stager has no quote or _ emphasis (#286)
         self.assertEqual(drafts.body_plain('the <span style="color:red">staging</SPAN> hosts'), "the staging hosts")
 
+    def test_a_file_only_post_is_listed_but_never_the_body(self):
+        data = make_data()
+        data["messages"][0].update(text="[file: plan.pdf]", file_only=True)
+        r = drafts.posted(THREAD, body_text="[file: plan.pdf]", data=data)
+        self.assertEqual((r["exit"], r["match"]["matched"], r["match"]["near"]), (1, [], []), r)
+        self.assertEqual((r["posts"][0]["text"], r["posts"][0]["file_only"], r["posts"][0]["matches"]),
+                         ("[file: plan.pdf]", True, False))
+        del data["messages"][0]["file_only"]
+        self.assertEqual(drafts.posted(THREAD, body_text="[file: plan.pdf]", data=data)["exit"], 0, "control: typed")
+
     def test_own_post_matches_despite_word_joiner_and_nbsp(self):
         r = drafts.posted(THREAD, body_file=self.body, data=make_data())
         self.assertEqual((r["exit"], r["match"]["matched"], r["match"]["count"]), (0, ["%d" % (T0 + 1)], 1), r)
