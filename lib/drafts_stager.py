@@ -3652,6 +3652,8 @@ def check_channel_target(a: argparse.Namespace) -> None:
         return
     try:
         rec = {"channelTarget": json.loads(a.channel_target), "destination": a.chat, "threadId": a.thread_id}
+        if rec["channelTarget"] is None:
+            raise ValueError("channelTarget must be an object")
         a.channel_target = tct.parse(rec)
     except ValueError as exc:
         raise StagerError(f"--channel-target: {exc}", 2)

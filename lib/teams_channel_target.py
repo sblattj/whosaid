@@ -69,8 +69,9 @@ def destination(target: dict) -> str:
 
 
 def parse(rec: dict) -> dict | None:
-    """The channelTarget of a stage file or receipt, checked, or None when it has none. Raises TargetError."""
-    if "channelTarget" not in rec:
+    """The channelTarget of a stage file or receipt, checked, or None when it has none (absent or null). Raises
+    TargetError."""
+    if rec.get("channelTarget") is None:
         return None
     t = rec["channelTarget"]
     if not isinstance(t, dict):

@@ -1575,6 +1575,14 @@ class SnapshotReceipt(SendBase):
         self.assertEqual(self.log(), [])
         self.no_store("ob-7f3a")
 
+    def test_a_null_channel_target_is_a_chat(self):
+        fake = self.fake(tid=SNAP_TID)
+        plain = self.cli("ob-7f3a", self.snapshot(), fake, "--dry-run")
+        self.assertEqual((plain["exit"], plain["result"]), (0, "dry-run"), plain)
+        null = self.cli("ob-7f3a", self.snapshot(channelTarget=None), fake, "--dry-run")
+        self.assertEqual(null, plain)
+        fake.no_input(self)
+
     def test_dry_run_with_the_app_target_stage_file_gave_stays_in_the_app(self):
         # #302: stage-file --app-only reports {"surface": "app", "target": <the app page id>}; the kit passes that
         # id back as `drafts send --tab`. With no explicit port, resolve_port sends a tab the app lists to the app.

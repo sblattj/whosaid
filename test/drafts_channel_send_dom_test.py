@@ -575,6 +575,18 @@ class NotCheckedOnARealPage(ChannelCase):
                 self.assertEqual((p.returncode, json.loads(p.stdout.splitlines()[-1])["reason"]), (1, "structure_unseen"))
                 self.assertEqual(self.f.calls, [])
 
+    def test_the_stager_refuses_a_null_channel_target(self):
+        self.page()
+        body = self.root / "body.md"
+        body.write_text(TEXT)
+        p = subprocess.run([*self.scripts["drafts_stager"].split(), "--chat", "Ann Lee", "--thread-id",
+                            "19:7c0de5a1b2c3d4e5@thread.v2", "--channel-target", "null", "--md", str(body),
+                            "--cdp-port", str(self.f.port)], capture_output=True, text=True, timeout=60,
+                           env={**os.environ, "TEAMS_OUTBOX_LOCK": str(self.root)})
+        self.assertEqual(p.returncode, 2, p.stdout)
+        self.assertIn("--channel-target: channelTarget must be an object", p.stdout + p.stderr)
+        self.assertEqual(self.f.calls, [])
+
     def test_drafts_targets_says_so(self):
         p = subprocess.run([str(ROOT / "whosaid"), "drafts", "targets", "--json"], capture_output=True, text=True,
                            env={**os.environ, "WHOSAID_PYTHON": sys.executable}, timeout=60)
@@ -585,6 +597,7 @@ class NotCheckedOnARealPage(ChannelCase):
         self.page()
         out = self.stage(None, threadId=GENERAL)
         self.assertFalse(out["staged"], out)
+        self.assertIn("a Teams channel, not a chat", out["error"])
         self.assertEqual(self.f.calls, [])
 
 

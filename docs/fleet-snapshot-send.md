@@ -109,12 +109,12 @@ Sending is off unless `WHOSAID_DRAFTS_SEND=1`. `RECEIPT` is the outbox's snapsho
 | `bodyHash` | SHA-256 of `body_file`'s bytes, checked when the receipt is read and again right before the press |
 | `words`, `by`, `decision_id` | the approver's words, name and decision id. `words` must be a plain send: `send`, `send it`, `send now`, `send N`, `send draft N`, `send <id>`, optionally `yes`/`please` before and ` to <destination>` after |
 | `number` | integer; the card's number |
-| `label` | optional; the card's whole label: `number`, then for a later version of the card a letter `b` to `z` and maybe a number (`186`, `186b`, `186z2`), lower case. Any other value is refused. When `words` is `send N`, `N` must be this whole label (case and leading zeros ignored); without a `label`, `N` must equal `number`. An `<id>` that is shaped like another card's label, or starts with one and a space (`187b`, `187 dns`), is refused |
+| `label` | optional; the card's whole label: `number`, then for a later version of the card a letter `b` to `z` and maybe a number (`186`, `186b`, `186z2`), lower case. Any other value is refused. When `words` is `send N`, `N` must be this whole label (case ignored, and leading zeros ignored when it is a plain number); without a `label`, `N` must equal `number`. An `<id>` that is shaped like another card's label, or starts with one and a space (`187b`, `187 dns`), is refused |
 | `approval`, `version` | non-blank |
 | `app` | `teams` |
 | `destination` | the chat name |
 | `threadId` | a real chat id, as above; the Send button must carry it. `null` or absent with `members` or `channelTarget` |
-| `channelTarget` | optional, for a channel post or a reply to one thread (#317): see [A channel](#a-channel) |
+| `channelTarget` | optional, for a channel post or a reply to one thread (#317); `null` or absent for a chat: see [A channel](#a-channel) |
 | `members` | optional, for a chat this send makes (#315): a non-empty list of names, each once. With a real `threadId` it is ignored: an ordinary send into that chat, with the same receipt and echo |
 | `body_file` | absolute path to the approved body |
 | `attachments` | `[{name, hash, path}]`: `name` is a plain file name (the chip name), `hash` the SHA-256 of `path`'s bytes |

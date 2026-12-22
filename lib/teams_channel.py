@@ -189,7 +189,7 @@ def main(argv: list[str] | None = None) -> int:
     k.add_argument("--id", required=True)
     for p in (n, k):
         p.add_argument("--json", action="store_true")
-        p.add_argument("--cache", default=None, help="IndexedDB dir (default: WHOSAID_TEAMS_CACHE or the Teams app's)")
+        p.add_argument("--cache", default=None, help="IndexedDB dir, or one .indexeddb.leveldb store in it (default: WHOSAID_TEAMS_CACHE or the Teams app's)")
         p.add_argument("--origin", default=None, help="store to read: teams.microsoft.com or teams.cloud.microsoft")
     a = ap.parse_args(argv)
     if a.origin:

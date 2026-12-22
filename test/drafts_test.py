@@ -3608,6 +3608,13 @@ class StageFileTest(DraftsBase):
         self.assertEqual(self.calls(), [])
         self.assertFalse(drafts.ddir("ob-3e1d").exists())
 
+    def test_a_null_channel_target_is_a_chat(self):
+        for over in ({}, {"threadId": None, "members": ["Ann Lee", "Bo Park"], "destination": "Ann Lee, Bo Park"}):
+            with self.subTest(list(over)):
+                plain = self.cli(str(self.stage_file(**over)), "--dry-run")
+                self.assertEqual((plain["exit"], plain["result"]), (0, "dry-run"), plain)
+                self.assertEqual(self.cli(str(self.stage_file(**over, channelTarget=None)), "--dry-run"), plain)
+
     def test_stages_under_the_outbox_lock_and_never_writes_the_store(self):
         out = self.cli(str(self.stage_file()), "--replace")
         self.assertEqual((out["exit"], out["staged"]), (0, True), out)
