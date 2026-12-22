@@ -33,7 +33,8 @@ REAL_TEAMS_CACHE = os.environ.get("WHOSAID_TEAMS_CACHE") or str(
 SCRATCH = Path(tempfile.mkdtemp(prefix="whosaid-test-home-"))
 atexit.register(shutil.rmtree, SCRATCH, ignore_errors=True)
 for name in ("WHOSAID_WORKSPACE", "WHOSAID_DRAFTS_STAGER", "WHOSAID_DRAFTS_EDIT_STAGER", "WHOSAID_DRAFTS_SEND",
-             "WHOSAID_TEAMS_CACHE", "WHOSAID_TEAMS_IMAGE_CACHE"):  # this shell's own settings
+             "WHOSAID_DRAFTS_SENDER", "WHOSAID_TEAMS_CACHE", "WHOSAID_TEAMS_IMAGE_CACHE", "WHOSAID_TEAMS_ORIGIN",
+             "WHOSAID_TEAMS_STAGE_DIR", "WHOSAID_SPEAKER_DB", "WHOSAID_CACHE_DIR", "XDG_CACHE_HOME"):  # this shell's own settings
     os.environ.pop(name, None)
 GUARD = {  # a test that clears the environment keeps these
     "HOME": str(SCRATCH),

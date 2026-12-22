@@ -4152,7 +4152,7 @@ class NoRealTeamsTest(DraftsBase):
     def test_every_test_that_loads_the_drafts_code_imports_the_guard_first(self):
         import ast
         import re
-        code = re.compile(r"drafts\w*|teams_cache|compose_dom|mcp_server")
+        code = re.compile(r"drafts\w*|teams_cache|compose_dom|mcp_server|teams_calendar|teams_channel|call_account")
         missing = []
         for f in sorted(Path(__file__).parent.glob("*_test.py")):
             tree = ast.parse(f.read_text())

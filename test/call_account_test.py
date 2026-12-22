@@ -6,6 +6,7 @@ Run: uv run --with numpy python test/call_account_test.py
 """
 from __future__ import annotations
 
+import no_real_teams  # noqa: E402,F401  (first: closes the real Teams and browser ports)
 import json
 import logging
 import os

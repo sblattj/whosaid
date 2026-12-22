@@ -401,7 +401,7 @@ class HttpCachePictures(unittest.TestCase):
         self.out = root / "c"
         for d in (self.idb, self.sw, self.http):
             d.mkdir(parents=True)
-        env = {k: v for k, v in os.environ.items() if not k.startswith("WHOSAID_TEAMS_")}
+        env = {k: v for k, v in os.environ.items() if not k.startswith("WHOSAID_TEAMS_") or k in no_real_teams.GUARD}
         for p in (patch.dict(os.environ, {**env, "WHOSAID_CACHE_DIR": str(self.out)}, clear=True),
                   patch.object(tc, "DEFAULT_CACHE", self.idb),
                   patch.object(tc, "HTTP_IMAGE_CACHE", self.http, create=True)):
