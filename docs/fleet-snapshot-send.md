@@ -245,7 +245,8 @@ What the code does on a page it can use:
    or a Reply to match `kind`, naming the channel. Then the compose-box checks of any draft, and the whole proof
    once more right before it presses the button once.
    Anything missing, doubled or unexpected is a refusal with nothing pressed. A refusal says
-   `retry: true` only when the page shows the channel or thread and the text is not among its loaded messages.
+   `retry: true` only when the page shows the channel or thread and the text is not among its loaded messages,
+   all of them readable.
    Posted by hand already, or not possible to see: `retry: false`, so look in the channel first.
 3. **Result.** Sent means the box emptied and exactly one new message of yours with this text showed up: a new
    post, or a message in that thread. Someone else's message with the same words doesn't count, and if the page

@@ -759,6 +759,7 @@ async def find_chat_page(c: SenderCDP, tid: str, want_tab: str | None, port: int
 
 ALREADY = {"yes": "a message with this text is already there: check the channel",
            "unseen": "it can't be seen here whether the text was already posted: check the channel",
+           "elsewhere": "it can't be seen here whether the text was already posted: check the channel",
            "no": "stage it (whosaid drafts stage-file) and send again"}
 
 
@@ -776,7 +777,8 @@ async def find_channel_page(c: SenderCDP, target: dict, same, want_tab: str | No
                             port: int | None = None) -> tuple[str, str, dict]:
     """#317: the one Teams page proven to show this channelTarget's compose box (teams_channel_target's
     page_problems is empty), and its one Post or Reply button. Never opens a tab, a channel or a thread.
-    When none is, a retry is offered only if a page shows the channel or thread and this text is not in it: posting by
+    When none is, a retry is offered only if a page shows the channel or thread and no page has this text in it or a
+    message of the user's that can't be read: posting by
     hand can close the compose box, and staging again would then post it twice."""
     tabs = (await c.send("Target.getTargets")).get("targetInfos", [])
     pages = [t for t in tabs if t.get("type") == "page" and ds.IS_TEAMS.search(t.get("url", ""))]
@@ -805,7 +807,7 @@ async def find_channel_page(c: SenderCDP, target: dict, same, want_tab: str | No
             pass
     if len(hits) != 1:
         seen = f"{len(hits)} pages" if hits else "; ".join(last) if len(pages) == 1 else "none"
-        state = next(x for x in ("yes", "no", "unseen") if x in found)
+        state = next(x for x in ("yes", "unseen", "no", "elsewhere") if x in found)
         raise SendRefused(f"{tct.destination(target)} is not proven to be open for this draft on exactly one Teams page "
                           f"({seen}); {ALREADY[state]}", retry=state == "no")
     return hits[0]

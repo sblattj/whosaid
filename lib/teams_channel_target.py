@@ -139,6 +139,7 @@ const first=e=>nm((e.innerText||'').trim().split('\\n')[0]);
 const box=e=>e.getBoundingClientRect(), vis=e=>{{const r=box(e);return r.width>0&&r.height>0}};
 const mid=e=>{{const r=box(e);return {{x:r.x+r.width/2,y:r.y+r.height/2}}}};
 const POSTS={json.dumps(POSTS_SEL)}, REPLIES={json.dumps(REPLIES_SEL)}, MSG={json.dumps(MSG_SEL)};
+const has=(n,s)=>n.matches(s)||!!n.querySelector(s);
 const shown=s=>[...document.querySelectorAll(s)].filter(vis);
 const rows=()=>shown({json.dumps(ROW_SEL)}).map(e=>{{
   const m=/^(sc|favorite)-channel-list-item-(.+)$/.exec(e.getAttribute('data-testid')||'');
@@ -150,7 +151,6 @@ const rows=()=>shown({json.dumps(ROW_SEL)}).map(e=>{{
 def js_page(editor_sel: str, send_guard: str) -> str:
     """channel_page: every fact page_problems() needs, from one read of the page."""
     return _COMMON + f"""
-const has=(n,s)=>n.matches(s)||!!n.querySelector(s);
 const column=e=>{{let n=e.parentElement;while(n&&n!==document.documentElement){{
   if(has(n,POSTS)||has(n,REPLIES))return n;n=n.parentElement}}return null}};
 const pane=e=>{{const n=column(e);if(!n)return null;
@@ -198,9 +198,13 @@ JS_PRESS_HIT = (f"const root=ROOT(), e=document.elementFromPoint(A.x,A.y), b=e&&
 # the messages in the pane the target posts to; text is null when the message's own body can't be found, mine is null
 # when the message doesn't say whether it is the user's
 JS_MESSAGES = _COMMON + "const mine=m=>" + MINE + ";" + """
-return shown(A.kind==='channel-reply'?REPLIES:POSTS).flatMap(v=>[...v.querySelectorAll(MSG)]).map(m=>{
+const panes=shown(A.kind==='channel-reply'?REPLIES:POSTS);
+// a message that doesn't carry both its ids (yet) is listed too, as one that can't be read
+const bare=panes.flatMap(v=>[...v.querySelectorAll('[data-tid="channel-pane-message"],[data-mid],[data-reply-chain-id],'+
+  '[data-is-mine]')]).filter(p=>!has(p,MSG)&&!p.closest(MSG));
+return bare.map(()=>({mid:null,chain:null,text:null,mine:null})).concat(panes.flatMap(v=>[...v.querySelectorAll(MSG)]).map(m=>{
   const id=m.getAttribute('data-mid'), b=/^\\d+$/.test(id)?document.getElementById('content-'+id):null;
-  return {mid:id,chain:m.getAttribute('data-reply-chain-id'),text:b&&m.contains(b)?b.innerText:null,mine:mine(m)}})"""
+  return {mid:id,chain:m.getAttribute('data-reply-chain-id'),text:b&&m.contains(b)?b.innerText:null,mine:mine(m)}}))"""
 
 
 def page_problems(facts: object, target: dict) -> list[str]:
@@ -263,23 +267,17 @@ def shows(facts: object, target: dict) -> bool:
 
 
 def already(facts: object, msgs: object, target: dict, same) -> str:
-    """Before a press: is this text already there, posted by hand? "yes", "no", or "unseen" when the page doesn't
-    show the pane, or a message that may be the user's can't be read. Only "no" makes sending again safe to offer."""
-    if not shows(facts, target) or not isinstance(msgs, list):
+    """Before a press: is this text already in the pane, posted by hand? "yes"; "no"; "elsewhere" when the page doesn't
+    show the pane; "unseen" when it holds no message, or one that may be the user's can't be read. Only "no" makes
+    sending again safe to offer, so a message's ids don't matter here: the user's same text anywhere in it is "yes"."""
+    if not shows(facts, target):
+        return "elsewhere"
+    if not isinstance(msgs, list) or not msgs:
         return "unseen"
-    unseen = False
-    for m in msgs:
-        mid, chain, text = m.get("mid"), m.get("chain"), m.get("text")
-        if m.get("mine") is False:
-            continue
-        if isinstance(mid, str) and isinstance(chain, str) and (
-                mid == chain or chain != target["rootId"] if target["kind"] == "channel-reply" else mid != chain):
-            continue  # a thread's root when the target is a reply, a reply when it is a post, or another thread
-        if not isinstance(text, str):
-            unseen = True
-        elif same(text):
-            return "yes"
-    return "unseen" if unseen else "no"
+    texts = [m.get("text") for m in msgs if m.get("mine") is not False]
+    if any(isinstance(t, str) and same(t) for t in texts):
+        return "yes"
+    return "no" if all(isinstance(t, str) and t.strip() for t in texts) else "unseen"
 
 
 def arrived(msgs: object, target: dict, before: set[str], same, mine: tuple = (True,)) -> list[str]:

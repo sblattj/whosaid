@@ -9,6 +9,7 @@ channels (teams_channel_target.PROVEN is empty) and the cases below turn that on
 Run: uv run --quiet --with websockets python test/drafts_channel_send_dom_test.py
 """
 
+import asyncio
 import hashlib
 import json
 import os
@@ -343,11 +344,19 @@ class SendRefusals(ChannelCase):
         gone = ";document.querySelector('#compose').remove()"
         hide = ";Object.defineProperty(document,'visibilityState',{configurable:true,get:()=>'hidden'})"
         blank = ";document.querySelectorAll('[id^=content-]').forEach(e=>e.removeAttribute('id'))"
+        mine = "document.querySelectorAll('[data-mid][data-is-mine=true]').forEach(e=>%s)"
+        empty = ";" + mine % "{e.firstChild.textContent=''}"
+        noids = ";" + mine % "{e.removeAttribute('data-mid');e.firstChild.removeAttribute('id')}"
+        chain = ";" + mine % "e.setAttribute('data-reply-chain-id','')"
         for target in (POST, REPLY):
             for name, js, retry in (
                     ("by hand, then hidden", "fx.byHand()" + hide, False),
                     ("hidden, nothing posted", hide, True),
                     ("by hand, then its text can't be read", "fx.byHand()" + blank + gone, False),
+                    ("by hand, then its text is blank", "fx.byHand()" + empty + gone, False),
+                    ("by hand, its message has no ids yet", "fx.byHand()" + noids + gone, False),
+                    ("by hand, its chain is another", "fx.byHand()" + chain + gone, False),
+                    ("the pane holds no message", ";document.querySelectorAll('[data-mid]').forEach(e=>e.remove())" + gone, False),
                     ("by hand, then another channel", f"fx.byHand();fx.openChannel('{OTHER}')", False),
                     ("another channel, nothing seen", f"fx.openChannel('{OTHER}')", False)):
                 with self.subTest(kind=target["kind"], case=name):
@@ -424,6 +433,31 @@ class Arrived(unittest.TestCase):
         self.assertEqual(self.got(REPLY, (OTHER_POST, ROOT_POST, "hello")), [], "it was there before")
         self.assertEqual(self.got(REPLY, (self.NEW, ROOT_POST, "hello!")), [], "other text")
         self.assertEqual(self.got(REPLY, (self.NEW, ROOT_POST, None), ("", ROOT_POST, "hello"), (None, ROOT_POST, "hello")), [])
+
+    def test_one_page_that_cannot_be_read_rules_out_a_retry(self):
+        def found(*states):
+            left = list(states)
+
+            class Page:
+                async def send(self, method, params=None, session=None):
+                    if method == "Target.getTargets":
+                        return {"targetInfos": [{"type": "page", "url": "https://teams.microsoft.com/v2/",
+                                                 "targetId": str(i)} for i in range(len(states))]}
+                    return {"sessionId": "s"}
+
+            async def already(*_):
+                return left.pop(0)
+
+            async def no_facts(*_):
+                return None
+            with patch.object(dsend, "channel_already", already), patch.object(dsend, "_eval_in", no_facts), \
+                    self.assertRaises(dsend.SendRefused) as e:
+                asyncio.run(dsend.find_channel_page(Page(), POST, None, None))
+            return e.exception.retry
+        self.assertTrue(found("no"))
+        self.assertTrue(found("elsewhere", "no"), "a page on another channel says nothing")
+        for states in (("no", "unseen"), ("unseen", "no"), ("no", "yes"), ("elsewhere",)):
+            self.assertFalse(found(*states), states)
 
     def test_two_copies_are_both_reported(self):
         self.assertEqual(self.got(REPLY, (self.NEW, ROOT_POST, "hello"), (self.NEWER, ROOT_POST, "hello")),
