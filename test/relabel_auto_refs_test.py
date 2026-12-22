@@ -21,6 +21,7 @@ Run:
     uv run --with numpy python test/relabel_auto_refs_test.py
 """
 
+import no_real_teams  # noqa: E402,F401  (first: a scratch HOME, not the real Teams calendar)
 import argparse
 import json
 import os
@@ -62,6 +63,7 @@ def clean_env(speaker_db: Path, **extra) -> dict:
            if not k.startswith("WHOSAID_") and k != "DIARIZE_EMB_NAME"}
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["WHOSAID_SPEAKER_DB"] = str(speaker_db)
+    env["WHOSAID_CALENDAR_ATTENDEES"] = "off"  # never this machine's own calendar
     env.update(extra)
     return env
 

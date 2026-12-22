@@ -25,6 +25,7 @@ Run:
     uv run --with numpy python test/local_labels_test.py
 """
 
+import no_real_teams  # noqa: E402,F401  (first: a scratch HOME, not the real Teams calendar)
 import json
 import os
 import subprocess
@@ -56,6 +57,7 @@ def run_cli(args: list, speaker_db: Path) -> subprocess.CompletedProcess:
            if not k.startswith("WHOSAID_") and k != "DIARIZE_EMB_NAME"}
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["WHOSAID_SPEAKER_DB"] = str(speaker_db)
+    env["WHOSAID_CALENDAR_ATTENDEES"] = "off"  # never this machine's own calendar
     return subprocess.run([sys.executable, str(DIARIZE)] + args,
                           capture_output=True, text=True, env=env)
 

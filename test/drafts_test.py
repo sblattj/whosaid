@@ -4153,6 +4153,8 @@ class NoRealTeamsTest(DraftsBase):
         import ast
         import re
         code = re.compile(r"drafts\w*|teams_cache|compose_dom|mcp_server|teams_calendar|teams_channel|call_account")
+        # these reach the Teams calendar through a subprocess, which their own imports do not show
+        indirect = {"local_labels_test.py", "relabel_auto_refs_test.py"}
         missing = []
         for f in sorted(Path(__file__).parent.glob("*_test.py")):
             tree = ast.parse(f.read_text())
@@ -4162,7 +4164,7 @@ class NoRealTeamsTest(DraftsBase):
                     [n.module or ""] if isinstance(n, ast.ImportFrom) else []
             loads = [n.lineno for n in ast.walk(tree) if any(code.fullmatch(x) for x in names(n))]
             guard = [n.lineno for n in tree.body if "no_real_teams" in names(n)]  # a real import, not text
-            if loads and not (guard and guard[0] < min(loads)):
+            if (loads or f.name in indirect) and not (guard and guard[0] < min(loads, default=10**9)):
                 missing.append(f.name)
         self.assertEqual(missing, [])
 
