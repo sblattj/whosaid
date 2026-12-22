@@ -1607,10 +1607,10 @@ class FileOnlyMessageTest(DraftsBase):
         self.ws = self.root / "ws"
         self.ws.mkdir()
 
-    def staged(self, text=LABEL, hours=0):
+    def staged(self, text=LABEL, hours=0, slug="dns records"):
         """A staged draft whose text reads just like the label, so only the flag can tell them apart."""
         from datetime import timezone
-        did = drafts.new("Test Person", "dns records", [str(self.page)], thread_id=self.TID)["id"]
+        did = drafts.new("Test Person", slug, [str(self.page)], thread_id=self.TID)["id"]
         drafts.write(did, text=text, **GOOD_CLAIMS)
         drafts.verify(did)
         r = drafts.stage([did], ws=self.ws)
@@ -1690,6 +1690,61 @@ class FileOnlyMessageTest(DraftsBase):
             with patch.object(drafts, "_live_chat_messages", return_value=[{**row, **flag}]):
                 got = drafts.chat_messages(self.ws, "Test Person")
             self.assertEqual([bool(x.get("file_only")) for x in got], [bool(flag)])
+
+    # ---- the message was looked up by its id, not by its text ----
+    SENT = "Hi, can you add the two DNS records for the staging hosts today?"
+
+    def sent_as_f0(self, new=None, slug="dns records"):
+        """A draft sent as message f0; NEW: a verified correction of it."""
+        did = self.staged(self.SENT, slug=slug)
+        self.assertEqual(len(self.live([(True, self.SENT, False)], lambda: drafts.sent_check(self.ws))["sent"]), 1)
+        if new:
+            drafts.write(did, text=new, **GOOD_CLAIMS)
+            drafts.verify(did)
+        return did
+
+    def test_closing_by_message_id_never_keeps_the_label_as_the_sent_text(self):
+        for only in (True, False):
+            did = self.staged(self.SENT, slug=f"dns {only}")
+            self.live([(True, self.LABEL, only)], lambda: drafts.close(did, "sent", ws=self.ws, message="f0"))
+            m = drafts.load(did)
+            self.assertEqual((m["status"], m["sent_message"]["mid"]), ("sent", "f0"))
+            self.assertEqual(m.get("sent_text") == self.LABEL, not only, "control: typed text is kept")
+            m["sent_message"]["mid"] = None  # free the id for the control
+            drafts.save(m)
+
+    def test_an_edit_down_to_only_a_file_is_not_the_correction(self):
+        for only in (True, False):
+            did = self.sent_as_f0(slug=f"dns {only}")
+            m = drafts.load(did)
+            new = self.SENT.replace("today", "this week")
+            m["edits"] = [{"n": 1, "mid": "f0", "staged_at": drafts.now(), "from_text": self.SENT, "to_text": new,
+                           "hash": drafts.edit_hash(m)}]
+            before, res = m.get("sent_text"), {"edited": [], "edit_not_seen": []}
+            x = {"mid": "f0", "text": self.LABEL if only else new, "edited_ms": int(datetime.now().timestamp() * 1000),
+                 **({"file_only": True} if only else {})}
+            with patch.object(drafts, "draft_chat_messages", return_value=[x]):
+                drafts._check_edit(self.ws, m, res)
+            self.assertEqual((len(res["edited"]), len(res["edit_not_seen"])), (0, 1) if only else (1, 0), res)
+            if only:
+                self.assertEqual((m.get("sent_text"), m["edits"][0].get("seen_text")), (before, None))
+            m["sent_message"]["mid"] = None
+            drafts.save(m)
+
+    def test_a_correction_is_never_staged_onto_a_message_that_is_only_a_file(self):
+        did = self.sent_as_f0(self.SENT.replace("today", "this week"))
+        fake = {"WHOSAID_DRAFTS_EDIT_STAGER": os.environ["WHOSAID_DRAFTS_STAGER"]}  # never the real one
+        for only in (True, False):
+            with patch.dict(os.environ, fake):
+                r = self.live([(True, self.LABEL if only else self.SENT, only)], lambda: drafts.stage(
+                    [did], ws=self.ws, edit=True, allow_longer=True, dry_run=True))
+            why = " ".join(x["why"] for x in r["failed"])
+            self.assertEqual("only a file" in why, only, r)
+
+    def test_recent_messages_carry_the_flag(self):
+        m = drafts.load(self.staged(self.SENT))
+        ctx = self.live([(False, "hello", False), (False, self.LABEL, True)], lambda: drafts.chat_context(self.ws, m))
+        self.assertEqual([x.get("file_only") for x in ctx["recent"]], [None, True])
 
     def test_a_file_is_never_a_recap(self):
         name = "[file: my takeaways - 1. add the dns records 2. move the job over.pdf]"

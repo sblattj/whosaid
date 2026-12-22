@@ -3904,7 +3904,7 @@ _DESC_TEAMS_LIVE = (
     "(`whosaid teams launch`; a read-only GET from Teams image hosts, nothing typed or sent) and adds "
     "images_fetch: {port, attempted, fetched, failed: [{url, error}], error}. action='chats': conversations with a "
     "message in the window, newest first: {ok, chats: [{chat, chat_id, kind, messages, members, "
-    "last_at, last_from, last_text}]}. With a workspace (argument or WHOSAID_WORKSPACE), chats keep "
+    "last_at, last_from, last_text, last_file_only?}]}. With a workspace (argument or WHOSAID_WORKSPACE), chats keep "
     "the names their ingested folders use. A first read takes a few seconds; repeats while Teams "
     "has written nothing new are instant. Read-only: `whosaid teams sync` (or the watcher with "
     "[teams] live_cache = true) is what writes these into the workspace."

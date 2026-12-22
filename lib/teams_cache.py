@@ -438,17 +438,25 @@ def html_to_text(content: str, message_type: str = "RichText/Html") -> str:
 
 
 FILE_NAME_MAX = 120
+FILE_LABELS = 20  # files named in one label; the rest are counted
+_BLANK_LETTERS = str.maketrans("", "", "\u115f\u1160\u2800\u3164\uffa0")  # letters and symbols that show as nothing
 
 
 def clean_file_name(name: str) -> str:
     """A file name safe to print and to put in a "[file: name]" label: it is whatever its sender typed. One line,
     no control or invisible direction characters, round brackets for square ones, the middle cut when too long."""
-    s = " ".join(name.split())
+    s = " ".join(name.translate(_BLANK_LETTERS).split())
     s = "".join(c for c in s if unicodedata.category(c) not in ("Cc", "Cf", "Cs", "Co", "Cn"))
     s = " ".join(s.replace("[", "(").replace("]", ")").split())
     if len(s) > FILE_NAME_MAX:
         s = s[:FILE_NAME_MAX - 13] + "\u2026" + s[-12:]
     return s or "unnamed file"
+
+
+def file_label(files: list[dict]) -> str:
+    """"[file: name] [file: name]", for a message's files."""
+    more = len(files) - FILE_LABELS
+    return " ".join(f"[file: {f['name']}]" for f in files[:FILE_LABELS]) + (f" and {more} more files" if more > 0 else "")
 
 
 def file_refs(props: dict) -> list[dict]:
@@ -465,15 +473,18 @@ def file_refs(props: dict) -> list[dict]:
     for f in files if isinstance(files, list) else []:
         if not isinstance(f, dict):
             continue
-        name = str(_first(f.get("fileName"), f.get("title")) or "").strip()
-        if not name:
+        links = [f.get("objectUrl"), f.get("fileUrl")]
+        name = next((n for n in (f.get("fileName"), f.get("title")) if isinstance(n, str) and n.strip()), "")
+        if not (name or f.get("fileType") or f.get("type") or any(links)):
             continue
         ext = f.get("fileType") or f.get("type")
         ext = ext.lower().lstrip(".") if isinstance(ext, str) else ""
         shot = f.get("filePreview")
         url = shot.get("previewUrl") if isinstance(shot, dict) else None
+        if not isinstance(url, str) or not re.fullmatch(r"https?://[!-~]+", url) or url in links:
+            url = None  # printed as is, so plain ASCII; and never the file's own link
         out.append({"name": clean_file_name(name), "type": ext if re.fullmatch(r"[a-z0-9_+-]{1,12}", ext) else None,
-                    "preview": image_ref({"src": url, "alt": None}) if isinstance(url, str) and url else None})
+                    "preview": image_ref({"src": url, "alt": None}) if url else None})
     return out
 
 
@@ -581,7 +592,7 @@ def decode(raw: dict, channels: bool = False, notes: bool = False) -> dict:
         files = file_refs(props)
         file_only = not text and bool(files)
         if file_only:
-            text = " ".join(f"[file: {f['name']}]" for f in files)
+            text = file_label(files)
         if not text:
             continue
         try:
@@ -733,7 +744,9 @@ def load(path=None, channels: bool = False, use_cache: bool = True, notes: bool 
         try:
             cf.parent.mkdir(parents=True, exist_ok=True)
             tmp = cf.with_suffix(".tmp")
-            tmp.write_text(json.dumps({"fingerprint": fp, "data": data}, ensure_ascii=False))
+            # errors: a half surrogate from the store has no UTF-8 form, and must not fail the read
+            tmp.write_text(json.dumps({"fingerprint": fp, "data": data}, ensure_ascii=False), encoding="utf-8",
+                           errors="replace")
             os.chmod(tmp, 0o600)
             tmp.replace(cf)
         except OSError:
@@ -941,6 +954,7 @@ class TeamsFetcher:
 
 HTTP_SCAN_SECONDS = 5  # reading new entry headers in the HTTP disk cache, per run
 _INDEX_VERSION = 1
+_ENTRY_RE = re.compile(r"[0-9A-Za-z]+_0")
 
 
 def _view_rank(url: str) -> int:
@@ -953,62 +967,78 @@ class HttpImageIndex:
 
     The folder holds thousands of entries named by a hash of their key, so an entry's header is read once and
     remembered (object ids and entry names only) in ~/.cache/whosaid/teams-image-index.json. While the folder's
-    mtime stands, a hit or a miss needs no listing; after a change only names not seen before are read. One run
+    mtime stands, a hit or a miss needs no listing; after a change only names not seen before are read. An entry
+    that could not be read is kept with its mtime and read again only when that changes. One run
     spends at most HTTP_SCAN_SECONDS on it, keeps what it learned, and the next run goes on from there."""
 
     def __init__(self, folder: Path, index: Path):
         self.folder, self.index = folder, index
         self._objects: dict[str, list] | None = None
 
-    def _load(self) -> tuple[set[str], dict[str, list], int | None]:
+    def _load(self) -> tuple[set[str], dict[str, int], dict[str, list], int | None]:
+        """(names read, unreadable names and their mtime, object id to [view rank, name], the folder's mtime)"""
         try:
             d = json.loads(self.index.read_text())
             if d["version"] == _INDEX_VERSION and d["folder"] == str(self.folder):
                 objects = {str(k): [[int(r), str(n)] for r, n in v] for k, v in d["objects"].items()}
-                return set(d["seen"]), objects, d["mtime_ns"]
-        except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+                if all(_ENTRY_RE.fullmatch(n) for v in objects.values() for _, n in v):
+                    return set(d["seen"]), {str(n): int(t) for n, t in d["bad"].items()}, objects, d["mtime_ns"]
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
             pass
-        return set(), {}, None
+        return set(), {}, {}, None
 
-    def _save(self, seen: set[str], objects: dict[str, list], mtime_ns: int | None) -> None:
+    def _save(self, seen: set[str], bad: dict[str, int], objects: dict[str, list], mtime_ns: int | None) -> None:
         tmp = None
         try:
             self.index.parent.mkdir(parents=True, exist_ok=True)
             fd, tmp = tempfile.mkstemp(dir=self.index.parent, prefix=".img-index-")  # mode 0600
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 json.dump({"version": _INDEX_VERSION, "folder": str(self.folder), "mtime_ns": mtime_ns,
-                           "seen": sorted(seen), "objects": objects}, fh)
+                           "seen": sorted(seen), "bad": bad, "objects": objects}, fh)
             os.replace(tmp, self.index)
-        except OSError:
+        except (OSError, ValueError):
             if tmp:
                 try:
                     os.unlink(tmp)
                 except OSError:
                     pass
 
+    def _bad_unchanged(self, bad: dict[str, int]) -> bool:
+        try:
+            return all(os.lstat(self.folder / n).st_mtime_ns == t for n, t in bad.items())
+        except (OSError, ValueError):
+            return False
+
     def _scan(self) -> dict[str, list]:
-        seen, objects, known_mtime = self._load()
+        seen, bad, objects, known_mtime = self._load()
         deadline = time.monotonic() + HTTP_SCAN_SECONDS
         listed: set[str] = set()
-        done = False  # every entry listed and read
+        done = False  # every entry listed and looked at
         try:
             mtime = os.stat(self.folder).st_mtime_ns  # before the listing: a later change shows next time
-            if mtime == known_mtime:
+            if mtime == known_mtime and self._bad_unchanged(bad):
                 return objects
             with os.scandir(self.folder) as entries:
-                unread = False
                 for e in entries:
                     if time.monotonic() > deadline:
                         break
-                    if not e.name.endswith("_0"):
+                    if not _ENTRY_RE.fullmatch(e.name):
                         continue
                     listed.add(e.name)
                     if e.name in seen:
                         continue
-                    key = _cache_key(Path(e.path)) if e.is_file(follow_symlinks=False) else None
-                    if key is None:  # torn, or still being written: tried again next run
-                        unread = True
+                    try:
+                        at = e.stat(follow_symlinks=False).st_mtime_ns  # before the read
+                        if bad.get(e.name) == at:
+                            continue
+                        key = _cache_key(Path(e.path)) if e.is_file(follow_symlinks=False) else None
+                    except OSError:  # the app dropped it meanwhile
+                        listed.discard(e.name)
                         continue
+                    if key is None:  # torn, or still being written
+                        bad[e.name] = at
+                        continue
+                    bad.pop(e.name, None)
                     seen.add(e.name)
                     url = key.rsplit(" ", 1)[-1].split("?", 1)[0]  # the page's origin comes first
                     m = _OBJECT_ID_RE.search(url)
@@ -1020,8 +1050,9 @@ class HttpImageIndex:
             return objects
         if done:  # forget entries the app dropped
             seen &= listed
+            bad = {n: t for n, t in bad.items() if n in listed}
             objects = {k: kept for k, v in objects.items() if (kept := [x for x in v if x[1] in listed])}
-        self._save(seen, objects, mtime if done and not unread else None)
+        self._save(seen, bad, objects, mtime if done else None)
         return objects
 
     def files(self, source_id: str) -> list[Path]:
@@ -1044,8 +1075,12 @@ class ImageResolver:
     def keys(self) -> list[tuple[str, Path]]:
         if self._keys is None:
             self._keys = []
-            if self.storage is not None and self.storage.is_dir():
-                for f in sorted(self.storage.glob("*/*/*_0")):
+            try:
+                found = sorted(self.storage.glob("*/*/*_0")) if self.storage is not None and self.storage.is_dir() else []
+            except OSError:  # no permission to read it: the same as not there
+                found = []
+            if found:
+                for f in found:
                     k = _cache_key(f)
                     if k:
                         self._keys.append((k.split("?", 1)[0], f))
@@ -1371,6 +1406,7 @@ def chats(since_ms: int | None = None, ws: Path | None = None, path=None, channe
         rows.append({"chat": cname.get(cid, cid), "chat_id": cid, "kind": c.get("kind"), "messages": n,
                      "members": c.get("members", []), "last_at": _iso(lm["epoch_ms"]),
                      "last_from": "you" if lm["self"] else lm["author"], "last_text": lm["text"][:120],
+                     **({"last_file_only": True} if lm.get("file_only") else {}),
                      "_ms": lm["epoch_ms"]})
     rows.sort(key=lambda r: r.pop("_ms"), reverse=True)
     return {"ok": True, **_meta(data), "self": data["self"].get("name"), "count": len(rows), "chats": rows}
@@ -1488,6 +1524,9 @@ def _print_messages(res: dict) -> None:
         who = "you" if m["self"] else m["author"]
         head = f"{local}  [{m['chat']}] {who}" if by_chat else f"{local}  {who}"
         text = m["text"].replace("\n", "\n" + " " * 13)
+        files = [a for a in m.get("attachments") or [] if a["kind"] == "file"]
+        if files and not m.get("file_only"):
+            text += " " + file_label(files)
         print(f"{head}: {text}")
 
 

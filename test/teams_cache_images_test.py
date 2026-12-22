@@ -185,7 +185,7 @@ class AttachedFiles(unittest.TestCase):
                 {"name": "notes.pdf", "type": "pdf", "preview": None}]
         self.assertEqual(tc.file_refs({"files": [self.PIC, self.DOC]}), want)
         self.assertEqual(tc.file_refs({"files": json.dumps([self.PIC, self.DOC])}), want)
-        for junk in (None, "", "not json", "{}", 7, [None, "x", {}, {"fileType": "png"}]):
+        for junk in (None, "", "not json", "{}", 7, [None, "x", {}, {"weight": 3}]):
             self.assertEqual(tc.file_refs({"files": junk}), [])
 
     def test_file_only_message_is_kept(self):
@@ -213,6 +213,52 @@ class AttachedFiles(unittest.TestCase):
         self.assertIsNone(doc["preview"])
         self.assertNotIn("files.example.test", json.dumps(m))
         self.assertNotIn("files", m)
+
+    def test_a_file_without_a_usable_name_still_shows(self):
+        for f in ({"fileType": "png"}, {"fileName": "  ", "type": "png"}, {"fileName": {"a": 1}, "fileType": "png"},
+                  {"fileName": "\u3164\u2800", "fileType": "png"}):
+            self.assertEqual([m["text"] for m in tc.decode(with_files("", [f]))["messages"]], ["[file: unnamed file]"], f)
+
+    def test_a_preview_url_is_an_ascii_web_link_or_nothing(self):
+        def url(u, **more):
+            return tc.file_refs({"files": [{"fileName": "a.pdf", "filePreview": {"previewUrl": u}, **more}]})[0]["preview"]
+        self.assertIsNotNone(url(SHOT), "control")
+        for bad in ("https://x.test/\ud800", "https://x.test/\u202egnp", "https://x.test/\x9b1m", "https://x.test/a b",
+                    "file:///etc/hosts", "data:image/png;base64,AAAA", 7):
+            self.assertIsNone(url(bad), repr(bad))
+        self.assertIsNone(url(SHOT, objectUrl=SHOT), "the link to the file itself is never given")
+
+    def test_odd_text_from_the_store_never_breaks_a_read(self):
+        """A half surrogate can't be written as UTF-8: the read must still work, only uncached."""
+        r = with_files("<p>note</p>", json.dumps([{"fileName": "a.pdf", "filePreview": {"previewUrl": "https://x.test/\ud800"}}]))
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.dict(os.environ, {"WHOSAID_CACHE_DIR": tmp, "WHOSAID_TEAMS_CACHE": tmp}), \
+                patch.object(tc, "_leveldb", return_value=Path(tmp)), patch.object(tc, "read_store", return_value=r), \
+                patch.object(tc, "_fingerprint", return_value="x", create=True):
+            self.assertEqual([m["text"] for m in tc.load(tmp)["messages"]], ["note"])
+            with patch.object(tc, "decode", return_value={"messages": [{"text": "\ud800"}], "chats": {}}):
+                self.assertEqual(tc.load(tmp, use_cache=True, channels=True)["messages"][0]["text"], "\ud800")
+
+    def test_the_label_of_many_files_is_short(self):
+        m = tc.decode(with_files("", [{"fileName": f"{i}.pdf"} for i in range(500)]))["messages"][0]
+        self.assertTrue(m["text"].endswith("[file: 19.pdf] and 480 more files"), m["text"][-60:])
+        self.assertEqual(len(m["files"]), 500)
+
+    def test_plain_live_names_the_files_after_the_text(self):
+        data = tc.decode(with_files("<p>see this</p>", [self.DOC, self.PIC]))
+        only = tc.decode(with_files("", [self.DOC]))
+        for d, want in ((data, "see this [file: notes.pdf] [file: plan.PNG]"), (only, ": [file: notes.pdf]")):
+            buf = io.StringIO()
+            with patch.object(tc, "load", lambda *a, **k: json.loads(json.dumps(d))), contextlib.redirect_stdout(buf):
+                tc.main(["live", "--since", "1d"])
+            self.assertTrue(buf.getvalue().rstrip().endswith(want), buf.getvalue())
+            self.assertEqual(buf.getvalue().count("notes.pdf"), 1)
+
+    def test_a_chat_row_says_its_last_message_is_only_a_file(self):
+        for content, want in (("", True), ("<p>hi</p>", None)):
+            d = tc.decode(with_files(content, [self.DOC]))
+            with patch.object(tc, "load", lambda *a, **k: d):
+                self.assertIs(tc.chats()["chats"][0].get("last_file_only"), want)
 
     # ---- a file name is text someone else typed ----
     def test_a_file_name_is_cleaned_and_capped(self):
@@ -438,9 +484,44 @@ class HttpCachePictures(unittest.TestCase):
         self.put(1, AMS, PNG)
         self.out.mkdir()
         for junk in ("", "[]", "{", '{"version": 1, "folder": 7, "seen": 3, "objects": [1]}',
-                     json.dumps({"version": 1, "folder": str(self.http), "seen": [[]], "objects": {OBJ: 5}})):
+                     json.dumps({"version": 1, "folder": str(self.http), "seen": [[]], "objects": {OBJ: 5}}),
+                     json.dumps({"version": 1, "folder": str(self.http), "seen": [], "bad": {}, "mtime_ns": 1,
+                                 "objects": {OBJ: [[0, "../\0_0"]]}}),
+                     json.dumps({"version": 1, "folder": str(self.http), "seen": [], "bad": {}, "mtime_ns": 1,
+                                 "objects": {OBJ: [[float("inf"), "a_0"]]}})):
             (self.out / "teams-image-index.json").write_text(junk)
             self.assertIsNotNone(self.look()[0]["path"], junk)
+
+    def test_the_best_view_wins(self):
+        self.put(1, AMS.replace("imgo", "small"), PNG + b"small")
+        self.put(2, AMS, PNG + b"original")
+        self.put(3, AMS.replace("imgo", "imgpsh_fullsize_anim"), PNG)
+        self.assertEqual(self.look()[0]["size"], len(PNG))
+
+    def test_the_index_forgets_entries_the_app_dropped(self):
+        f = self.put(1, AMS, PNG)
+        self.look()
+        f.unlink()
+        self.put(2, "https://a.example.test/app.js", b"js")
+        self.look()
+        d = json.loads((self.out / "teams-image-index.json").read_text())
+        self.assertEqual((d["seen"], d["objects"]), ([f"{2:016x}_0"], {}))
+
+    def test_an_unreadable_entry_is_read_once(self):
+        for i in range(5):
+            (self.http / f"{i:016x}_0").write_bytes(b"short")
+        self.put(9, AMS2, PNG)
+        self.assertEqual(len(self.reads(self.look)[1]), 6)
+        with patch.object(tc.os, "scandir", side_effect=AssertionError("listed again")):
+            self.assertEqual(self.reads(self.look)[1], [])
+        self.put(10, AMS, PNG)
+        got, seen = self.reads(self.look)
+        self.assertEqual((bool(got[0]["path"]), seen), (True, [f"{10:016x}_0"]))
+
+    def test_an_unreadable_service_worker_folder_is_null(self):
+        self.put(1, AMS, PNG)
+        with patch.object(tc.Path, "is_dir", side_effect=PermissionError("not permitted")):
+            self.assertIsNotNone(self.look()[0]["path"])
 
     def test_a_huge_folder_stops_at_the_limit_and_the_next_run_goes_on(self):
         for i in range(30):

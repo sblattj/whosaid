@@ -1540,7 +1540,7 @@ def close(draft_id: str, status: str, reason: str | None = None, force: bool = F
             x = {"mid": mid, "at": at, "folder": None}
         _mark_sent(m, x, "by hand")
         m["sent_message"].update({k: x.get(k) for k in ("chat", "chat_id") if x.get(k)})
-        if x.get("text") and _plain_links(x["text"]) != _plain_links(_draft_text(m)):
+        if x.get("text") and not x.get("file_only") and _plain_links(x["text"]) != _plain_links(_draft_text(m)):
             m["sent_text"] = x["text"]  # what went out is the baseline a later edit diffs against
         m["history"][-1].update(reason=reason, message=m["sent_message"])
         out["sent_message"] = m["sent_message"]
@@ -1981,7 +1981,8 @@ def chat_context(ws: Path, m: dict, n: int = 5) -> dict:
     ours = next((x for x in reversed(msgs) if x["self"]), None)
     prob = None if sent else probably_sent(ws, m, msgs)
     return {"chat": m["to"], "ingested": len(msgs), "newest_at": msgs[-1]["at"] if msgs else None,
-            "recent": [{k: x[k] for k in ("at", "speaker", "self")} | {"text": x["text"][:200]} for x in msgs[-n:]],
+            "recent": [{k: x[k] for k in ("at", "speaker", "self")} | {"text": x["text"][:200],
+                        **({"file_only": True} if x.get("file_only") else {})} for x in msgs[-n:]],
             "ours_last_at": ours["at"] if ours else None,
             "reply_since_ours": bool(ours and any(not x["self"] for x in msgs if x["epoch_ms"] > ours["epoch_ms"])),
             "already_sent": {k: sent[k] for k in ("at", "mid", "folder")} if sent else None,
@@ -2129,6 +2130,9 @@ def _check_edit(ws: Path, m: dict, res: dict, by: str | None = None) -> None:
     if x is None:
         res["edit_not_seen"].append({"id": m["id"], "to": m["to"], "why": f"message {e.get('mid')} is not in the "
                                      f"ingested {m['to']} chat"})
+        return
+    if x.get("file_only"):  # edited down to only a file: that is not the correction, and its label isn't typed text
+        res["edit_not_seen"].append({"id": m["id"], "to": m["to"], "why": "the message now holds only a file, no text"})
         return
     # Teams' edit time is the proof; without one, the new text (and not the old) in that message
     flagged = bool(x.get("edited_ms")) and x["edited_ms"] >= staged_ms - 60_000
@@ -4193,6 +4197,9 @@ def _stage_edit(draft_id: str, dry_run: bool, tab: str | None, wsp: Path | None,
         if not hit["self"]:
             raise DraftsError(f"message {hit.get('mid')} in {m['to']} is by {hit.get('speaker')}, not you: "
                               "only your own messages can be edited")
+        if hit.get("file_only"):
+            raise DraftsError(f"message {hit.get('mid')} in {m['to']} is only a file now, with no text to correct; "
+                              "send a new message instead")
         old, where = hit["text"], {k: hit.get(k) for k in ("at", "mid", "folder")}
         others = [x for x in after if not x["self"]]
         if others and not allow_newer:

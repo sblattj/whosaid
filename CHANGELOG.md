@@ -7,11 +7,11 @@ All notable changes to whosaid are documented here. This project adheres to
 ## [Unreleased]
 
 ### Added
-- `whosaid teams live --json` (and `whosaid_teams_live`) list the files attached to a message: one `{"kind": "file", "name", "type", "preview"}` entry each, after the inline images. `preview` is a local copy of the picture Teams shows for the file when the app has it cached. Neither the file nor its preview is ever fetched, also not with `--fetch-images`. (#322)
+- `whosaid teams live --json` (and `whosaid_teams_live`) list the files attached to a message: one `{"kind": "file", "name", "type", "preview"}` entry each, after the inline images. `preview` is a local copy of the picture Teams shows for the file when the app has it cached. Neither the file nor its preview is ever fetched, also not with `--fetch-images`. Plain `teams live` names the files after the text. (#322)
 
 ### Fixed
-- A Teams message that is only an attached file was left out of `teams live`. It now shows as `[file: name]` with `"file_only": true`. The drafts checks count it as a new message in the chat and never take it for a draft's own text. `teams sync` still leaves it out, so a file name is never stored as something a person said. (#322)
-- Chat pictures the new Teams app on the Mac keeps only in its HTTP disk cache are now found, so their `path` is no longer `null`. The first look reads the folder's entry headers (5 seconds at most per run) and remembers them; `WHOSAID_TEAMS_IMAGE_CACHE` still names the one place to look. (#322)
+- A Teams message that is only an attached file was left out of `teams live`. It now shows as `[file: name]` with `"file_only": true`. The drafts checks count it as a new message in the chat and never take it for a draft's own text. `teams sync` still leaves it out, so it is not in workspace search: a file name is never stored as something a person said. (#322)
+- Chat pictures the new Teams app on the Mac keeps only in its HTTP disk cache are now found, so their `path` is no longer `null`. The first look reads the folder's entry headers (5 seconds at most per run) and remembers them; `WHOSAID_TEAMS_IMAGE_CACHE` still names the one place to look. A folder macOS won't let whosaid read now gives `null`, not an error. (#322)
 
 ## [1.78.1] - 2026-12-22
 
