@@ -345,6 +345,7 @@ class Quiet(Hidden):
         out = self.send(f, self.staged())
         self.assertEqual((out["exit"], out["sent"]), (1, False), out)
         self.assertIn("is not the open chat", out["error"])
+        self.assertIs(out["retry"], False, "the draft may have been sent by hand before the chat was left")
         self.steps(out, "quiet")
         f.no_input(self)
         self.back(f)
@@ -360,6 +361,19 @@ class Quiet(Hidden):
                 self.assertEqual(f.sent, 1)
                 self.assertEqual(f.moves, [], "no focus step after the press")
                 self.back(f)
+
+    def test_he_opens_the_tab_while_the_send_is_confirmed(self):
+        f = self.browser(vivaldi=True, sends_ok=False)
+        real = f.press_send
+
+        def press():
+            real()
+            threading.Timer(0.5, lambda: f.__dict__.update(front=AGENT, keyboard=AGENT)).start()
+        f.press_send = press
+        with patch.dict(os.environ, {"WHOSAID_SENDER_CONFIRM": "2"}):
+            out = self.send(f, self.staged())
+        self.assertEqual((out["exit"], f.front), (3, AGENT), out)
+        self.steps(out, "quiet")
 
     def test_emulation_is_off_after_a_refusal(self):
         f = self.browser(text=BOX_TEXT + "x")
@@ -684,6 +698,7 @@ class Front(Hidden):
         f = self.browser(emulation=False)
         f.keyboard, f.pid = None, 222
         f.awake, f.awake_window = "T4", 3  # its focus is not the user's
+        f.pid = 222
         f.on_op["layout"] = lambda fake: self.app.write_text("222")
         out = self.send(f, self.staged())
         self.assertEqual(out["exit"], 0, out)
@@ -739,6 +754,62 @@ class Front(Hidden):
                 out = self.send(f, self.staged(to=tab), decision=tab)
                 self.not_sent(out, f, "front", why)
                 self.assertEqual(f.moves, [])
+
+    def test_a_client_that_leaves_or_comes_while_we_look(self):
+        for case, before, after in (("leaves", {HIS}, set()), ("comes", set(), {HIS})):
+            with self.subTest(case):
+                f = self.browser(emulation=False)
+                f.held = before
+                f.on_op["front_state"] = lambda fake, after=after: setattr(fake, "held", after)
+                out = self.send(f, self.staged(to=case), decision=case)
+                self.not_sent(out, f, "front", "which tab was in front")
+                self.assertEqual(f.moves, [])
+
+    @unittest.skipUnless(MAC, "the front app is read on macOS only")
+    def test_he_goes_to_another_app_meanwhile(self):
+        for was in ("111", "444"):  # the browser, or another app
+            with self.subTest(was=was):
+                self.app.write_text(was)
+                self.input_at.write_text("0")
+                f = self.browser(emulation=False)
+                real = f.act
+
+                def act(msg, me, f=f, real=real):
+                    if msg["method"] == "Target.activateTarget":
+                        self.app.write_text("111")  # the browser takes the front with each switch
+                    return real(msg, me)
+                f.act = act
+
+                def go(fake):
+                    fake.on_op.pop("own_msgs", None)
+                    self.app.write_text("333")
+                    self.input_at.write_text(str(time.time()))
+                f.on_op["own_msgs"] = go
+                out = self.send(f, self.staged(to=was), decision=was)
+                self.not_sent(out, f, "front", "typing")
+                self.steps(out, "front", "front")
+                self.assertEqual((self.app.read_text(), f.front), ("333", HIS))
+
+    @unittest.skipUnless(MAC, "the front app is read on macOS only")
+    def test_the_browser_takes_the_front_late(self):
+        self.app.write_text("444")
+        f = self.browser(emulation=False)
+        real = f.act
+
+        def act(msg, me):
+            if msg["method"] == "Target.activateTarget":
+                threading.Timer(0.2, lambda: self.app.write_text("111")).start()
+            return real(msg, me)
+        f.act, f.slow["layout"] = act, 1
+        p = self.popen(f, self.staged())
+        end = time.monotonic() + 20
+        while not f.moves and time.monotonic() < end:
+            time.sleep(0.005)
+        p.send_signal(signal.SIGTERM)
+        out, err = p.communicate(timeout=20)
+        time.sleep(0.4)
+        self.assertEqual(self.app.read_text(), "444", out + err)
+        f.no_input(self)
 
     def test_he_looks_at_a_tab_an_agent_opened(self):
         f = self.browser(emulation=False)
@@ -802,6 +873,7 @@ class Front(Hidden):
         path.write_text(path.read_text().replace("import re,sys;", "import re,sys,time;time.sleep(2.7);"))
         f = self.browser(emulation=False)
         f.slow["title"] = 9
+        f.pid = 222
         f.on_op["layout"] = lambda fake: self.app.write_text("222")
         out = self.send(f, self.staged())
         self.assertEqual(out["exit"], 1, out)
@@ -837,6 +909,7 @@ class Front(Hidden):
 
     def slow_back(self, f):
         """The browser takes the front app, and each tab switch takes a moment."""
+        f.pid = 222
         f.on_op["layout"] = lambda fake: self.app.write_text("222")
         f.slow["Target.activateTarget"] = 0.3
 
@@ -920,6 +993,7 @@ class Front(Hidden):
     @unittest.skipUnless(MAC, "the front app is read on macOS only")
     def test_his_app_comes_back(self):
         f = self.browser(emulation=False)
+        f.pid = 222
         f.on_op["layout"] = lambda fake: self.app.write_text("222")  # the browser took the front
         out = self.send(f, self.staged())
         self.assertEqual(out["exit"], 0, out)

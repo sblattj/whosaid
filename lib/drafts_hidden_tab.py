@@ -189,6 +189,7 @@ class HiddenTab:
         self.took = self.locked = False
         self.holder: str | None = None  # the tab that had the keyboard, in any window
         self.app: int | None = None
+        self.browser: set[int] = set()  # the browser's own pid
         self.his: list[str] = []  # tabs to put back, the one in the agent tab's window first
         self.ends = self.since = 0.0
         self.aimed_at: float | None = None  # when the send last saw its button in the right chat
@@ -292,6 +293,8 @@ class HiddenTab:
         if not (self.pressed and self.ui and self.step["way"] == "quiet") or self.had_focus:
             return
         try:
+            if await self.visible():
+                return  # the user opened it
             for last in (False, True):
                 if await self._in(self.c, self.session, "has_focus", JS_FOCUS) is not True:
                     return
@@ -364,7 +367,8 @@ class HiddenTab:
             raise StepFailed("front", "could not tell which app was in front, so it could not be put back")
         if self.app is not None:
             procs = (await o.send("SystemInfo.getProcessInfo")).get("processInfo") or []
-            if self.app not in [p.get("id") for p in procs if p.get("type") == "browser"]:
+            self.browser = {p.get("id") for p in procs if p.get("type") == "browser"}
+            if self.app not in self.browser:
                 return  # the keyboard is in another app, whatever a page says
         focused = [r for r in rows if r[3]]
         if (len(focused) != 1 or focused[0][0] in held or len(shown(focused[0][1])) != 1
@@ -448,6 +452,11 @@ class HiddenTab:
         ok = not self.took  # until everything below was seen to be back
         try:
             if self.took:
+                app = self.app
+                if app is not None:
+                    now = await asyncio.to_thread(ds.front_app_pid)
+                    if now is not None and now != app and now not in self.browser:
+                        app = now  # the user went to another app meanwhile: that one stays in front
                 try:
                     for tid in self.his:
                         async with asyncio.timeout(1):
@@ -455,11 +464,19 @@ class HiddenTab:
                     ok = await self._reads_visible(self.his[0])
                 except (Exception, asyncio.CancelledError):  # noqa: BLE001 - reported as put-back, never as a failed
                     ok = False  # send; the app still comes back
-                if self.app is not None:
-                    now = await asyncio.to_thread(ds.front_app_pid)
-                    if now != self.app and not await asyncio.to_thread(ds.restore_front_app, self.app):
-                        ok = await asyncio.to_thread(ds.front_app_pid) == self.app and ok
-                if ok and self.holder:
+                if app is not None:
+                    # the browser may take the front a moment after its tab was switched: look again
+                    end = time.monotonic() + (0 if app in self.browser else 0.3)
+                    while True:
+                        back = await asyncio.to_thread(ds.front_app_pid) == app
+                        if not back:
+                            back = (await asyncio.to_thread(ds.restore_front_app, app)
+                                    or await asyncio.to_thread(ds.front_app_pid) == app)
+                        if time.monotonic() >= end:
+                            break
+                        await ds.nap(0.1)
+                    ok = back and ok
+                if ok and self.holder and app == self.app:
                     ok = await self._has_keyboard(self.holder)
                 if time.monotonic() - self.since > FRONT_SECS:  # back, but later than promised
                     ok = False

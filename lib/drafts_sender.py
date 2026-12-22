@@ -1004,7 +1004,11 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
                 except dht.StepFailed as exc:
                     raise await stayed_hidden(exc) from exc
                 # the page may have been laid out again: the same page, its button read anew
-                target, c.session, btn = await find_page(target)
+                try:
+                    target, c.session, btn = await find_page(target)
+                except SendRefused as exc:
+                    exc.retry = False  # someone is using the tab, and may have sent the draft before leaving the chat
+                    raise
             press_tid = btn["id"] if channel else btn["tid"]  # the Send control's own id: the chat's, or a new chat's 19:preview- id
 
             async def aimed() -> None:
