@@ -6,6 +6,8 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.79.0] - 2026-12-22
+
 ### Added
 - `whosaid teams live --json` (and `whosaid_teams_live`) list the files attached to a message: one `{"kind": "file", "name", "type", "preview"}` entry each, after the inline images. `preview` is a local copy of the picture Teams shows for the file when the app has it cached. Neither the file nor its preview is ever fetched, also not with `--fetch-images`. Plain `teams live` names the files after the text. (#322)
 
