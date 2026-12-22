@@ -23,6 +23,7 @@ All notable changes to whosaid are documented here. This project adheres to
   `skipProofing` classes, an `itemid` and `spellcheck="false"`) instead of refusing `class on pre`. Code block
   text is now compared exactly, line breaks and indents included; any other class or attribute on a `pre`
   refuses (fixes #319).
+- A draft whose mention would post as a doubled name ("Name Name"), or whose `@Name` sits after other text and would be cut out of the sentence, is now refused before staging, by `verify`, `lint`, the gate and `drafts stage-file`. The reason says what to change; the text is never edited. It refuses only what is certain: a first name alone, or a full name with a capitalised word right after it, still passes (#320).
 - `drafts send` refused an outbox card whose label has a letter (`send 186b`). It now reads the whole label from the words and compares it with the approval receipt's whole `label` (#318).
 - When `WHOSAID_TEAMS_CACHE` or `--cache` names one `.indexeddb.leveldb` store, that store is now the one read, not a newer one beside it.
 

@@ -1168,9 +1168,61 @@ def _resolve_at(words: list[str], members: list[str], known) -> tuple[str | None
     return None, "no chat member or known person has that name"
 
 
+def doubled_mentions(md: str, names: list[str]) -> list[str]:
+    """The listed names that no @token stands for but whose full name stays in the text. The stager types every
+    listed mention first and removes only @tokens, so such a post reads "Name Name, ...". Code, links and URLs
+    are not looked at, nor a longer name: a capitalised word right after ("Ann Lee Smith"), or right before and
+    mid sentence ("ask Mary Ann Lee"). A draft is refused only when the doubling is certain, so a first name
+    alone is not looked for, and "Ann Lee Please look" reads as a longer name and passes."""
+    import drafts_stager as ds
+    tokened = {ds.covered_by(words, names) for words in ds.at_literals(md)}
+    left = "`".join(text for _, text in ds._prose_spans(ds.strip_mention_literals(md, names)))
+    left = re.sub(r"!?\[[^\]]*\]\([^)]*\)|\bhttps?://\S+", "`", left)
+    out = []
+    for n in names:
+        if n in tokened or not n.split():
+            continue
+        pat = r"(?<![^\W_])" + r"[ \t]+".join(map(re.escape, n.split())) + r"(?![^\W_]|-\w)"
+        for mt in re.finditer(pat, left, re.I):
+            longer_after = re.match(r"[ \t]+(?!I\b)[A-Z]", left[mt.end():])
+            longer_before = re.search(r"[a-z0-9,][ \t]+(?!I[ \t])[A-Z][\w'-]*[ \t]+$", left[:mt.start()])
+            if not longer_after and not longer_before:
+                out.append(n)
+                break
+    return out
+
+
+def moved_mentions(md: str, names: list[str]) -> list[str]:
+    """The listed names with an @token that has words or markup before it. The stager types mentions first and
+    takes the token out where it stood, so it would be cut out of its sentence or list. What counts as a token
+    is what the stager removes; a URL is not looked at."""
+    import drafts_stager as ds
+    forms = [" ".join(n.split()) for n in names if n.strip()] + [n.split()[0] for n in
+                                                                 ds._first_name_aliases(names).values()]
+    rest = md.lstrip()
+    if forms:  # step over the run of mentions that opens the text
+        lead = re.compile("@(?:" + "|".join(map(re.escape, sorted(forms, key=len, reverse=True))) + r")(?!\w)")
+        while mt := lead.match(rest):
+            rest = rest[mt.end():].lstrip(" \t\r\n,")
+    rest = re.sub(r"(?<=\]\()[^)\s]*|\bhttps?://[^\s)\]]+", "u", rest)
+    if ds.strip_mention_literals(rest, names) == rest:
+        return []
+    return [n for n in names if ds.strip_mention_literals(rest, [n]) != rest]
+
+
+def garbled_mention_errors(md: str, names: list[str]) -> list[str]:
+    """Why staging md with these mentions would garble it, one plain reason each. The text is never changed."""
+    return [f"{n} is a mention and is also in the text as a plain name, so the message would say the name twice "
+            f"(mentions go first): put @{n} at the start, or drop the plain name"
+            for n in doubled_mentions(md, names)] + [
+            f"@{n} comes after other text, and staging types mentions first, so it would be cut out of the "
+            f"sentence: put @{n} at the start" for n in moved_mentions(md, names)]
+
+
 def mention_check(m: dict, ws=None) -> dict:
     """The @Names in draft.md (prose, outside code) that mentions[] doesn't cover. add: the full names they
-    resolve to (verify adds them); pending: (literal, name) for those; errors: the ones nothing resolves."""
+    resolve to (verify adds them); pending: (literal, name) for those; errors: the ones nothing resolves,
+    and the mentions that would garble the text (garbled_mention_errors)."""
     import drafts_stager as ds
     listed = list(m.get("mentions") or [])
     out: dict = {"add": [], "pending": [], "errors": [], "uncovered": []}
@@ -1196,6 +1248,7 @@ def mention_check(m: dict, ws=None) -> dict:
                 f"{lit} is in the text but is not a mention ({why}), so it would paste as plain text: add it with "
                 f"whosaid drafts mentions {m['id']} \"Full Name\" (that sets the whole list, so repeat any already "
                 "there), or put it in `backticks` if it is not a person")
+    out["errors"] += garbled_mention_errors(_draft_text(m), listed + out["add"])
     return out
 
 
@@ -3440,6 +3493,9 @@ def read_stage_file(path: str | os.PathLike) -> dict:
         raise DraftsError("stage file attachments must be a list of absolute paths to existing files")
     if not isinstance(ments, list) or not all(isinstance(x, str) and x.strip() and "\n" not in x for x in ments):
         raise DraftsError("stage file mentions must be a list of single-line names")
+    garbled = garbled_mention_errors(raw.decode("utf-8"), ments)  # this path skips the gate
+    if garbled:
+        raise DraftsError("; ".join(garbled))
     return {"id": rec["id"].strip(), "destination": rec["destination"].strip(),
             "threadId": None if members or channel else rec["threadId"].strip(), "members": members,
             "channelTarget": channel,

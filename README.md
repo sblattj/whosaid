@@ -862,6 +862,11 @@ whosaid drafts html                             # review page of every open draf
   and refuses a draft whose text holds an @Name `mentions[]` lacks (one verified before this check:
   re-verify), and the stager itself exits 2 before touching the browser on any leftover @Name, so an
   @mention never pastes as plain text.
+- **A mention never garbles the text.** Mentions are typed first and each `@Name` is removed from where it
+  stood, so `verify`, `lint`, `stage` and `stage-file` refuse two shapes and say what to change: a listed
+  name that is also in the text as a plain name (it would post twice), and an `@Name` with other words or
+  list markup before it (it would be cut out of its sentence). Put the `@Name` at the start, or drop the
+  plain name. A plain first name alone is not caught. The text is never changed for you.
 - **Every revision kept.** Each text change is saved under `revisions/` with who wrote it.
   `show <id> --rev N` prints one, `diff <id> [--from N --to M]` compares two.
 - **Reads the chat first.** With a workspace of ingested chats (`whosaid teams ingest`),

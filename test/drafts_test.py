@@ -17,6 +17,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import drafts  # noqa: E402
 import search  # noqa: E402
+import teams_channel_target  # noqa: E402
 
 GOOD_CLAIMS = {
     "claims": [
@@ -3168,6 +3169,131 @@ class AtMentionsTest(DraftsBase):
             drafts.verify(did)
         self.assertEqual(drafts.load(did)["mentions"], ["Ivo Tester"])
 
+
+
+class GarbledMentionTest(DraftsBase):
+    """Mentions are typed first and only removed @tokens leave the text: a listed name that also stands as
+    plain text would post twice, and an @Name after other words would be cut out of its sentence. Both are
+    refused, on the gate, verify and lint, and on the outbox's stage-file path. The text is never changed."""
+
+    NAMES = ["Wren Sample"]
+    DOUBLED = ["Wren Sample, can you flip the flag?", "the notes Wren Sample wrote are in",
+               "wren sample, please look", "@wren sample can you look?", "**Wren Sample** please look",
+               "- for Wren Sample: the flag\n- done", "Wren Sample's flag is on"]
+    MOVED = ["the notes @Wren Sample wrote are in", "the flag is on @Wren Sample", "hey @Wren can you look?",
+             "@Wren Sample hi, the note @Wren wrote is in", "today:\n- @Wren Sample flips the flag",
+             "- @Wren Sample: flip the flag", "the flag is on.\n\n@Wren Sample can you check?",
+             "cc:@Wren Sample please look", "done.@Wren Sample can you check?",
+             "see [@Wren Sample](https://example.com/n)"]
+    FINE = ["@Wren Sample can you flip the flag?", "@Wren can you flip the flag?",
+            "\n@Wren Sample, can you flip the flag?", "@Wren Sample today:\n- flip the flag\n- tell me",
+            "@Wren Sample the notes Wren Sample wrote are in", "@Wren Sample run `Wren Sample` now",
+            "run `@Wren Sample` now", "```\nWren Sample @Wren Sample\n```\nthe flag is on",
+            "see [Wren Sample notes](https://example.com/n)", "see https://example.com/@Wren",
+            "Wren Other can flip it", "ask Wren Sample Junior to flip it", "ask Old Wren Sample to flip it",
+            "Wren Samples are in", "the flag is on"]
+    TWO = ["Quill Example", "Wren Sample"]
+    TWO_FINE = ["@Quill Example @Wren Sample can you look?", "@Quill, @Wren can you look?"]
+    TWO_MOVED = "@Quill Example and @Wren Sample can you look?"
+
+    def stage_record(self, md, names=None, name="s", **extra):
+        body, sf = self.root / f"{name}.md", self.root / f"{name}.json"
+        body.write_text(md)
+        rec = {"id": "x1", "destination": "Wren Sample", "threadId": "19:grp@thread.v2", "body_file": str(body),
+               "mentions": list(self.NAMES if names is None else names), **extra}
+        if rec["threadId"] is None:
+            del rec["threadId"]
+        sf.write_text(json.dumps(rec))
+        return sf
+
+    def kit(self, md, names=None, **extra):
+        return drafts.stage_file(self.stage_record(md, names), dry_run=True, **extra)
+
+    def draft(self, text, names=None):
+        self.n = getattr(self, "n", 0) + 1
+        did = drafts.new("Wren Sample, Quill Example", f"flags {self.n}", separate=True,
+                         mentions=list(self.NAMES if names is None else names))["id"]
+        drafts.write(did, text=text, **GOOD_CLAIMS)
+        return did
+
+    def check_refused(self, md, say, names=None):
+        r = self.kit(md, names)
+        self.assertEqual((r["exit"], r["staged"]), (2, False), (md, r))
+        self.assertIn(say, r["error"], md)
+        did = self.draft(md, names)
+        errs = [e for e in drafts.gate(drafts.load(did)) if say in e]
+        self.assertTrue(errs, md)
+        row = drafts.lint(did)["drafts"][0]
+        self.assertTrue(row["would_fail"] and any(say in e for e in row["errors"]), (md, row))
+        with self.assertRaises(drafts.DraftsError) as e:
+            drafts.verify(did)
+        self.assertIn(say, str(e.exception), md)
+        self.assertEqual((drafts.ddir(did) / "draft.md").read_text(), md, "the text is never changed")
+
+    def check_passes(self, md, names=None):
+        r = self.kit(md, names)
+        self.assertEqual(r["exit"], 0, (md, r))
+        did = self.draft(md, names)
+        drafts.verify(did)
+        self.assertEqual(drafts.state(drafts.load(did)), "verified", md)
+
+    def test_plain_listed_name_is_refused(self):
+        for md in self.DOUBLED:
+            with self.subTest(md=md):
+                self.check_refused(md, "say the name twice")
+
+    def test_at_name_after_other_words_is_refused(self):
+        for md in self.MOVED:
+            with self.subTest(md=md):
+                self.check_refused(md, "cut out of")
+        self.check_refused(self.TWO_MOVED, "cut out of", self.TWO)
+
+    def test_drafts_that_post_as_written_pass(self):
+        for md in self.FINE:
+            with self.subTest(md=md):
+                self.check_passes(md)
+        for md in self.TWO_FINE:
+            with self.subTest(md=md):
+                self.check_passes(md, self.TWO)
+        self.check_passes("Wren Sample wrote it", [])
+
+    def test_name_verify_would_add_is_judged_by_lint(self):
+        did = self.draft("the notes @Wren wrote are in", [])
+        row = drafts.lint(did)["drafts"][0]
+        self.assertTrue(any("cut out of" in e for e in row["errors"]), row)
+
+    def test_stage_refuses_a_draft_verified_before_this_check(self):
+        for md, say in (("Wren Sample, can you look?", "say the name twice"),
+                        ("the flag is on @Wren Sample", "cut out of")):
+            with self.subTest(md=md):
+                did = self.draft(md)
+                with patch("drafts.mention_check", return_value={"add": [], "errors": [], "uncovered": []}):
+                    drafts.verify(did)
+                r = drafts.stage([did])
+                self.assertEqual(r["staged"], [])
+                self.assertIn(say, r["failed"][0]["why"])
+                self.assertEqual(self.stager_calls(), [])
+
+    def test_channel_draft(self):
+        for md, ok in (("@Wren Sample the flag is on", True), ("Wren Sample, the flag is on", False)):
+            sf = self.stage_record(md, threadId=None, channelTarget={
+                "kind": "channel-post", "team": "Widget Team", "channel": "Flags", "channelId": "19:chan@thread.tacv2"},
+                destination=teams_channel_target.destination(
+                {"team": "Widget Team", "channel": "Flags"}))
+            if ok:
+                self.assertEqual(drafts.read_stage_file(sf)["mentions"], self.NAMES)
+            else:
+                with self.assertRaisesRegex(drafts.DraftsError, "say the name twice"):
+                    drafts.read_stage_file(sf)
+
+    def test_a_doubled_box_staged_before_can_be_replaced(self):
+        old = self.stage_record("Wren Sample, can you look?", name="old")
+        rec = json.loads(old.read_text())
+        rec["bodyHash"] = hashlib.sha256(Path(rec["body_file"]).read_bytes()).hexdigest()
+        old.write_text(json.dumps(rec))
+        r = self.kit("@Wren Sample can you look?", replace_if_box=old)
+        self.assertEqual(r["exit"], 0, r)
+        self.assertIn("--replace-if-box-md", r["would_run"])
 
 
 class RecipientsTest(DraftsBase):
