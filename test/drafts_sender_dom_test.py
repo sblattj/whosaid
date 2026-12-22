@@ -1369,18 +1369,61 @@ class SuggestedReplyFeedbackButtonAgainstFixtureDom(LiveTeamsFooterAgainstFixtur
                                              "bar.append(m)",
             "feedback popup in the gutter": "const m=document.createElement('div');m.setAttribute('role','dialog');"
                                             "m.innerHTML='<button>Fixture choice</button>';gutter.append(m)",
+                    "text instead of the icons": "fb.replaceChildren('Fixture')",
+            "labelled Send": "fb.setAttribute('aria-label','Send')",
+            "inside a Send-side button": "document.querySelector('[data-tid=sendMessageCommands-FilePicker]')"
+                                         ".append(fb)",
+            "inside a chip": "const c=document.createElement('div');c.setAttribute('data-tid','file-chiclet-x');"
+                             "c.append(fb);gutter.append(c)",
+            "childless in the keyboard hint":
+                "const h=document.createElement('div');const k=document.createElement('div');h.append(k);"
+                "k.append('Enter to send');const m=document.createElement('div');m.textContent='x';"
+                "k.replaceChildren(m,fb);fb.replaceChildren('Fixture');"
+                "document.querySelector('[data-tid=chat-pane-compose-message-footer]').append(h)",
+            "two toolbars": "gutter.append(bar.cloneNode(true))",
+            "a div for the span": span + "const d=document.createElement('div');d.append(...sp.childNodes);"
+                                  "sp.replaceWith(d);fb.append(document.createElement('span'))",
+            "only a div": span + "const d=document.createElement('div');d.append(...sp.childNodes);"
+                          "sp.replaceWith(d)",
+            "a role on the span": span + "sp.setAttribute('role','link')",
+            "three icons": span + "sp.append(sp.lastElementChild.cloneNode(true))",
+            "an empty svg": span + "sp.lastElementChild.replaceChildren()",
+            "a picture on the svg": span + "sp.lastElementChild.style.backgroundImage="
+                                    "'url(\\'https://example.com/i.png\\')'",
+            "text in the svg": span + "sp.lastElementChild.append('Fixture')",
+            "a picture on the path": span + "sp.querySelector('path').style.backgroundImage="
+                                     "'url(\\'https://example.com/i.png\\')'",
+            "text in the path": span + "sp.querySelector('path').append('Fixture')",
+            "a chip id on the svg": span + "sp.lastElementChild.setAttribute('data-tid','file-chiclet-x')",
+            "a control id on the path": span + "sp.querySelector('path').setAttribute('data-tid',"
+                                        "'sendMessageCommands-send')",
+            "a button role on the svg": span + "sp.lastElementChild.setAttribute('role','button')",
+            "a role on the path": span + "sp.querySelector('path').setAttribute('role','link')",
+            "expanded in capitals": "fb.setAttribute('aria-expanded','TRUE')",
+            "pressed": "fb.setAttribute('aria-pressed','true')",
+            "plain popup boxes in the toolbar":
+                "const m=document.createElement('div');m.innerHTML='<div><button>Fixture choice</button></div>';"
+                "bar.append(m)",
         }
+        self.edit_fixture(FEEDBACK + "const f=document.querySelector('[data-tid=message-pane-footer]');"
+                          "window.fixtureFooter=f.innerHTML")
+        restore = ("const f=document.querySelector('[data-tid=message-pane-footer]');f.innerHTML=window.fixtureFooter;"
+                   "const q=s=>document.querySelector(s),gutter=q('[data-tid=chat-pane-gutter-box]'),"
+                   "bar=q('[data-tid=smart-replies-renderer]'),fb=q('[data-tid=sr-feedback-trigger]'),"
+                   "row=fb.parentElement;")
         for name, edit in cases.items():
             with self.subTest(name):
-                case = self.fresh(edit)
-                try:
-                    r = case.send(dry_run=True)
-                    self.assertEqual((r["exit"], r["sent"]), (1, False), r)
-                    self.assertIn("content outside the editor", r["error"])
-                    self.assertNotIn("Fixture", r["error"])
-                    self.assertEqual(case.inputs(), [])
-                finally:
-                    case.tearDown()
+                self.f.ask({"eval": "(()=>{" + restore.replace("const ", "var ") + "return true})()"})
+                control = self.send(dry_run=True)
+                self.assertEqual(control.get("result"), "dry-run", control)
+                self.assertTrue(self.f.ask({"eval": "(()=>{const ed=document.querySelector("
+                                                    "'#compose [data-tid=ckeditor]');" + restore + edit
+                                                    + ";return true})()"}).get("value"), name)
+                r = self.send(dry_run=True)
+                self.assertEqual((r["exit"], r["sent"]), (1, False), r)
+                self.assertIn("content outside the editor", r["error"])
+                self.assertNotIn("Fixture", r["error"])
+        self.assertEqual(self.inputs(), [])
 
     def test_the_popup_over_send_refuses_before_any_press(self):
         self.edit_fixture(FEEDBACK + "const m=document.createElement('div');document.body.append(m);"

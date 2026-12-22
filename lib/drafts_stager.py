@@ -2467,7 +2467,6 @@ JS_COMPOSE_STATE = (
       }
       if (n.nodeType!==Node.ELEMENT_NODE) return n.parentElement;
       if (n.namespaceURI!==htmlNamespace && n.namespaceURI!==svgNamespace) return n;
-      if (n.matches(FEEDBACK)) return n;
       if (extra(n,icons,n.matches('svg') || iconImage(n))) return n;
       if (n.matches('input,select,textarea')) return labeled && !formatText && allowedFileInput(n) ? null : n;
       if (n.matches('img,image,iframe,frame,canvas,video,audio,embed,object,svg text,foreignObject,' +
@@ -2585,23 +2584,30 @@ JS_COMPOSE_STATE = (
     // the editor, where the text check compares it with the draft. Inside the toolbar only Tabster dummies, plain
     // wrapper boxes and suggestion buttons holding text-only plain boxes pass; a link, picture, field, card, chip,
     // loose text or any other element still refuses. One button has no text (live, 2026-12): the feedback button,
-    // exactly a plain span of path-only svg icons; anywhere else, twice, or opened (aria-expanded) it refuses.
+    // exactly a plain span of one or two path-only svg icons beside the suggestions; anywhere else, twice, or opened
+    // (aria-expanded, aria-pressed) it refuses.
     const smartReplies = n => n.matches('div[data-tid="smart-replies-renderer"][role="toolbar"]') &&
       !!n.parentElement && !!n.parentElement.closest(GUTTER) && !n.contains(e) && !n.matches(chips) && !extra(n);
     const suggestion = n => n.matches(button) && !n.matches('a,input,'+FEEDBACK+','+controls+','+chips) && !extra(n) &&
       !!n.textContent.trim() && [...n.querySelectorAll('*')].every(d => plainBox(d) && !pictured(d) &&
         !d.shadowRoot && !d.matches(button+','+chips) && !d.hasAttribute('data-tid') && !d.hasAttribute('role'));
     const elementsOnly = n => [...n.childNodes].every(c => blank(c) || c.nodeType===Node.ELEMENT_NODE);
-    const svgPart = (n,name) => n.namespaceURI===svgNamespace && n.localName===name && !n.shadowRoot;
-    const svgIcon = n => svgPart(n,'svg') && !extra(n,false,true) && elementsOnly(n) &&
-      [...n.children].every(p => svgPart(p,'path') && !extra(p) && p.childNodes.length===0);
+    const svgPart = (n,name,roles) => n.namespaceURI===svgNamespace && n.localName===name && !n.shadowRoot &&
+      !n.hasAttribute('data-tid') && roles.includes(n.getAttribute('role'));
+    const svgIcon = n => svgPart(n,'svg',[null,'none','presentation']) && !extra(n,false,true) && elementsOnly(n) &&
+      n.children.length>0 &&
+      [...n.children].every(p => svgPart(p,'path',[null]) && !extra(p) && p.childNodes.length===0);
+    const off = (n,name) => [null,'false'].includes(n.getAttribute(name));
     const feedbackButton = n => {
       if (!n.matches('button[role="button"]'+FEEDBACK) || n.matches(controls+','+chips) || extra(n) ||
-          n.getAttribute('aria-expanded')==='true' || !elementsOnly(n) || n.children.length!==1 ||
-          n.closest('[data-tid="smart-replies-renderer"]').querySelectorAll(FEEDBACK).length!==1) return false;
+          !off(n,'aria-expanded') || !off(n,'aria-pressed') || !elementsOnly(n) || n.children.length!==1 ||
+          footer.querySelectorAll(FEEDBACK).length!==1) return false;
+      // the suggestions sit beside it in one box; a button anywhere else in the toolbar (a popup's) refuses
+      const bar=n.closest('[data-tid="smart-replies-renderer"]');
+      if ([...bar.querySelectorAll(button)].some(b => b.parentElement!==n.parentElement)) return false;
       const s=n.children[0];
       return s.localName==='span' && untagged(s) && !s.hasAttribute('role') && elementsOnly(s) &&
-        s.children.length>0 && [...s.children].every(svgIcon);
+        s.children.length>0 && s.children.length<=2 && [...s.children].every(svgIcon);
     };
     const smartItem = n => {
       if (blank(n)) return null;
@@ -2625,7 +2631,6 @@ JS_COMPOSE_STATE = (
       if (n.namespaceURI!==htmlNamespace) return n;
       if (tabsterDummy(n)) return null;
       if (smartReplies(n)) return unexpectedChild(n,smartItem);
-      if (n.matches(FEEDBACK)) return n;
       if (editorHelper(n) || viewportStyle(n)) return null;
       if (gutterPicture(n) || hintBlock(n)) return null;
       if (noticeBox(n)) return unexpectedChild(n,noticeItem);
@@ -2647,7 +2652,13 @@ JS_COMPOSE_STATE = (
       }
       return n;
     };
-    const offender=footer && (extra(footer) ? footer : unexpectedChild(footer,outside));
+    // Whatever else let an element through (a chip, the keyboard hint, another button), a feedback button
+    // outside the suggested replies toolbar is not Teams' own.
+    const strayFeedback = () => [...footer.querySelectorAll(FEEDBACK)].find(n => {
+      const bar=n.closest('[data-tid="smart-replies-renderer"]');
+      return !e.contains(n) && !(bar && smartReplies(bar));
+    });
+    const offender=footer && (extra(footer) ? footer : unexpectedChild(footer,outside) || strayFeedback());
     const outsideContent=!footer || !!offender;
     if(!footer){
       unexpected.push('content outside the editor (footer unavailable)');
