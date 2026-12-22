@@ -949,8 +949,19 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
             return await find_chat_page(c, tid, only, a.cdp_port)
 
         async def stayed_hidden(exc: dht.StepFailed) -> SendRefused:
-            return SendRefused(f"the Teams tab stayed hidden (failed step: {exc.step}): {exc.why}"[:199],
-                               retry=not channel or await channel_already(c.ev, channel, same) == "no")
+            try:
+                again = not channel or await channel_already(c.ev, channel, same) == "no"
+            except Exception:  # noqa: BLE001 - the page can't be read any more: the failed step is still what is said
+                again = False
+            return SendRefused(f"the Teams tab stayed hidden (failed step: {exc.step}): {exc.why}"[:199], retry=again)
+
+        async def write(fn, *args) -> bool:
+            """A disk write. With the tab in front it runs in a thread, so a slow disk can't hold up the give-back.
+            True when the send was told to stop meanwhile; the write is finished either way."""
+            if tab:
+                return await dht.finished(asyncio.to_thread(fn, *args))
+            fn(*args)
+            return False
 
         try:
             target, c.session, btn = await find_page(a.tab)
@@ -974,6 +985,25 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
                 box = await c.ev(compose_state)
                 chips = await c.ev(ds.op("footer_chip_names", ds.JS_FOOTER_CHIP_NAMES))
                 return compare(want, box, chips)
+
+            async def aimed() -> None:
+                """Refuse unless Send for the approved target is what is under the pointer."""
+                if channel:  # the whole proof again, then what is under the pointer
+                    now = await c.ev(ds.op("channel_page", JS_CHANNEL_PAGE))
+                    why = tct.page_problems(now, channel)
+                    if not why and now["press"] != [btn]:
+                        why = ["the button moved"]
+                    if why or not await c.ev(ds.op("channel_hit", tct.JS_PRESS_HIT, x=btn["x"], y=btn["y"],
+                                                   kind=channel["kind"], id=press_tid)):
+                        raise SendRefused("the page no longer shows the approved channel target, or its button is covered ("
+                                          + ("; ".join(why) or "another element is under the pointer")
+                                          + "). Check the channel and get fresh approval")
+                elif not await c.ev(ds.op("send_hit", JS_SEND_HIT, x=btn["x"], y=btn["y"], tid=press_tid)):
+                    raise SendRefused("the Send control no longer matches the approved chat or is covered. "
+                                      "Check the chat and get fresh approval")
+                if members and not ds.to_holds_exactly(await to_field_in(c, c.session), members):
+                    raise SendRefused("the new chat's To field no longer holds exactly the approved members. "
+                                      "Check the chat and get fresh approval")
 
             async def refusal_retry(why: list[str]) -> bool:
                 # A box that differs because the draft already went out (sent by hand) is never a retry:
@@ -1013,50 +1043,41 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
                     tab.in_time()  # given back already: say so, not that the page changed
                 except dht.StepFailed as exc:
                     raise await stayed_hidden(exc) from exc
-            if channel:  # the whole proof again, then what is under the pointer
-                now = await c.ev(ds.op("channel_page", JS_CHANNEL_PAGE))
-                why = tct.page_problems(now, channel)
-                if not why and now["press"] != [btn]:
-                    why = ["the button moved"]
-                if why or not await c.ev(ds.op("channel_hit", tct.JS_PRESS_HIT, x=btn["x"], y=btn["y"],
-                                               kind=channel["kind"], id=press_tid)):
-                    raise SendRefused("the page no longer shows the approved channel target, or its button is covered ("
-                                      + ("; ".join(why) or "another element is under the pointer")
-                                      + "). Check the channel and get fresh approval")
-            elif not await c.ev(ds.op("send_hit", JS_SEND_HIT, x=btn["x"], y=btn["y"], tid=press_tid)):
-                raise SendRefused("the Send control no longer matches the approved chat or is covered. "
-                                  "Check the chat and get fresh approval")
-            if members and not ds.to_holds_exactly(await to_field_in(c, c.session), members):
-                raise SendRefused("the new chat's To field no longer holds exactly the approved members. "
-                                  "Check the chat and get fresh approval")
+            await aimed()
             why = log_refusals(m["id"], appr["decision_id"], read_log())
             if why:
                 raise SendRefused("; ".join(why))
             if a.dry_run:
                 return {**base, "ok": True, "result": "dry-run", "sent": False, "would_press": btn}
             if tab:
-                why = await diff()  # once more: keys typed since the page became visible must not be in the box
-                if why:
-                    raise SendRefused("the compose box changed: " + "; ".join(why), retry=await refusal_retry(why))
                 try:
                     await tab.ready()
                 except dht.StepFailed as exc:
                     raise await stayed_hidden(exc) from exc
+                why = await diff()  # once more: keys typed since the page became visible must not be in the box
+                if why:
+                    raise SendRefused("the compose box changed: " + "; ".join(why), retry=await refusal_retry(why))
+                await aimed()  # the last thing read from the page: the same chat, and its button still there
+                tab.aimed_at = time.monotonic()
+            stopped = False
             try:
-                append_log(rec)
+                stopped = await write(append_log, rec)
             except OSError as exc:
                 raise SendRefused(f"Could not write the send attempt. Nothing was pressed. {LOG_REPAIR}: {exc}") from exc
             try:
                 if not snapshot:
-                    drafts.save(m)
+                    stopped = await write(drafts.save, m) or stopped
                 check_signalled()  # a signal in the sync steps above only recorded itself: stop before the press
+                if stopped:  # Ctrl-C: asyncio cancels the send without a signal recorded here
+                    raise drafts.SendInterrupted("Interrupted")
                 if tab:
                     tab.in_time()
             except (OSError, drafts.SendInterrupted, dht.StepFailed) as exc:
                 late = isinstance(exc, dht.StepFailed)
                 try:
-                    append_log({"event": "aborted", "id": m["id"], "attempt_id": rec["attempt_id"], "at": drafts.now(),
-                                "reason": "out of time in front before press" if late else "draft save failed before press"})
+                    await write(append_log, {
+                        "event": "aborted", "id": m["id"], "attempt_id": rec["attempt_id"], "at": drafts.now(),
+                        "reason": "out of time before press" if late else "draft save failed before press"})
                 except OSError as log_error:
                     raise SendRefused(f"Draft save failed. Nothing was pressed. Restore writable storage. "
                                       f"Remove the attempt with attempt_id {rec['attempt_id']} using the repair "

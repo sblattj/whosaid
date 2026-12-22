@@ -36,7 +36,9 @@ hidden tab is yours: it is left alone and the send is refused. The steps, in ord
 3. Neither worked: nothing is pressed, and the error names the step, for example
    `the Teams tab stayed hidden (failed step: front): not sent, you were typing: the keyboard or mouse was in use`.
 
-Every check of the chat, the box, the approval and the Send button runs after the page is visible. No step
+Every check of the chat, the box, the approval and the Send button runs after the page is visible. The chat, the
+box and the button are read once more right before the attempt is logged, and when writing that log takes more
+than half a second the send is refused, since the page may have changed. No step
 here runs again after the press, so none can lead to a second one. `--dry-run` tries only the quiet step.
 
 - `WHOSAID_SEND_REPORT_TAB=1` adds `tab_step` to the JSON result:

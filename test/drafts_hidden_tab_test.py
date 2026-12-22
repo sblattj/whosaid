@@ -23,6 +23,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import drafts_sender_test as base  # noqa: E402
 from drafts_sender_test import BOX_TEXT, OP_RE, SEND_XY, FakeTeams, SendBase, drafts  # noqa: E402
+import drafts_hidden_tab as dht  # noqa: E402
 import drafts_stager as ds  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -46,6 +47,8 @@ class Browser(FakeTeams):
         self.shown_at: float | None = None
         self.moves: list[tuple[float, str]] = []
         self.press_front: str | None = None
+        self.press_at = 0.0
+        self.press_tid = None
         self.press_emulated = False
         self.slow: dict[str, float] = {}  # op or method -> seconds
         self.on_op: dict = {}
@@ -110,6 +113,7 @@ class Browser(FakeTeams):
         if method.startswith("Input."):
             self.inputs.append((method, params))
             if params.get("type") == "mousePressed":
+                self.press_at, self.press_tid = time.monotonic(), self.tid
                 self.press_front, self.press_emulated = self.front, bool(self.emulating)
                 if self.vivaldi and self.front != AGENT:
                     self.keyboard = AGENT
@@ -161,7 +165,7 @@ class Browser(FakeTeams):
         if op == "blur":
             return True
         if op == "has_focus":
-            return bool(self.emulating) or self.keyboard == AGENT
+            return tab == self.keyboard or tab == AGENT and bool(self.emulating)
         if op == "ui_window":
             return {"has": True, "n": 2, "ready": self.ui_ready}
         if op == "ui_refocus":
@@ -228,6 +232,20 @@ class Hidden(SendBase):
         self.assertEqual((f.front, f.emulating, f.keyboard), (HIS, set(), HIS))
         self.assertEqual(self.app.read_text(), "111")
         self.assertFalse((self.root / "fg.lock").exists())
+
+    def patched(self, code):
+        """Run the senders of this test with code executed first."""
+        (self.root / "sitecustomize.py").write_text(f"import os,sys,time;sys.path.insert(0,{str(ROOT / 'lib')!r})\n{code}\n")
+        return patch.dict(os.environ, {"PYTHONPATH": str(self.root)})
+
+    def popen(self, f, did, cli=False, **kw):
+        m = drafts.load(did)
+        cmd = [str(ROOT / "whosaid"), "drafts", "send"] if cli else [sys.executable, base.SENDER]
+        env = {} if cli else {"TEAMS_OUTBOX_LOCK": str(self.root)}
+        return subprocess.Popen([*cmd, did, "--approved-by", "a", "--approval-words", "send it", "--decision-id", "D-1",
+                                 "--expect-hash", drafts.content_hash(m), "--expect-thread-id", m["thread_id"],
+                                 "--cdp-port", str(f.port)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                env={**os.environ, "WHOSAID_PYTHON": sys.executable, **env}, **kw)
 
     def not_sent(self, out, f, step, why):
         self.assertEqual((out["exit"], out["result"], out["sent"]), (1, "not_sent", False), out)
@@ -308,7 +326,7 @@ class Quiet(Hidden):
                 f.disconnect_on_press = how == "disconnect"
                 out = self.send(f, self.staged(to=how), decision=how)
                 self.assertEqual((out["exit"], out["result"], out["retry"]), (3, "unconfirmed", False), out)
-                self.assertEqual(out["tab_step"]["way"], "quiet")
+                self.steps(out, "quiet")
                 self.assertEqual(f.sent, 1)
                 self.assertEqual(f.moves, [], "no focus step after the press")
                 self.back(f)
@@ -376,6 +394,87 @@ class Quiet(Hidden):
         self.assertEqual(self.log(), [])
 
 
+class LastLook(Hidden):
+    """What changes after the send's own checks, on both ways: nothing is pressed."""
+
+    def both(self, change, op="compose_state", nth=3):
+        for emulation in (True, False):
+            with self.subTest(emulation=emulation):
+                f, seen = self.browser(emulation=emulation), []
+
+                def hook(fake, seen=seen):
+                    seen.append(1)
+                    if len(seen) == nth:
+                        change(fake)
+                f.on_op[op] = hook
+                out = self.send(f, self.staged(to=f"e{emulation}"), decision=f"D{emulation}")
+                self.assertGreaterEqual(len(seen), nth)
+                self.assertEqual((out["exit"], out["sent"]), (1, False), out)
+                f.no_input(self)
+                self.assertEqual([r for r in self.log() if r["event"] != "aborted"], [])
+                self.back(f)
+                yield out
+
+    def test_another_chat_with_the_same_text(self):
+        for out in self.both(lambda f: setattr(f, "tid", base.OTHER_TID)):
+            self.assertIn("no longer matches the approved chat", out["error"])
+
+    def test_the_button_moved(self):
+        for out in self.both(lambda f: setattr(f, "settle_secs", 1e9)):
+            self.assertIn("no longer matches the approved chat", out["error"])
+
+    def test_another_chat_and_its_own_text_at_the_last_visibility_read(self):
+        def change(f):
+            if sum("op:compose_state" in p.get("expression", "") for _, p in f.calls) == 2:
+                f.tid, f.text = base.OTHER_TID, "another chat's own draft"
+        for emulation in (True, False):
+            with self.subTest(emulation=emulation):
+                f = self.browser(emulation=emulation)
+                f.on_op["visibility"] = change
+                out = self.send(f, self.staged(to=f"v{emulation}"), decision=f"D{emulation}")
+                self.assertEqual((out["exit"], out["sent"]), (1, False), out)
+                self.assertEqual(f.tid, base.OTHER_TID)
+                f.no_input(self)
+                self.back(f)
+
+    def test_the_page_reads_hidden_again(self):
+        f = self.browser()
+        f.on_op["title"] = lambda fake: fake.emulating.clear()
+        out = self.send(f, self.staged())
+        self.not_sent(out, f, "quiet", "read hidden again before the press")
+        self.back(f)
+
+    def test_a_slow_disk(self):
+        for emulation, secs, step in ((True, 1, "quiet"), (False, 7, "front")):
+            with self.subTest(step), self.patched(f"_f=os.fsync\ndef s(fd):\n time.sleep({secs}); return _f(fd)\nos.fsync=s"):
+                f = self.browser(emulation=emulation)
+                out = self.send(f, self.staged(to=step), decision=step)
+                self.not_sent(out, f, step, "took ")
+                self.steps(out, step, step)
+                self.assertEqual([r["event"] for r in self.log()][-2:], ["attempt", "aborted"])
+                if f.moves:
+                    self.assertLess(f.moves[1][0] - f.moves[0][0], 5)
+                self.back(f)
+
+    def test_stopped_while_the_attempt_is_written(self):
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(sig), self.patched(
+                    f"_f=os.fsync\ndef s(fd):\n open({str(self.root / 'writing')!r},'w').close(); time.sleep(.4); return _f(fd)\n"
+                    "os.fsync=s\nimport drafts_hidden_tab as d;d.AIM_SECS=9"):
+                (self.root / "writing").unlink(missing_ok=True)
+                f = self.browser()
+                p = self.popen(f, self.staged(to=str(sig)))
+                end = time.monotonic() + 20
+                while not (self.root / "writing").exists() and time.monotonic() < end:
+                    time.sleep(0.01)
+                p.send_signal(sig)
+                out, err = p.communicate(timeout=20)
+                self.assertEqual(p.returncode, 1, out + err)
+                f.no_input(self)
+                self.assertEqual([r["event"] for r in self.log()][-2:], ["attempt", "aborted"])
+                self.back(f)
+
+
 class Front(Hidden):
     def test_front_when_quiet_does_not_work(self):
         f = self.browser(emulation=False)
@@ -386,6 +485,90 @@ class Front(Hidden):
         self.assertEqual(f.press_front, AGENT)
         self.assertEqual([t for _, t in f.moves], [AGENT, HIS])
         self.assertLess(f.moves[1][0] - f.moves[0][0], 5)
+        names = [OP_RE.match(p["expression"]).group(1) if "expression" in p else m for m, p in f.calls]
+        self.assertIn("blur", names[:names.index("Target.activateTarget")], "the cursor leaves the box first")
+        self.back(f)
+
+    def test_his_tab_does_not_wait_for_the_confirmation(self):
+        f = self.browser(emulation=False, sends_ok=False)
+        with patch.dict(os.environ, {"WHOSAID_SENDER_CONFIRM": "3"}):
+            self.send(f, self.staged())
+        self.assertLess(f.moves[1][0] - f.press_at, 0.5)
+
+    def test_the_second_connection_is_closed(self):
+        class Closing(Browser):
+            n = 0
+
+            def handler(self, ws):
+                self.n += 1
+                return ws.close() if self.n == 2 else super().handler(ws)
+        f = Closing(emulation=False)
+        self.fakes.append(f)
+        out = self.send(f, self.staged())
+        self.not_sent(out, f, "front", "")
+        self.steps(out, "none", "front")
+        self.back(f)
+
+    def test_the_keyboard_stays_in_the_agents_tab(self):
+        class Keeps(Browser):
+            def act(self, msg, me):
+                out = super().act(msg, me)
+                if msg["method"] == "Target.activateTarget":
+                    self.keyboard = AGENT
+                return out
+        f = Keeps(emulation=False)
+        self.fakes.append(f)
+        out = self.send(f, self.staged())
+        self.assertEqual(out["exit"], 0, out)
+        self.steps(out, "front", "put-back")
+
+    @unittest.skipUnless(MAC, "idle time is read on macOS only")
+    def test_idle_time_that_can_be_read_only_once_is_said(self):
+        once = self.root / "once"
+        (self.root / "bin" / "ioreg").write_text(
+            f"#!/bin/sh\n[ -e {once} ] && exit 1\ntouch {once}\necho '\"HIDIdleTime\" = 9000000000'\n")
+        out = self.send(self.browser(emulation=False), self.staged())
+        self.assertEqual(out["tab_step"], {"way": "front", "failed": None, "idle": "unread"}, out)
+
+    def slow_back(self, f):
+        """The browser takes the front app, and each tab switch takes a moment."""
+        f.on_op["layout"] = lambda fake: self.app.write_text("222")
+        f.slow["Target.activateTarget"] = 0.3
+
+    @unittest.skipUnless(MAC, "the front app is read on macOS only")
+    def test_a_stop_during_the_give_back_does_not_cut_it_short(self):
+        f, seen = self.browser(emulation=False), []
+        self.slow_back(f)
+
+        def typed(fake):
+            seen.append(1)
+            if len(seen) == 2:
+                fake.text = BOX_TEXT + "x"
+        f.on_op["compose_state"] = typed
+        p = self.popen(f, self.staged())
+        end = time.monotonic() + 20
+        while len(seen) < 2 and time.monotonic() < end:
+            time.sleep(0.005)
+        time.sleep(0.15)
+        p.send_signal(signal.SIGTERM)
+        out, _ = p.communicate(timeout=20)
+        self.assertEqual(json.loads(out)["tab_step"]["failed"], None, out)
+        f.no_input(self)
+        self.back(f)
+
+    @unittest.skipUnless(MAC, "the front app is read on macOS only")
+    def test_ctrl_c_puts_his_tab_and_app_back(self):
+        f = self.browser(emulation=False)
+        self.slow_back(f)
+        f.slow["title"] = 9
+        p = self.popen(f, self.staged(), cli=True, start_new_session=True)
+        end = time.monotonic() + 20
+        while not f.moves and time.monotonic() < end:
+            time.sleep(0.02)
+        time.sleep(1.2)
+        os.killpg(p.pid, signal.SIGINT)
+        p.communicate(timeout=20)
+        f.no_input(self)
         self.back(f)
 
     def test_front_when_the_keyboard_could_not_be_given_back(self):
@@ -552,6 +735,25 @@ class Front(Hidden):
         self.assertLess(f.moves[1][0] - f.moves[0][0], 3)
         f.no_input(self)
         self.back(f)
+
+
+class Lock(Hidden):
+    def test_two_jobs_find_the_same_stale_lock(self):
+        path = self.root / "race.lock"
+        path.mkdir()
+        (path / "owner").write_text(f"a killed job\n{time.time() - 500}\n")
+        a, b = dht.FrontLock(path), dht.FrontLock(path)
+        b.owner = f"b\n{time.time()}\n"
+        age, took = b._age, []
+
+        def late():
+            got = age()
+            took.append(a.take())
+            return got
+        b._age = late
+        took.append(b.take())
+        self.assertEqual(took, [True, False])
+        self.assertEqual((path / "owner").read_text(), a.owner)
 
 
 class Reader(unittest.TestCase):

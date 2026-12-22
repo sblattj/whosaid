@@ -32,6 +32,7 @@ import drafts_stager as ds
 FRONT_SECS = 5.0  # the tab is in front for at most this long, giving back included
 BACK_SECS = 1.5  # of that, kept for giving the front back
 PRESS_SECS = 0.5  # with less than this left before the give-back, the press is not made
+AIM_SECS = 0.5  # the press comes at most this long after the last look at the page
 IDLE_SECS = 2.0  # no keyboard or mouse input for this long before the tab is brought forward
 IDLE_WAIT = 30.0  # how long to wait for that
 TYPING = "not sent, you were typing: the keyboard or mouse was in use"
@@ -119,10 +120,17 @@ class FrontLock:
                 return 0.0
         return time.time() - at
 
+    def _read(self, path: Path) -> str | None:
+        try:
+            return (path / "owner").read_text(encoding="utf-8")
+        except OSError:
+            return None
+
     def take(self) -> bool:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         if not self.path.exists() and self._place():
             return True
+        stale = self._read(self.path)
         if self._age() <= LOCK_TTL:
             return False
         aside = self.path.with_name(f"{self.path.name}.stale.{os.getpid()}.{time.time_ns()}")
@@ -130,15 +138,32 @@ class FrontLock:
             os.rename(self.path, aside)
         except OSError:
             return False
+        if self._read(aside) != stale:  # another job replaced the stale lock meanwhile: this one is live
+            try:
+                os.rename(aside, self.path)
+            except OSError:
+                pass
+            return False
         shutil.rmtree(aside, ignore_errors=True)
         return self._place()
 
     def release(self) -> None:
+        if self._read(self.path) == self.owner:
+            shutil.rmtree(self.path, ignore_errors=True)
+
+
+async def finished(work) -> bool:
+    """Wait until work is done, even when the send is told to stop meanwhile. True when it was: the caller decides."""
+    task, stopped = asyncio.ensure_future(work), False
+    while not task.done():
         try:
-            if (self.path / "owner").read_text(encoding="utf-8") == self.owner:
-                shutil.rmtree(self.path, ignore_errors=True)
-        except OSError:
-            pass
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            stopped = True
+        except Exception:  # noqa: BLE001 - raised below
+            break
+    task.result()
+    return stopped
 
 
 class HiddenTab:
@@ -154,10 +179,11 @@ class HiddenTab:
         self.ui: list[str] = []  # Vivaldi's window pages, attached
         self.other: ds.CDP | None = None
         self.wsock = None
-        self.took = self.locked = False
+        self.took = self.locked = self.his_focus = False
         self.app: int | None = None
         self.his: list[str] = []  # tabs to put back, the one in the agent tab's window first
         self.ends = self.since = 0.0
+        self.aimed_at: float | None = None  # when the send last saw its button in the right chat
         self.timer: asyncio.Task | None = None
         self.back: asyncio.Task | None = None
 
@@ -171,6 +197,16 @@ class HiddenTab:
         if r.get("exceptionDetails"):
             raise ds.StagerError("script error reading the page")
         return (r.get("result") or {}).get("value")
+
+    def _failed(self, step: str) -> None:
+        if self.step["failed"] != "put-back":  # the one the user has to see to
+            self.step["failed"] = step
+
+    async def _idle(self) -> float | None:
+        idle = await asyncio.to_thread(idle_secs)
+        if idle is None:
+            self.step["idle"] = "unread"  # the receipt says the typing check was skipped
+        return idle
 
     async def visible(self) -> bool:
         return await self._in(self.c, self.session, "visibility", ds.JS_VISIBILITY) == "visible"
@@ -218,7 +254,9 @@ class HiddenTab:
                 await self.settle(1.0, 4.0)
                 if not await self.visible():
                     raise StepFailed("quiet", "the page read hidden again with focus emulation on")
-        except (ds.StagerError, TimeoutError) as exc:
+        except StepFailed:
+            raise
+        except Exception as exc:  # noqa: BLE001 - a closed connection too
             raise StepFailed("quiet", str(exc) or "the browser did not answer in time") from exc
         self.step["way"] = "quiet"
 
@@ -228,7 +266,7 @@ class HiddenTab:
         try:
             async with asyncio.timeout(2):
                 await self.c.send("Emulation.setFocusEmulationEnabled", {"enabled": False}, self.session)
-        except (ds.StagerError, TimeoutError, OSError):
+        except Exception:  # noqa: BLE001
             pass  # it ends with the connection, which closes right after
         self.emulating = False
 
@@ -253,7 +291,7 @@ class HiddenTab:
                     for sid in self.ui:
                         await self._in(self.c, sid, "ui_refocus", JS_UI_REFOCUS)
                     await ds.nap(0.1)
-        except (ds.StagerError, TimeoutError):
+        except Exception:  # noqa: BLE001 - not known to be back
             pass
         self.step["failed"] = "put-back"
 
@@ -296,13 +334,14 @@ class HiddenTab:
         bounds = (await o.send("Browser.getWindowForTarget", {"targetId": self.target})).get("bounds") or {}
         if bounds.get("windowState") == "minimized":
             raise StepFailed("front", "its window is minimized, and it could not be put back that way")
+        self.his_focus = here[0][3]
         self.his = [here[0][0]] + [r[0] for r in there[:1]]
         self.app = await asyncio.to_thread(ds.front_app_pid)
         if self.app is None and sys.platform == "darwin" and os.environ.get("WHOSAID_STAGER_RESTORE_FRONT", "1") != "0":
             raise StepFailed("front", "could not tell which app was in front, so it could not be put back")
 
     async def front(self) -> None:
-        self.step["failed"] = None
+        self.step["failed"] = "front"  # until it worked
         try:
             try:
                 from websockets.asyncio.client import connect
@@ -320,7 +359,7 @@ class HiddenTab:
                     async with asyncio.timeout(LOOK_SECS):
                         await self._what_is_in_front()
                     await self._in(self.c, self.session, "blur", JS_BLUR)
-                idle = await asyncio.to_thread(idle_secs)
+                idle = await self._idle()
                 if idle is None or idle >= IDLE_SECS:
                     break
                 self.lock.release()  # input again meanwhile: wait again, within the same limit
@@ -334,11 +373,15 @@ class HiddenTab:
                 while not await self.visible():
                     await ds.nap(0.1)
                 await self.settle(0.6, 1.5)
-        except (ds.StagerError, TimeoutError, OSError) as exc:
+        except StepFailed:
+            raise
+        except Exception as exc:  # noqa: BLE001 - a closed connection too
             why = "the page still read hidden in front" if self.took and isinstance(exc, TimeoutError) else \
                 str(exc) or "the browser did not answer in time"
             raise StepFailed("front", why) from exc
         self.step["way"] = "front"
+        if self.step["failed"] == "front":
+            self.step["failed"] = None
 
     async def _take_lock(self) -> None:
         end = time.monotonic() + FRONT_SECS
@@ -350,11 +393,8 @@ class HiddenTab:
 
     async def _until_idle(self, end: float) -> None:
         while True:
-            idle = await asyncio.to_thread(idle_secs)
-            if idle is None:
-                self.step["idle"] = "unread"  # the receipt says the wait was skipped
-                return
-            if idle >= IDLE_SECS:
+            idle = await self._idle()
+            if idle is None or idle >= IDLE_SECS:
                 return
             if time.monotonic() >= end:
                 raise StepFailed("front", TYPING)
@@ -371,7 +411,7 @@ class HiddenTab:
         await asyncio.shield(self.back)
 
     async def _give_back(self) -> None:
-        ok = True
+        ok = not self.took  # until everything below was seen to be back
         try:
             if self.took:
                 try:
@@ -379,12 +419,16 @@ class HiddenTab:
                         async with asyncio.timeout(1):
                             await self.other.send("Target.activateTarget", {"targetId": tid})
                     ok = await self._reads_visible(self.his[0])
-                except Exception:  # noqa: BLE001 - reported as put-back, never as a failed send
-                    ok = False
+                except (Exception, asyncio.CancelledError):  # noqa: BLE001 - reported as put-back, never as a failed
+                    ok = False  # send; the app still comes back
                 if self.app is not None:
                     now = await asyncio.to_thread(ds.front_app_pid)
                     if now != self.app and not await asyncio.to_thread(ds.restore_front_app, self.app):
                         ok = await asyncio.to_thread(ds.front_app_pid) == self.app and ok
+                if ok and self.his_focus:
+                    ok = await self._has_keyboard(self.his[0])
+        except Exception:  # noqa: BLE001
+            ok = False
         finally:
             if self.locked:
                 self.lock.release()
@@ -395,6 +439,14 @@ class HiddenTab:
         async with asyncio.timeout(1):
             sid = (await self.other.send("Target.attachToTarget", {"targetId": tid, "flatten": True}))["sessionId"]
             while await self._in(self.other, sid, "visibility", ds.JS_VISIBILITY, 1.0) != "visible":
+                await ds.nap(0.05)
+        return True
+
+    async def _has_keyboard(self, tid: str) -> bool:
+        """The user's tab had the keyboard before: it has it again."""
+        async with asyncio.timeout(1):
+            sid = (await self.other.send("Target.attachToTarget", {"targetId": tid, "flatten": True}))["sessionId"]
+            while await self._in(self.other, sid, "has_focus", JS_FOCUS, 1.0) is not True:
                 await ds.nap(0.05)
         return True
 
@@ -415,32 +467,35 @@ class HiddenTab:
             try:
                 await self.front()
             except StepFailed as last:
-                self.step["failed"] = last.step
+                self._failed(last.step)
                 raise
 
     async def ready(self) -> None:
-        """The last look before the attempt is written: still visible, and the front not due back yet."""
+        """Before the send's last checks: nobody typed, still visible, and the front not due back yet."""
         way = self.step["way"]
         if way == "front":
-            idle = await asyncio.to_thread(idle_secs)
+            idle = await self._idle()
             if idle is not None and idle < time.monotonic() - self.since:
                 self._fail(way, TYPING)
             self.in_time(PRESS_SECS)
         try:
             seen = await self.visible()
-        except (ds.StagerError, TimeoutError):
+        except Exception:  # noqa: BLE001
             seen = False
         if not seen:
             self._fail(way, "the page read hidden again before the press")
 
     def _fail(self, step: str, why: str):
-        self.step["failed"] = step
+        self._failed(step)
         raise StepFailed(step, why)
 
     def in_time(self, left: float = 0.2) -> None:
-        """Nothing is pressed once the front is due back: the press would land in a hidden tab."""
+        """Nothing is pressed once the front is due back (the press would land in a hidden tab), or long after the last
+        look at the page (it may show another chat by now)."""
         if self.step["way"] == "front" and (self.back or time.monotonic() > self.ends - left):
             self._fail("front", f"the checks took longer than the {FRONT_SECS:g} seconds in front")
+        if self.aimed_at is not None and time.monotonic() - self.aimed_at > AIM_SECS:
+            self._fail(self.step["way"], "writing the send log took too long, so the last look at the page was old")
 
     async def after(self) -> None:
         """Right after the press: the user's tab and app come back now, not once the send is confirmed. Never raises."""
@@ -452,15 +507,19 @@ class HiddenTab:
                 self.step["failed"] = "put-back"
 
     async def close(self) -> None:
-        """Everything off and back. Never raises: after a press nothing here may change the send's result."""
-        try:
-            await self.unquiet()
-            await self._check_keyboard()
-        except Exception:  # noqa: BLE001
-            self.step["failed"] = "put-back"
+        """Everything off and back. Never raises, and a stop signal doesn't cut it short: the send is over by now, and
+        nothing here may change its result."""
+        await finished(self._close())
+
+    async def _close(self) -> None:
         try:
             if self.locked:
                 await self.give_back()
+        except Exception:  # noqa: BLE001
+            self.step["failed"] = "put-back"
+        try:
+            await self.unquiet()
+            await self._check_keyboard()
         except Exception:  # noqa: BLE001
             self.step["failed"] = "put-back"
         if self.timer:
