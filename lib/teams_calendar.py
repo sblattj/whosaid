@@ -567,7 +567,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("status", help="what the calendar cache holds and when Teams last synced it")
     for p in sub.choices.values():
         p.add_argument("--json", action="store_true")
-        p.add_argument("--cache", default=None, help="IndexedDB dir (default: WHOSAID_TEAMS_CACHE or the Teams app's)")
+        p.add_argument("--cache", default=None, help="IndexedDB dir, or one .indexeddb.leveldb store in it (default: WHOSAID_TEAMS_CACHE or the Teams app's)")
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv or argv[0] not in sub.choices and argv[0] not in ("-h", "--help"):
         argv.insert(0, "events")

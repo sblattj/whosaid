@@ -337,7 +337,9 @@ USAGE
                                         no Graph, nothing to rate-limit; only what
                                         the app has synced). --chat matches a name
                                         substring or chat id. WHOSAID_TEAMS_CACHE
-                                        points at another IndexedDB dir; it may
+                                        or --cache takes another IndexedDB dir, or
+                                        one .indexeddb.leveldb store in it, and a
+                                        named store is the one read. A dir may
                                         hold the teams.microsoft.com or the
                                         teams.cloud.microsoft store, and the one
                                         written last is read (--origin or

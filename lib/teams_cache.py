@@ -1341,7 +1341,7 @@ def main(argv: list[str] | None = None) -> int:
         if not any(a.dest == "json" for a in p._actions):
             p.add_argument("--json", action="store_true")
         if p in (pl, pc, ps, pf):
-            p.add_argument("--cache", default=None, help="IndexedDB dir (default: WHOSAID_TEAMS_CACHE or the Teams app's)")
+            p.add_argument("--cache", default=None, help="IndexedDB dir, or one .indexeddb.leveldb store in it (default: WHOSAID_TEAMS_CACHE or the Teams app's)")
             p.add_argument("--channels", action="store_true", help="include team channel posts")
         p.add_argument("--origin", default=None,
                        help="store to read: teams.microsoft.com or teams.cloud.microsoft (default: WHOSAID_TEAMS_ORIGIN, "

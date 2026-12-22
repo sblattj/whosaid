@@ -440,7 +440,10 @@ class NamedStore(unittest.TestCase):
         dbs = {"replychain-manager": {"replychains": [{"conversationId": t, "messageMap": {"a": msg}}]},
                "conversation-manager": {"conversations": [
                    {"id": t, "type": "Chat", "threadProperties": {"topic": "Team A"},
-                    "members": [{"id": SELF}, {"id": BOB}]}]}}
+                    "members": [{"id": SELF}, {"id": BOB}]}]},
+               "profiles": {"profiles": [{"mri": BOB, "displayName": words}]},
+               "calendar": {"calendar": [{"objectId": "E1", "subject": words, "startTime": "2026-11-09T15:30:00",
+                                          "endTime": "2026-11-09T16:00:00"}], "calendar-internal-data": []}}
         f = ldb / "fixture.json"
         f.write_text(json.dumps(dbs))
         os.utime(f, (time.time() - age,) * 2)
@@ -456,6 +459,34 @@ class NamedStore(unittest.TestCase):
         with self.named(self.classic):
             self.assertEqual([m["text"] for m in tc.messages()["messages"]], ["classic words"])
         self.assertEqual([m["text"] for m in tc.messages(path=str(self.classic))["messages"]], ["classic words"])
+
+    def test_calendar_reads_the_named_store(self):
+        import teams_calendar
+        with self.named(self.classic):
+            got = teams_calendar.load()
+        self.assertEqual([e["subject"] for e in got["events"]], ["classic words"])
+        self.assertEqual(got["sources"]["teams"]["store"], str(self.classic))
+        got = teams_calendar.load(str(self.classic), use_cache=False)
+        self.assertEqual([e["subject"] for e in got["events"]], ["classic words"])
+
+    def test_find_reads_the_named_store(self):
+        with self.named(self.classic):
+            self.assertEqual([c["thread"] for c in tc.find(["classic words"])["chats"]], [self.THREAD])
+        self.assertEqual(tc.find(["cloud words"], path=str(self.classic))["chats"], [])
+
+    def test_sync_reads_the_named_store(self):
+        ws = self.root / "ws"
+        ws.mkdir()
+        with self.named(self.classic):
+            self.assertEqual(tc.sync(ws, None, tz="UTC")["new_messages"], 1)
+        wrote = "".join(f.read_text() for f in ws.glob("*/*") if f.is_file())
+        self.assertIn("classic words", wrote)
+        self.assertNotIn("cloud words", wrote)
+
+    def test_call_account_lists_only_the_named_store(self):
+        import call_account
+        with self.named(self.classic):
+            self.assertEqual(call_account.teams_stores(), [self.classic])
 
     def test_posted_reads_the_named_store(self):
         import drafts
