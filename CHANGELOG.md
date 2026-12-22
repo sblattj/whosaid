@@ -6,8 +6,10 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.78.1] - 2026-12-22
+
 ### Fixed
-- A Teams chat or channel whose suggested replies end in the icon-only feedback button no longer blocks `drafts send` or a replacing stage with `content outside the editor (tag button, role button, in chat-pane-gutter-box)`. Only that button, in the suggestions toolbar, as a plain span of one or two svg icons, is treated as Teams' own. It refuses anywhere outside that toolbar, twice, marked expanded or pressed, or holding anything more, including places where it passed before (#321).
+- A Teams chat or channel whose suggested replies end in the icon-only feedback button no longer blocks `drafts send` or a replacing stage with `content outside the editor (tag button, role button, in chat-pane-gutter-box)`. Only that button, in the suggestions toolbar, as a plain span of one or two svg icons, is treated as Teams' own. A second one, one marked expanded or pressed, or one holding anything more is refused. So is the button outside that toolbar, including places where it was let through before. Not yet proven on a real Teams send (#321).
 
 ## [1.78.0] - 2026-12-21
 
