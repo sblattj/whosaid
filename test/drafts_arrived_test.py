@@ -13,7 +13,7 @@ import asyncio
 import http.server
 import json
 import os
-os.environ["WHOSAID_TEAMS_RELAUNCH"] = "0"  # Q849: no test may start or quit the real Teams app
+import no_real_teams  # noqa: E402,F401  (first: closes the real Teams and browser ports)
 import re
 import subprocess
 import sys
@@ -30,7 +30,7 @@ import drafts  # noqa: E402
 from mcp_gateway_test import Server, payload  # noqa: E402
 
 DRAFTS_PY = str(ROOT / "lib" / "drafts.py")
-REAL_OUTBOX = Path("~/.drafts").expanduser().resolve()
+REAL_OUTBOX = (no_real_teams.REAL_HOME / ".drafts").resolve()
 # never a real Teams app (9333) or browser (9222): the default ports point at a closed one
 os.environ["WHOSAID_TEAMS_CDP_PORT"] = "9"
 os.environ["WHOSAID_CDP_PORT"] = "9"

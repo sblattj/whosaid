@@ -3,6 +3,7 @@
 
 Run: uv run --with "mcp[cli]>=2,<3" python test/mcp_decisions_tool_test.py
 """
+import no_real_teams  # noqa: E402,F401  (first: closes the real Teams and browser ports)
 import json
 import os
 import sys

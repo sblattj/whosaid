@@ -4,6 +4,7 @@
 A loopback HTTP server stands in for Deepgram; no request ever leaves the machine and no real
 recording is used (the clips are sine tones made here with ffmpeg). A stub `uv` first on PATH
 records any attempt to start the local MLX path and fails, so a test can tell "went local"
+import no_real_teams  # noqa: E402,F401  (first: closes the real Teams and browser ports)
 from "went to the cloud" without loading a model. HOME and XDG_CONFIG_HOME point at temp dirs.
 
 Run: uv run python test/asr_cloud_test.py

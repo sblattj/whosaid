@@ -14,7 +14,7 @@ import http.server
 import io
 import json
 import os
-os.environ["WHOSAID_TEAMS_RELAUNCH"] = "0"  # Q849: no test may start or quit the real Teams app
+import no_real_teams  # noqa: E402,F401  (first: closes the real Teams and browser ports)
 import re
 import subprocess
 import sys
@@ -1365,7 +1365,7 @@ class EndToEnd(unittest.TestCase):
 
     def run_port(self, *, app_fake=None, app_port=None, browser_fake=None, env=None, extra=(), chat="Ann Lee"):
         """Run with no --cdp-port: the Teams app port and/or the browser port point at fakes.
-        The browser default (9222) is swapped for the browser fake by a thin wrapper around resolve_port."""
+        The browser port (closed in tests, no_real_teams) is swapped for the browser fake by a thin wrapper around resolve_port."""
         e = {k: v for k, v in os.environ.items() if k not in ("TEAMS_OUTBOX_LOCK", "WHOSAID_CDP_PORT",
                                                               "WHOSAID_TEAMS_CDP_PORT")}
         e["WHOSAID_STAGER_TIME_SCALE"] = "0.01"
@@ -1380,7 +1380,7 @@ class EndToEnd(unittest.TestCase):
                 "o=d.resolve_port\n"
                 "def w(a):\n"
                 "    r=o(a)\n"
-                f"    if a.cdp_port==9222: a.cdp_port={bp}\n"
+                f"    if a.cdp_port=={no_real_teams.CLOSED_PORT}: a.cdp_port={bp}\n"
                 "    return r\n"
                 "d.resolve_port=w\n"
                 "sys.exit(d.main(sys.argv[1:]))")
@@ -3388,7 +3388,8 @@ class AppOnlyPort(unittest.TestCase):
 
     def test_without_app_only_the_fallback_is_unchanged(self):
         chrome = self.fake(browser="Chrome/150.0")
-        with patch.dict(os.environ, {"WHOSAID_CDP_PORT": "", "WHOSAID_TEAMS_CDP_PORT": str(chrome.port)}):
+        with patch.dict(os.environ, {"WHOSAID_CDP_PORT": "", "WHOSAID_BROWSER_CDP_PORT": "",
+                                     "WHOSAID_TEAMS_CDP_PORT": str(chrome.port)}):
             a = ds.parse_args(["--chat", "Ann Lee", "--md", self.md])
             self.assertIs(ds.resolve_port(a), False)
             self.assertEqual(a.cdp_port, 9222)
@@ -3535,7 +3536,7 @@ class EndpointOrderQ849(unittest.TestCase):
 
 class StageFile302(unittest.TestCase):
     """#302 end to end: the real `drafts stage-file`, the real stager, fake CDP. The stager's browser fallback
-    (9222) is swapped for a fake by a wrapper around resolve_port, so no test reaches a real browser."""
+    (closed in tests, no_real_teams) is swapped for a fake by a wrapper around resolve_port."""
 
     HUMAN = "a reply I am typing by hand"
 
@@ -3581,7 +3582,7 @@ class StageFile302(unittest.TestCase):
                            "o = d.resolve_port\n"
                            "def w(a):\n"
                            "    r = o(a)\n"
-                           f"    if a.cdp_port == 9222: a.cdp_port = {bp}\n"
+                           f"    if a.cdp_port == {no_real_teams.CLOSED_PORT}: a.cdp_port = {bp}\n"
                            "    return r\n"
                            "d.resolve_port = w\n"
                            "sys.exit(d.main(sys.argv[1:]))\n")

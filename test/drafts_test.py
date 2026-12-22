@@ -4,7 +4,7 @@
 import hashlib
 import json
 import os
-os.environ["WHOSAID_TEAMS_RELAUNCH"] = "0"  # Q849: no test may start or quit the real Teams app
+import no_real_teams  # noqa: E402,F401  (first: closes the real Teams and browser ports)
 import subprocess
 import sys
 import tempfile
@@ -81,6 +81,25 @@ class DraftsBase(unittest.TestCase):
         self.agents.stop()
         self.env.stop()
         self.tmp.cleanup()
+
+    def picked_port(self, argv, env):
+        """The port the real stager would use for this command, without connecting to a browser."""
+        i = next(k for k, a in enumerate(argv) if a.endswith("drafts_stager.py"))
+        code = ("import sys, drafts_stager as d\n"
+                "a = d.parse_args(sys.argv[1:])\n"
+                "d.resolve_port(a)\n"
+                "print(a.cdp_port)")
+        r = subprocess.run([sys.executable, "-c", code, *argv[i + 1:]], capture_output=True, text=True, env=env,
+                           cwd=Path(drafts.__file__).parent, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return int(r.stdout.split()[-1])
+
+    def assert_closed(self, port):
+        import socket
+        self.assertNotIn(port, (9222, 9333))
+        with socket.socket() as s:
+            s.settimeout(2)
+            self.assertNotEqual(s.connect_ex(("127.0.0.1", port)), 0, f"port {port} is open")
 
     def stager_calls(self):
         if not self.stager_log.exists():
@@ -779,6 +798,25 @@ class ChatHistoryTest(DraftsBase):
         if edited_ms:
             seg["edited_ms"] = edited_ms
         sc.write_text(json.dumps(data))
+
+    def test_the_edit_path_cannot_reach_a_real_browser(self):
+        """No fake stager named: the edit path starts the real one, and the port that one picks must be closed."""
+        did = self.sent_draft()
+        drafts.write(did, text="Hi, can you add the two [DNS records](https://example.com/dns)?",
+                     claims=GOOD_CLAIMS["claims"] + [{"key": "d", "text": "the dns page", "kind": "code",
+                                                      "verdict": "confirmed", "evidence": "docs/dns.md"}])
+        drafts.verify(did)
+        ran, real = [], subprocess.run
+
+        def run(argv, *a, **kw):
+            if any(str(x).endswith("drafts_stager.py") for x in argv):
+                ran.append((argv, kw["env"]))
+                return subprocess.CompletedProcess(argv, 1, "", "not started: a test")
+            return real(argv, *a, **kw)
+        with patch.object(drafts.subprocess, "run", side_effect=run):
+            drafts.stage([did], ws=self.ws, edit=True)
+        self.assertEqual(len(ran), 1, "the edit path did not start the built-in stager")
+        self.assert_closed(self.picked_port(*ran[0]))
 
     def test_edit_flow_write_verify_stage_then_sent_check_sees_it_saved(self):
         did = self.sent_draft()
@@ -2333,7 +2371,7 @@ class StagerChoiceTest(DraftsBase):
 
     def test_builtin_stager_without_the_app_reports_the_browser_port(self):
         did = self.ready()
-        with patch.dict(os.environ, {"WHOSAID_DRAFTS_STAGER": ""}):
+        with patch.dict(os.environ, {"WHOSAID_DRAFTS_STAGER": "", "WHOSAID_BROWSER_CDP_PORT": ""}):
             r = drafts.stage([did], dry_run=True)
         self.assertIn("browser on port 9222", r["stager_info"]["target"])
         with patch.dict(os.environ, {"WHOSAID_DRAFTS_STAGER": "", "WHOSAID_CDP_PORT": "9555"}):
@@ -4061,7 +4099,7 @@ class StagerInfoTabTest(DraftsBase):
         with patch.dict(os.environ, {"WHOSAID_DRAFTS_STAGER": "", "WHOSAID_TEAMS_CDP_PORT": str(port)}):
             r = drafts.stage([did], dry_run=True, tab="BROWSERTAB9")
         target = r["stager_info"]["target"]
-        self.assertTrue(target.startswith("browser on port 9222, tab BROWSERTAB9"), target)
+        self.assertTrue(target.startswith(f"browser on port {no_real_teams.CLOSED_PORT}, tab BROWSERTAB9"), target)
 
     def test_an_app_tab_is_reported_as_the_app(self):
         did = self.ready()
@@ -4080,8 +4118,37 @@ class StagerInfoTabTest(DraftsBase):
             with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
                 drafts.main(["stage", did, "--dry-run", "--tab", "BROWSERTAB9"])
         self.assertNotIn("drafts_stager.py, Teams app on port", err.getvalue())
-        self.assertIn("stager: built-in drafts_stager.py, browser on port 9222, tab BROWSERTAB9", err.getvalue())
+        self.assertIn(f"stager: built-in drafts_stager.py, browser on port {no_real_teams.CLOSED_PORT}, tab BROWSERTAB9", err.getvalue())
 
+
+
+class NoRealTeamsTest(DraftsBase):
+    """A review snippet built on DraftsBase staged an edit, and the real stager fell back to the browser on 9222.
+    Whatever stager a draft test starts, the port it picks must be a closed one."""
+
+    PORTS = ("WHOSAID_TEAMS_CDP_PORT", "WHOSAID_BROWSER_CDP_PORT", "WHOSAID_CDP_PORT")
+
+    def test_every_default_port_is_closed(self):
+        for name in self.PORTS:
+            with self.subTest(name):
+                self.assert_closed(int(os.environ.get(name) or no_real_teams.CLOSED_PORT))
+        self.assertEqual(os.environ["CDP_BASE"], f"http://127.0.0.1:{no_real_teams.CLOSED_PORT}")
+
+    def test_home_and_the_drafts_folder_are_scratch(self):
+        self.assertNotEqual(Path.home(), no_real_teams.REAL_HOME)
+        self.assertNotIn(no_real_teams.REAL_HOME / ".drafts", [drafts.root(), *drafts.root().parents])
+
+    def test_every_test_that_loads_the_drafts_code_imports_the_guard_first(self):
+        import re
+        loads = re.compile(r"^\s*(?:import|from) (?:drafts\w*|teams_cache|compose_dom|mcp_server)\b", re.M)
+        missing = []
+        for f in sorted(Path(__file__).parent.glob("*_test.py")):
+            src = f.read_text()
+            m = loads.search(src)
+            g = re.search(r"^import no_real_teams\b", src, re.M)
+            if m and not (g and g.start() < m.start()):
+                missing.append(f.name)
+        self.assertEqual(missing, [])
 
 
 class NoTrailingNewlineTest(DraftsBase):

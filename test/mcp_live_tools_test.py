@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """whosaid_live_insights / whosaid_live_ask over a synthetic live session."""
+import no_real_teams  # noqa: E402,F401  (first: closes the real Teams and browser ports)
 import json
 import sys
 import tempfile

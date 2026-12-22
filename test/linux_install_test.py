@@ -17,6 +17,7 @@ on them; the Mac resolve stays the same set.
     is missing or the index can't be reached.
 """
 
+import no_real_teams  # noqa: E402,F401  (first: closes the real Teams and browser ports)
 import os
 import re
 import shutil

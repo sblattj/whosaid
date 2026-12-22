@@ -12,7 +12,7 @@ is the fake DevTools endpoint from drafts_arrived_test, which records every CDP 
 
 import json
 import os
-os.environ["WHOSAID_TEAMS_RELAUNCH"] = "0"  # Q849: no test may start or quit the real Teams app
+import no_real_teams  # noqa: E402,F401  (first: closes the real Teams and browser ports)
 import subprocess
 import sys
 import tempfile
@@ -30,7 +30,7 @@ from drafts_arrived_test import FakeTeams, page  # noqa: E402  (also points the 
 from mcp_gateway_test import Server, payload  # noqa: E402
 
 DRAFTS_PY = str(ROOT / "lib" / "drafts.py")
-REAL_OUTBOX = Path("~/.drafts").expanduser().resolve()
+REAL_OUTBOX = (no_real_teams.REAL_HOME / ".drafts").resolve()
 ME = "8:orgid:aaaaaaaa-0000-0000-0000-00000000000a"
 BOB = "8:orgid:bbbbbbbb-0000-0000-0000-00000000000b"
 NOTES = "48:notes"

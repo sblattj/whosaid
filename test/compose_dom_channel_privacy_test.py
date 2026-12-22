@@ -17,7 +17,7 @@ import json
 import os
 import random
 import re
-os.environ["WHOSAID_TEAMS_RELAUNCH"] = "0"  # no test may start or quit the real Teams app
+import no_real_teams  # noqa: E402,F401  (first: closes the real Teams and browser ports)
 import sys
 import unittest
 from contextlib import redirect_stderr, redirect_stdout

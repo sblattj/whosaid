@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """#317: the newest message of one Teams channel or thread, from the cache. Made-up data only."""
+import no_real_teams  # noqa: E402,F401  (first: closes the real Teams and browser ports)
 import contextlib
 import io
 import json

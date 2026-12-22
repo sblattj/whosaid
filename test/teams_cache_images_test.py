@@ -3,6 +3,7 @@
 with a local copy when the app's CacheStorage holds the image. Synthetic data only."""
 from __future__ import annotations
 
+import no_real_teams  # noqa: E402,F401  (first: closes the real Teams and browser ports)
 import contextlib
 import io
 import json

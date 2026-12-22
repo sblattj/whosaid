@@ -6,6 +6,7 @@ Set WHOSAID_TEAMS_CACHE_IT=1 to also smoke-read this Mac's real Teams calendar (
 """
 from __future__ import annotations
 
+import no_real_teams  # noqa: E402,F401  (first: closes the real Teams and browser ports)
 import io
 import json
 import os

@@ -13,7 +13,7 @@ import asyncio
 import hashlib
 import json
 import os
-os.environ["WHOSAID_TEAMS_RELAUNCH"] = "0"  # Q849: no test may start or quit the real Teams app
+import no_real_teams  # noqa: E402,F401  (first: closes the real Teams and browser ports)
 import subprocess
 import sys
 import tempfile

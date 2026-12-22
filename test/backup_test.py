@@ -19,6 +19,7 @@ Run:
 
 from __future__ import annotations
 
+import no_real_teams  # noqa: E402,F401  (first: closes the real Teams and browser ports)
 import datetime as dt
 import hashlib
 import io

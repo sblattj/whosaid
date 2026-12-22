@@ -4,6 +4,7 @@ the running app's DevTools port (only Runtime.evaluate, a GET, Teams image hosts
 DevTools endpoint stands in for Teams: synthetic data only, never a real tenant. Needs websockets."""
 from __future__ import annotations
 
+import no_real_teams  # noqa: E402,F401  (first: closes the real Teams and browser ports)
 import base64
 import contextlib
 import http.server
