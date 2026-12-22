@@ -108,9 +108,9 @@ class ChannelCase(unittest.TestCase):
         f.write_text(json.dumps(rec))
         return f
 
-    def send(self, target, *extra, **over):
+    def send(self, target, *extra, receipt=None, **over):
         p = subprocess.run([str(ROOT / "whosaid"), "drafts", "send", "ob-7f3a", "--snapshot", "--approval-file",
-                            str(self.receipt(target, **over)), "--cdp-port", str(self.f.port), *extra],
+                            str(receipt or self.receipt(target, **over)), "--cdp-port", str(self.f.port), *extra],
                            env={**os.environ, "WHOSAID_PYTHON": sys.executable}, capture_output=True, text=True,
                            timeout=90)
         self.assertTrue(p.stdout.strip(), p.stderr)
@@ -307,6 +307,45 @@ class SendRefusals(ChannelCase):
                     self.refused(out, "changed during send")
                 else:  # the control: the same receipt written again
                     self.assertEqual(out["exit"], 0, out)
+
+    def test_an_attachment_changed_while_it_is_sending(self):
+        # the approved file is in the box; the receipt then names other bytes under the same name
+        chip = ("const w=document.createElement('div'),g=document.createElement('div');w.setAttribute('data-tid','file-well');"
+                "g.setAttribute('role','group');g.setAttribute('aria-label','page.html');w.append(g);ed.after(w);"
+                "[...document.querySelectorAll('#compose button')].pop().addEventListener('click',()=>w.remove())")
+        page = self.root / "page.html"
+
+        def receipt(target, text, mentions):
+            page.write_text(text)
+            over = {"attachments": [{"name": "page.html", "path": str(page),
+                                     "hash": hashlib.sha256(page.read_bytes()).hexdigest()}]}
+            f = self.receipt(target, **over)
+            if not mentions:  # a receipt may leave them out
+                rec = json.loads(f.read_text())
+                del rec["mentions"]
+                f.write_text(json.dumps(rec))
+            return f
+
+        for target in (POST, REPLY):
+            for mentions in (True, False):
+                for text in ("<html>other</html>", "<html>approved</html>"):
+                    with self.subTest(kind=target["kind"], mentions=mentions, text=text):
+                        self.ready(target)
+                        self.js(chip)
+                        ask, changed = self.f.ask, []
+
+                        def hooked(q):
+                            if "/*op:title*/" in q.get("eval", "") and not changed:
+                                changed.append(receipt(target, text, mentions))
+                            return ask(q)
+                        self.f.ask = hooked
+                        f = receipt(target, "<html>approved</html>", mentions)
+                        out = self.send(target, receipt=f)
+                        self.assertTrue(changed)
+                        if "other" in text:
+                            self.refused(out, "changed during send")
+                        else:  # the control: the same file written again
+                            self.assertEqual((out["exit"], out["sent"]), (0, True), out)
 
     def test_not_confirmed(self):
         for target in (POST, REPLY):
