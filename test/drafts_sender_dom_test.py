@@ -1296,12 +1296,6 @@ class SuggestedReplyFeedbackButtonAgainstFixtureDom(LiveTeamsFooterAgainstFixtur
     def flags(self):
         return self.f.ask({"eval": "[window.fixtureSuggestionPressed, window.fixtureFeedbackPressed]"})["value"]
 
-    def fresh(self, edit):
-        case = SuggestedReplyFeedbackButtonAgainstFixtureDom("run")
-        case.setUp()
-        case.edit_fixture(FEEDBACK + edit)
-        return case
-
     def test_the_captured_toolbar_sends_and_only_send_is_pressed(self):
         self.edit_fixture(FEEDBACK)
         r = self.send(dry_run=True)
@@ -1337,19 +1331,19 @@ class SuggestedReplyFeedbackButtonAgainstFixtureDom(LiveTeamsFooterAgainstFixtur
             "two of them": "row.append(fb.cloneNode(true))",
             "text in the span": span + "sp.append('Fixture')",
             "text in the button": "fb.append('Fixture')",
-            "an image": span + "sp.append(document.createElement('img'))",
+            "an image": span + "sp.lastElementChild.replaceWith(document.createElement('img'))",
             "a background picture": span + "sp.style.backgroundImage='url(\"https://example.com/i.png\")'",
-            "a link": span + "const a=document.createElement('a');a.href='https://example.com';sp.append(a)",
-            "a field": span + "sp.append(document.createElement('input'))",
+            "a link": span + "const a=document.createElement('a');a.href='https://example.com';sp.lastElementChild.replaceWith(a)",
+            "a field": span + "sp.lastElementChild.replaceWith(document.createElement('input'))",
             "an editable box": span + "sp.setAttribute('contenteditable','true')",
             "a textbox role": span + "sp.setAttribute('role','textbox')",
             "a file chip": span + "const c=document.createElement('div');c.setAttribute('data-tid','file-chiclet-x');"
-                           "sp.append(c)",
-            "an unknown child": span + "sp.append(document.createElement('editor-quote-card'))",
+                           "sp.lastElementChild.replaceWith(c)",
+            "an unknown child": span + "sp.lastElementChild.replaceWith(document.createElement('editor-quote-card'))",
             "a second span": "fb.append(document.createElement('span'))",
             "no span": "fb.replaceChildren(...fb.querySelectorAll('svg'))",
             "an empty span": span + "sp.replaceChildren()",
-            "a box in the span": span + "sp.append(document.createElement('div'))",
+            "a box in the span": span + "sp.lastElementChild.replaceWith(document.createElement('div'))",
             "svg text": span + "sp.querySelectorAll('svg')[1].append("
                         "document.createElementNS('http://www.w3.org/2000/svg','text'))",
             "svg foreign object": span + "sp.querySelectorAll('svg')[1].append("
@@ -1397,10 +1391,15 @@ class SuggestedReplyFeedbackButtonAgainstFixtureDom(LiveTeamsFooterAgainstFixtur
             "a chip id on the svg": span + "sp.lastElementChild.setAttribute('data-tid','file-chiclet-x')",
             "a control id on the path": span + "sp.querySelector('path').setAttribute('data-tid',"
                                         "'sendMessageCommands-send')",
-            "a button role on the svg": span + "sp.lastElementChild.setAttribute('role','button')",
+            "a button role on the svg": span + "sp.lastElementChild.setAttribute('role','link')",
             "a role on the path": span + "sp.querySelector('path').setAttribute('role','link')",
             "expanded in capitals": "fb.setAttribute('aria-expanded','TRUE')",
             "pressed": "fb.setAttribute('aria-pressed','true')",
+            "the toolbar inside a chip, outside the gutter":
+                "const c=document.createElement('div');c.setAttribute('data-tid','file-chiclet-x');c.append(bar);"
+                "document.querySelector('[data-tid=chat-pane-compose-message-footer]').append(c)",
+            "icons that are not svg": span + "const x=document.createElement('svg');"
+                                      "x.append(document.createElement('path'));sp.lastElementChild.replaceWith(x)",
             "plain popup boxes in the toolbar":
                 "const m=document.createElement('div');m.innerHTML='<div><button>Fixture choice</button></div>';"
                 "bar.append(m)",
@@ -1424,6 +1423,12 @@ class SuggestedReplyFeedbackButtonAgainstFixtureDom(LiveTeamsFooterAgainstFixtur
                 self.assertIn("content outside the editor", r["error"])
                 self.assertNotIn("Fixture", r["error"])
         self.assertEqual(self.inputs(), [])
+
+    def test_the_button_left_alone_in_the_toolbar_is_still_teams_own(self):
+        # Teams may clear the suggestions and keep the button; refusing then would report a sent message unconfirmed.
+        self.edit_fixture(FEEDBACK + "row.querySelectorAll('button:not([data-tid])').forEach(b=>b.remove())")
+        r = self.send()
+        self.assertEqual((r["exit"], r["sent"]), (0, True), r)
 
     def test_the_popup_over_send_refuses_before_any_press(self):
         self.edit_fixture(FEEDBACK + "const m=document.createElement('div');document.body.append(m);"
