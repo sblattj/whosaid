@@ -2452,6 +2452,8 @@ JS_COMPOSE_STATE = (
     // A button's icon as Teams draws it (live, 2026-12): a text-free span role=img that holds only svg elements.
     const iconImage = n => n.matches('span[role~="img" i]') && textFree(n) && n.children.length>0 &&
       [...n.childNodes].every(c => blank(c) || (c.namespaceURI===svgNamespace && c.localName==='svg'));
+    // Teams' feedback button under its suggested replies; only feedbackButton (in smartItem) lets it through.
+    const FEEDBACK='[data-tid="sr-feedback-trigger"]';
     const buttonContent = (n,labeled,icons,formatText) => {
       if (n.nodeType===Node.COMMENT_NODE) return null;
       if (n.nodeType===Node.TEXT_NODE) {
@@ -2465,6 +2467,7 @@ JS_COMPOSE_STATE = (
       }
       if (n.nodeType!==Node.ELEMENT_NODE) return n.parentElement;
       if (n.namespaceURI!==htmlNamespace && n.namespaceURI!==svgNamespace) return n;
+      if (n.matches(FEEDBACK)) return n;
       if (extra(n,icons,n.matches('svg') || iconImage(n))) return n;
       if (n.matches('input,select,textarea')) return labeled && !formatText && allowedFileInput(n) ? null : n;
       if (n.matches('img,image,iframe,frame,canvas,video,audio,embed,object,svg text,foreignObject,' +
@@ -2581,17 +2584,30 @@ JS_COMPOSE_STATE = (
     // suggestion goes out only when pressed: the sender presses Send alone, and a pressed suggestion's text lands in
     // the editor, where the text check compares it with the draft. Inside the toolbar only Tabster dummies, plain
     // wrapper boxes and suggestion buttons holding text-only plain boxes pass; a link, picture, field, card, chip,
-    // loose text or any other element still refuses.
+    // loose text or any other element still refuses. One button has no text (live, 2026-12): the feedback button,
+    // exactly a plain span of path-only svg icons; anywhere else, twice, or opened (aria-expanded) it refuses.
     const smartReplies = n => n.matches('div[data-tid="smart-replies-renderer"][role="toolbar"]') &&
       !!n.parentElement && !!n.parentElement.closest(GUTTER) && !n.contains(e) && !n.matches(chips) && !extra(n);
-    const suggestion = n => n.matches(button) && !n.matches('a,input,'+controls+','+chips) && !extra(n) &&
+    const suggestion = n => n.matches(button) && !n.matches('a,input,'+FEEDBACK+','+controls+','+chips) && !extra(n) &&
       !!n.textContent.trim() && [...n.querySelectorAll('*')].every(d => plainBox(d) && !pictured(d) &&
         !d.shadowRoot && !d.matches(button+','+chips) && !d.hasAttribute('data-tid') && !d.hasAttribute('role'));
+    const elementsOnly = n => [...n.childNodes].every(c => blank(c) || c.nodeType===Node.ELEMENT_NODE);
+    const svgPart = (n,name) => n.namespaceURI===svgNamespace && n.localName===name && !n.shadowRoot;
+    const svgIcon = n => svgPart(n,'svg') && !extra(n,false,true) && elementsOnly(n) &&
+      [...n.children].every(p => svgPart(p,'path') && !extra(p) && p.childNodes.length===0);
+    const feedbackButton = n => {
+      if (!n.matches('button[role="button"]'+FEEDBACK) || n.matches(controls+','+chips) || extra(n) ||
+          n.getAttribute('aria-expanded')==='true' || !elementsOnly(n) || n.children.length!==1 ||
+          n.closest('[data-tid="smart-replies-renderer"]').querySelectorAll(FEEDBACK).length!==1) return false;
+      const s=n.children[0];
+      return s.localName==='span' && untagged(s) && !s.hasAttribute('role') && elementsOnly(s) &&
+        s.children.length>0 && [...s.children].every(svgIcon);
+    };
     const smartItem = n => {
       if (blank(n)) return null;
       if (n.nodeType !== Node.ELEMENT_NODE) return n.parentElement;
       if (n.namespaceURI!==htmlNamespace) return n;
-      if (tabsterDummy(n) || suggestion(n)) return null;
+      if (tabsterDummy(n) || suggestion(n) || feedbackButton(n)) return null;
       if (n.matches('div,span') && untagged(n) && !n.hasAttribute('role')) return unexpectedChild(n,smartItem);
       return n;
     };
@@ -2609,6 +2625,7 @@ JS_COMPOSE_STATE = (
       if (n.namespaceURI!==htmlNamespace) return n;
       if (tabsterDummy(n)) return null;
       if (smartReplies(n)) return unexpectedChild(n,smartItem);
+      if (n.matches(FEEDBACK)) return n;
       if (editorHelper(n) || viewportStyle(n)) return null;
       if (gutterPicture(n) || hintBlock(n)) return null;
       if (noticeBox(n)) return unexpectedChild(n,noticeItem);

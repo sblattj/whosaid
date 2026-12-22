@@ -20,6 +20,7 @@ All notable changes to whosaid are documented here. This project adheres to
 - `whosaid teams compose-dom capture` keeps only known interface words in a control's name, element name, role and `contenteditable`; anything else prints as `?` (#317).
 
 ### Fixed
+- A Teams chat or channel whose suggested replies end in the icon-only feedback button no longer blocks `drafts send` or a replacing stage with `content outside the editor (tag button, role button, in chat-pane-gutter-box)`. Only that button, as a plain span of svg icons inside the suggested replies toolbar, is treated as Teams' own. The same button anywhere else, twice, opened, or holding anything more refuses, including places where it passed before (#321).
 - A mention of a name ending in L can be staged.
 - `drafts send` accepts the code block Teams' own compose editor makes (its `pre` carries language and
   `skipProofing` classes, an `itemid` and `spellcheck="false"`) instead of refusing `class on pre`. Code block

@@ -1269,6 +1269,137 @@ class SuggestedRepliesAndZoomedDummiesAgainstFixtureDom(LiveTeamsFooterAgainstFi
         self.assertEqual(drafts.send_log(), [])
 
 
+# Teams' suggested replies with the feedback button (live, 2026-12): the toolbar holds a Tabster dummy, a box with
+# three text buttons and a fourth, icon-only button data-tid=sr-feedback-trigger (a plain span holding two svg icons,
+# the first display:none), and another dummy. Pressing any of them flags the window.
+FEEDBACK = (TABSTER_DUMMY +
+    "window.fixtureSuggestionPressed=false;window.fixtureFeedbackPressed=false;"
+    "const bar=document.createElement('div');bar.setAttribute('data-tid','smart-replies-renderer');"
+    "bar.setAttribute('role','toolbar');const wrap=document.createElement('div');"
+    "const row=document.createElement('div');wrap.append(row);"
+    "for(const t of ['Sounds good','Thanks!','Will do']){const b=document.createElement('button');"
+    "b.textContent=t;b.addEventListener('click',()=>{window.fixtureSuggestionPressed=true;"
+    "ed.innerHTML='<p>'+t+'</p>'});row.append(b);}"
+    "const fb=document.createElement('button');fb.type='button';fb.className='fui-Button';"
+    "fb.setAttribute('data-tid','sr-feedback-trigger');fb.setAttribute('role','button');"
+    "fb.setAttribute('aria-label','Give feedback');"
+    "fb.innerHTML='<span><svg style=\"display: none;\"><path d=\"M0 0\"></path></svg>"
+    "<svg><path d=\"M0 0\"></path></svg></span>';"
+    "fb.addEventListener('click',()=>{window.fixtureFeedbackPressed=true});row.append(fb);"
+    "bar.append(dummy(),wrap,dummy());gutter.append(bar);")
+FEEDBACK_REFUSAL = "content outside the editor (tag button, role button, in chat-pane-gutter-box)"
+
+
+class SuggestedReplyFeedbackButtonAgainstFixtureDom(LiveTeamsFooterAgainstFixtureDom):
+    """Q1457: the feedback button in Teams' suggested replies is chrome, only as captured and only in that toolbar."""
+
+    def flags(self):
+        return self.f.ask({"eval": "[window.fixtureSuggestionPressed, window.fixtureFeedbackPressed]"})["value"]
+
+    def fresh(self, edit):
+        case = SuggestedReplyFeedbackButtonAgainstFixtureDom("run")
+        case.setUp()
+        case.edit_fixture(FEEDBACK + edit)
+        return case
+
+    def test_the_captured_toolbar_sends_and_only_send_is_pressed(self):
+        self.edit_fixture(FEEDBACK)
+        r = self.send(dry_run=True)
+        self.assertEqual(r.get("result"), "dry-run", r)
+        self.assert_confirmed_send()  # one press
+        self.assertEqual(self.flags(), [False, False])
+        self.assertFalse([1 for m, _ in self.inputs() if m != "Input.dispatchMouseEvent"], "a non-mouse input")
+        self.edit_fixture("document.querySelector('[data-tid=sr-feedback-trigger]').click()")
+        self.assertEqual(self.flags(), [False, True], "the flag can trip, so the check above can fail")
+
+    def test_the_captured_toolbar_passes_a_replacing_stage(self):
+        self.edit_fixture(FEEDBACK)
+        md = str(drafts.ddir(self.did) / "draft.md")
+        # the box holds the earlier stage, so the replacing stage has to read it (the only stage step that does)
+        self.assertTrue(self.f.ask({"eval": "!!document.querySelector('#compose [data-tid=ckeditor]')"
+                                            ".textContent.trim()"})["value"])
+        lockd = Path(self.tmp.name) / "lock2"
+        lockd.mkdir()
+        r = subprocess.run([sys.executable, STAGER, "--chat", "Ann Lee", "--thread-id", ANN, "--md", md,
+                            "--mention", "Ana B", "--replace-if-box-md", md, "--replace-if-box-mention", "Ana B",
+                            "--cdp-port", str(self.f.port)], capture_output=True, text=True, timeout=90,
+                           env={**os.environ, "TEAMS_OUTBOX_LOCK": str(lockd)})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.flags(), [False, False])
+
+    def test_feedback_button_look_alikes_still_refuse(self):
+        span = "const sp=fb.querySelector('span');"
+        cases = {
+            "outside the toolbar": "gutter.append(fb)",
+            "outside the toolbar, in the bottom toolbar":
+                "document.querySelector('[data-tid=simplified-compose-bottom-toolbar]').append(fb)",
+            "outside the gutter": "document.querySelector('[data-tid=chat-pane-compose-message-footer]').append(fb)",
+            "two of them": "row.append(fb.cloneNode(true))",
+            "text in the span": span + "sp.append('Fixture')",
+            "text in the button": "fb.append('Fixture')",
+            "an image": span + "sp.append(document.createElement('img'))",
+            "a background picture": span + "sp.style.backgroundImage='url(\"https://example.com/i.png\")'",
+            "a link": span + "const a=document.createElement('a');a.href='https://example.com';sp.append(a)",
+            "a field": span + "sp.append(document.createElement('input'))",
+            "an editable box": span + "sp.setAttribute('contenteditable','true')",
+            "a textbox role": span + "sp.setAttribute('role','textbox')",
+            "a file chip": span + "const c=document.createElement('div');c.setAttribute('data-tid','file-chiclet-x');"
+                           "sp.append(c)",
+            "an unknown child": span + "sp.append(document.createElement('editor-quote-card'))",
+            "a second span": "fb.append(document.createElement('span'))",
+            "no span": "fb.replaceChildren(...fb.querySelectorAll('svg'))",
+            "an empty span": span + "sp.replaceChildren()",
+            "a box in the span": span + "sp.append(document.createElement('div'))",
+            "svg text": span + "sp.querySelectorAll('svg')[1].append("
+                        "document.createElementNS('http://www.w3.org/2000/svg','text'))",
+            "svg foreign object": span + "sp.querySelectorAll('svg')[1].append("
+                        "document.createElementNS('http://www.w3.org/2000/svg','foreignObject'))",
+            "svg image": span + "sp.querySelectorAll('svg')[1].append("
+                        "document.createElementNS('http://www.w3.org/2000/svg','image'))",
+            "generated text": "fb.setAttribute('data-fixture-before','\"Fixture\"')",
+            "no role": "fb.removeAttribute('role')",
+            "another role": "fb.setAttribute('role','link')",
+            "not a button": "const d=document.createElement('div');for(const a of fb.attributes)"
+                            "d.setAttribute(a.name,a.value);d.append(...fb.childNodes);fb.replaceWith(d)",
+            "another data-tid": "fb.setAttribute('data-tid','sr-feedback-other')",
+            "no data-tid": "fb.removeAttribute('data-tid')",
+            "another icon-only button": "const o=fb.cloneNode(true);o.removeAttribute('data-tid');row.append(o)",
+            "feedback popup open": "fb.setAttribute('aria-expanded','true')",
+            "feedback popup in the toolbar": "const m=document.createElement('div');m.setAttribute('role','dialog');"
+                                             "bar.append(m)",
+            "feedback popup in the gutter": "const m=document.createElement('div');m.setAttribute('role','dialog');"
+                                            "m.innerHTML='<button>Fixture choice</button>';gutter.append(m)",
+        }
+        for name, edit in cases.items():
+            with self.subTest(name):
+                case = self.fresh(edit)
+                try:
+                    r = case.send(dry_run=True)
+                    self.assertEqual((r["exit"], r["sent"]), (1, False), r)
+                    self.assertIn("content outside the editor", r["error"])
+                    self.assertNotIn("Fixture", r["error"])
+                    self.assertEqual(case.inputs(), [])
+                finally:
+                    case.tearDown()
+
+    def test_the_popup_over_send_refuses_before_any_press(self):
+        self.edit_fixture(FEEDBACK + "const m=document.createElement('div');document.body.append(m);"
+                          "document.elementFromPoint=()=>m")
+        r = self.send()
+        self.assertEqual((r["exit"], r["sent"]), (1, False), r)
+        self.assertIn("the Send control no longer matches the approved chat or is covered", r["error"])
+        self.assertEqual(sum(p.get("type") == "mousePressed" for _, p in self.inputs()), 0)
+
+    def test_a_pressed_suggestion_fails_the_text_check(self):
+        self.edit_fixture(FEEDBACK + "row.querySelector('button').click()")
+        self.assertEqual(self.flags(), [True, False])
+        r = self.send()
+        self.assertEqual((r["exit"], r["sent"]), (1, False), r)
+        self.assertIn("the compose box text differs from the staged draft", r["error"])
+        self.assertNotIn("content outside the editor", r["error"])
+        self.assertEqual(self.inputs(), [])
+
+
 # A picked @mention as the Teams compose editor holds it (#287, read-only probe of a live compose box on 1.70.2:
 # tags, class names and attribute names only): <readonly class="skipProofing" itemtype=".../Mention"
 # spellcheck="false"> holding one <mention aria-label mri type> per word of the name. The fixture's picker puts

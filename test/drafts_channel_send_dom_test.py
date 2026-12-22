@@ -171,6 +171,30 @@ class Sends(ChannelCase):
                 self.assertEqual((self.presses(), drafts.send_log()), ([], []))
 
 
+# Teams' suggested replies with the icon-only feedback button (Q1457), in a gutter beside the channel's box.
+FEEDBACK = ("ed.insertAdjacentHTML('afterend','<div data-tid=\"chat-pane-gutter-box\">"
+            "<div data-tid=\"smart-replies-renderer\" role=\"toolbar\"><div><div><button>Sounds good</button>"
+            "<button data-tid=\"sr-feedback-trigger\" role=\"button\"><span><svg><path></path></svg></span></button>"
+            "</div></div></div></div>')")
+
+
+class SuggestedReplyFeedbackButton(ChannelCase):
+    def test_a_post_and_a_reply_with_the_feedback_button_are_sent(self):
+        for target in (POST, REPLY):
+            with self.subTest(target["kind"]):
+                self.ready(target)
+                self.js(FEEDBACK)
+                out = self.send(target)
+                self.assertEqual((out["exit"], out["result"]), (0, "sent"), out)
+                self.assertEqual(sum(p.get("type") == "mousePressed" for _, p in self.f.calls[self.mark:]), 1)
+
+    def test_the_feedback_button_outside_the_toolbar_refuses(self):
+        self.ready(POST)
+        self.js(FEEDBACK + ";const g=document.querySelector('[data-tid=chat-pane-gutter-box]');"
+                "g.append(g.querySelector('[data-tid=sr-feedback-trigger]'))")
+        self.refused(self.send(POST), "unexpected elements or formatting")
+
+
 class SendRefusals(ChannelCase):
     def test_a_reply_box_is_not_a_new_post(self):
         self.ready(REPLY)
