@@ -227,6 +227,25 @@ class AttachedFiles(unittest.TestCase):
                     "file:///etc/hosts", "data:image/png;base64,AAAA", 7):
             self.assertIsNone(url(bad), repr(bad))
         self.assertIsNone(url(SHOT, objectUrl=SHOT), "the link to the file itself is never given")
+        own = "https://sp.test/sites/a/my file.pdf"
+        for same in ("https://sp.test/sites/a/my%20file.pdf?web=1", "https://SP.test/sites/a/my%20file.pdf#x"):
+            self.assertIsNone(url(same, objectUrl=own), same)
+            self.assertIsNone(url(same, fileInfo={"fileUrl": own}), same)
+        self.assertIsNotNone(url("https://sp.test/sites/a/thumb.png?f=my%20file.pdf", objectUrl=own), "control")
+        longest = "https://x.test/" + "a" * (tc.PREVIEW_URL_MAX - 15)
+        self.assertIsNotNone(url(longest), "control")
+        self.assertIsNone(url(longest + "a"), "one letter too long")
+
+    def test_a_name_with_nothing_to_see_is_unnamed(self):
+        for blank in ("\u034f", "\ufe0f", "\u17b4", "\u180b", "\U000e0100", " \u034f \ufe0f"):
+            self.assertEqual(tc.clean_file_name(blank), "unnamed file", ascii(blank))
+        self.assertEqual(tc.clean_file_name("re\u0301sume\u0301.pdf"), "re\u0301sume\u0301.pdf")
+
+    def test_a_giant_name_is_cut_before_it_is_cleaned(self):
+        with patch.object(tc.unicodedata, "category", side_effect=tc.unicodedata.category) as looked:
+            got = tc.clean_file_name("a" * 1_000_000 + ".pdf")
+        self.assertTrue(got.endswith(".pdf") and len(got) == tc.FILE_NAME_MAX, got)
+        self.assertLess(looked.call_count, 20_000)
 
     def test_odd_text_from_the_store_never_breaks_a_read(self):
         """A half surrogate can't be written as UTF-8: the read must still work, only uncached."""
@@ -243,6 +262,7 @@ class AttachedFiles(unittest.TestCase):
         m = tc.decode(with_files("", [{"fileName": f"{i}.pdf"} for i in range(500)]))["messages"][0]
         self.assertTrue(m["text"].endswith("[file: 19.pdf] and 480 more files"), m["text"][-60:])
         self.assertEqual(len(m["files"]), 500)
+        self.assertTrue(tc.file_label([{"name": "a"}] * 21).endswith("[file: a] and 1 more file"))
 
     def test_plain_live_names_the_files_after_the_text(self):
         data = tc.decode(with_files("<p>see this</p>", [self.DOC, self.PIC]))
@@ -491,6 +511,11 @@ class HttpCachePictures(unittest.TestCase):
                                  "objects": {OBJ: [[float("inf"), "a_0"]]}})):
             (self.out / "teams-image-index.json").write_text(junk)
             self.assertIsNotNone(self.look()[0]["path"], junk)
+        (self.out / "teams-image-index.json").write_text(json.dumps(
+            {"version": 1, "folder": str(self.http), "seen": [1, "a_0"], "bad": {}, "mtime_ns": 1, "objects": {}}))
+        with patch.object(tc, "HTTP_SCAN_SECONDS", -1):  # stopped at once: what was read is saved as it is
+            self.assertIsNone(self.look()[0]["path"])
+        self.assertIsNotNone(self.look()[0]["path"])
 
     def test_the_best_view_wins(self):
         self.put(1, AMS.replace("imgo", "small"), PNG + b"small")
@@ -518,6 +543,43 @@ class HttpCachePictures(unittest.TestCase):
         got, seen = self.reads(self.look)
         self.assertEqual((bool(got[0]["path"]), seen), (True, [f"{10:016x}_0"]))
 
+    def test_an_entry_that_could_not_be_opened_is_tried_again(self):
+        """Permission given back, or a passing "too many open files": neither changes the entry's own time."""
+        f = self.put(1, AMS, PNG)
+        f.chmod(0)
+        self.assertIsNone(self.look()[0]["path"])
+        self.put(2, "https://a.example.test/app.js", b"js")
+        self.assertIsNone(self.look()[0]["path"])
+        f.chmod(0o600)
+        self.assertIsNotNone(self.look()[0]["path"])
+
+    def test_a_folder_whose_entries_could_not_be_looked_at_is_tried_again(self):
+        self.put(1, AMS, PNG)
+        self.http.chmod(0o444)  # its names can be listed, nothing more
+        try:
+            self.assertIsNone(self.look()[0]["path"])
+        finally:
+            self.http.chmod(0o755)
+        self.assertIsNotNone(self.look()[0]["path"])
+
+    def test_one_failed_open_does_not_lose_what_was_known(self):
+        self.put(1, AMS, PNG)
+        self.assertIsNotNone(self.look()[0]["path"])
+        self.put(2, AMS2, PNG + b"2")
+        with patch.object(tc, "_cache_key", side_effect=OSError(24, "Too many open files")):
+            self.assertIsNotNone(self.look()[0]["path"])
+        self.assertIsNotNone(self.look(img(AMS2, OBJ2))[0]["path"])
+
+    def test_the_index_forgets_unreadable_entries_the_app_dropped(self):
+        f = self.http / f"{1:016x}_0"
+        f.write_bytes(b"short")
+        self.look()
+        index = self.out / "teams-image-index.json"
+        self.assertEqual(list(json.loads(index.read_text())["bad"]), [f.name])
+        f.unlink()
+        self.look()
+        self.assertEqual(json.loads(index.read_text())["bad"], {})
+
     def test_an_unreadable_service_worker_folder_is_null(self):
         self.put(1, AMS, PNG)
         with patch.object(tc.Path, "is_dir", side_effect=PermissionError("not permitted")):
@@ -526,7 +588,9 @@ class HttpCachePictures(unittest.TestCase):
     def test_a_huge_folder_stops_at_the_limit_and_the_next_run_goes_on(self):
         for i in range(30):
             self.put(i, f"https://a.example.test/{i}.js", b"js")
-        self.put(99, AMS, PNG)
+        with os.scandir(self.http) as entries:  # the picture goes in the entry the folder lists last
+            last = [e.name for e in entries][-1]
+        self.put(int(last[:-2], 16), AMS, PNG)
         clock, real = [0.0], tc._cache_key
 
         def slow(f):
@@ -542,7 +606,7 @@ class HttpCachePictures(unittest.TestCase):
                 if found:
                     break
             self.assertTrue(found, "each run goes on where the last one stopped")
-        self.assertLessEqual(runs, 4)
+        self.assertIn(runs, (3, 4))
 
 
 if __name__ == "__main__":

@@ -60,6 +60,7 @@ import unicodedata
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
+from urllib.parse import unquote
 
 _LIB = Path(__file__).resolve().parent
 sys.path.insert(0, str(_LIB))
@@ -445,18 +446,29 @@ _BLANK_LETTERS = str.maketrans("", "", "\u115f\u1160\u2800\u3164\uffa0")  # lett
 def clean_file_name(name: str) -> str:
     """A file name safe to print and to put in a "[file: name]" label: it is whatever its sender typed. One line,
     no control or invisible direction characters, round brackets for square ones, the middle cut when too long."""
+    if len(name) > 4096:
+        name = name[:2048] + name[-2048:]
     s = " ".join(name.translate(_BLANK_LETTERS).split())
     s = "".join(c for c in s if unicodedata.category(c) not in ("Cc", "Cf", "Cs", "Co", "Cn"))
     s = " ".join(s.replace("[", "(").replace("]", ")").split())
     if len(s) > FILE_NAME_MAX:
         s = s[:FILE_NAME_MAX - 13] + "\u2026" + s[-12:]
-    return s or "unnamed file"
+    return s if any(unicodedata.category(c)[0] not in "MZ" for c in s) else "unnamed file"  # marks alone show nothing
 
 
 def file_label(files: list[dict]) -> str:
     """"[file: name] [file: name]", for a message's files."""
     more = len(files) - FILE_LABELS
-    return " ".join(f"[file: {f['name']}]" for f in files[:FILE_LABELS]) + (f" and {more} more files" if more > 0 else "")
+    return " ".join(f"[file: {f['name']}]" for f in files[:FILE_LABELS]) + (
+        f" and {more} more file{'s' if more > 1 else ''}" if more > 0 else "")
+
+
+PREVIEW_URL_MAX = 2048
+
+
+def _bare_url(url) -> str | None:
+    """A link without its query, fragment, letter case and escapes, to tell whether two name the same file."""
+    return unquote(re.split(r"[?#]", url, maxsplit=1)[0]).casefold() if isinstance(url, str) else None
 
 
 def file_refs(props: dict) -> list[dict]:
@@ -473,7 +485,8 @@ def file_refs(props: dict) -> list[dict]:
     for f in files if isinstance(files, list) else []:
         if not isinstance(f, dict):
             continue
-        links = [f.get("objectUrl"), f.get("fileUrl")]
+        info = f.get("fileInfo") if isinstance(f.get("fileInfo"), dict) else {}
+        links = [d.get(k) for d in (f, info) for k in ("objectUrl", "fileUrl", "shareUrl")]
         name = next((n for n in (f.get("fileName"), f.get("title")) if isinstance(n, str) and n.strip()), "")
         if not (name or f.get("fileType") or f.get("type") or any(links)):
             continue
@@ -481,8 +494,9 @@ def file_refs(props: dict) -> list[dict]:
         ext = ext.lower().lstrip(".") if isinstance(ext, str) else ""
         shot = f.get("filePreview")
         url = shot.get("previewUrl") if isinstance(shot, dict) else None
-        if not isinstance(url, str) or not re.fullmatch(r"https?://[!-~]+", url) or url in links:
-            url = None  # printed as is, so plain ASCII; and never the file's own link
+        if (not isinstance(url, str) or len(url) > PREVIEW_URL_MAX or not re.fullmatch(r"https?://[!-~]+", url)
+                or _bare_url(url) in map(_bare_url, links)):
+            url = None  # printed as is, so short plain ASCII; and never the file's own link
         out.append({"name": clean_file_name(name), "type": ext if re.fullmatch(r"[a-z0-9_+-]{1,12}", ext) else None,
                     "preview": image_ref({"src": url, "alt": None}) if url else None})
     return out
@@ -804,17 +818,15 @@ def images_out_dir() -> Path:
 
 
 def _cache_key(f: Path) -> str | None:
-    try:
-        with open(f, "rb") as fh:
-            head = fh.read(_SC_HEADER)
-            if len(head) < _SC_HEADER:
-                return None
-            magic, _ver, klen, _kh = struct.unpack_from("<QIII", head)
-            if magic != _SC_MAGIC or not 0 < klen < 16384:
-                return None
-            return fh.read(klen).decode("utf-8", "replace")
-    except OSError:
-        return None
+    """The key of one Simple Cache entry, or None when its header is torn. OSError when it can't be read."""
+    with open(f, "rb") as fh:
+        head = fh.read(_SC_HEADER)
+        if len(head) < _SC_HEADER:
+            return None
+        magic, _ver, klen, _kh = struct.unpack_from("<QIII", head)
+        if magic != _SC_MAGIC or not 0 < klen < 16384:
+            return None
+        return fh.read(klen).decode("utf-8", "replace")
 
 
 def _cache_body(f: Path) -> bytes | None:
@@ -968,7 +980,8 @@ class HttpImageIndex:
     The folder holds thousands of entries named by a hash of their key, so an entry's header is read once and
     remembered (object ids and entry names only) in ~/.cache/whosaid/teams-image-index.json. While the folder's
     mtime stands, a hit or a miss needs no listing; after a change only names not seen before are read. An entry
-    that could not be read is kept with its mtime and read again only when that changes. One run
+    with a torn header is kept with its mtime and read again only when that changes; one that could not be opened
+    is not remembered, so the next run tries it again. One run
     spends at most HTTP_SCAN_SECONDS on it, keeps what it learned, and the next run goes on from there."""
 
     def __init__(self, folder: Path, index: Path):
@@ -981,7 +994,8 @@ class HttpImageIndex:
             d = json.loads(self.index.read_text())
             if d["version"] == _INDEX_VERSION and d["folder"] == str(self.folder):
                 objects = {str(k): [[int(r), str(n)] for r, n in v] for k, v in d["objects"].items()}
-                if all(_ENTRY_RE.fullmatch(n) for v in objects.values() for _, n in v):
+                if all(_ENTRY_RE.fullmatch(n) for v in objects.values() for _, n in v) and \
+                        all(isinstance(n, str) for n in d["seen"]):
                     return set(d["seen"]), {str(n): int(t) for n, t in d["bad"].items()}, objects, d["mtime_ns"]
         except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
             pass
@@ -1013,7 +1027,8 @@ class HttpImageIndex:
         seen, bad, objects, known_mtime = self._load()
         deadline = time.monotonic() + HTTP_SCAN_SECONDS
         listed: set[str] = set()
-        done = False  # every entry listed and looked at
+        done = False  # every entry listed
+        retry = False  # an entry could not be looked at: no permission, too many open files
         try:
             mtime = os.stat(self.folder).st_mtime_ns  # before the listing: a later change shows next time
             if mtime == known_mtime and self._bad_unchanged(bad):
@@ -1032,8 +1047,12 @@ class HttpImageIndex:
                         if bad.get(e.name) == at:
                             continue
                         key = _cache_key(Path(e.path)) if e.is_file(follow_symlinks=False) else None
-                    except OSError:  # the app dropped it meanwhile
+                    except FileNotFoundError:  # the app dropped it meanwhile
                         listed.discard(e.name)
+                        continue
+                    except OSError:
+                        bad.pop(e.name, None)
+                        retry = True
                         continue
                     if key is None:  # torn, or still being written
                         bad[e.name] = at
@@ -1052,7 +1071,7 @@ class HttpImageIndex:
             seen &= listed
             bad = {n: t for n, t in bad.items() if n in listed}
             objects = {k: kept for k, v in objects.items() if (kept := [x for x in v if x[1] in listed])}
-        self._save(seen, bad, objects, mtime if done else None)
+        self._save(seen, bad, objects, mtime if done and not retry else None)
         return objects
 
     def files(self, source_id: str) -> list[Path]:
@@ -1081,7 +1100,10 @@ class ImageResolver:
                 found = []
             if found:
                 for f in found:
-                    k = _cache_key(f)
+                    try:
+                        k = _cache_key(f)
+                    except OSError:
+                        continue
                     if k:
                         self._keys.append((k.split("?", 1)[0], f))
         return self._keys
