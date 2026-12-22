@@ -949,11 +949,29 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
             return await find_chat_page(c, tid, only, a.cdp_port)
 
         async def stayed_hidden(exc: dht.StepFailed) -> SendRefused:
+            return SendRefused(f"the Teams tab stayed hidden (failed step: {exc.step}): {exc.why}"[:199],
+                               retry=tab.took or await unsent())  # once in front, it is looked at after the give-back
+
+        async def not_there() -> bool:
+            if channel:
+                return await channel_already(c.ev, channel, same) == "no"
+            seen = await own_matches(c, want["markdown"])
+            return not (seen["ids"] or seen["no_id"])
+
+        async def unsent() -> bool:
+            """For a hidden tab: the draft did not go out by hand meanwhile, so staging and sending it again can't post
+            it twice (#291). Once the tab was in front of the user, their chat must still be open with text in its box:
+            a message sent a moment ago may not show yet, but it empties the box. Unreadable is a no."""
             try:
-                again = not channel or await channel_already(c.ev, channel, same) == "no"
-            except Exception:  # noqa: BLE001 - the page can't be read any more: the failed step is still what is said
-                again = False
-            return SendRefused(f"the Teams tab stayed hidden (failed step: {exc.step}): {exc.why}"[:199], retry=again)
+                async with asyncio.timeout(4):
+                    if tab.took and not channel:
+                        await find_page(target)
+                        box = await c.ev(ds.op("compose_state", ds.compose_state_js(channel), attachmentCounts=[]))
+                        if not box or not squash(box["text"]):
+                            return False
+                    return await not_there()
+            except Exception:  # noqa: BLE001
+                return False
 
         async def write(fn, *args) -> bool:
             """A disk write. With the tab in front it runs in a thread, so a slow disk can't hold up the give-back.
@@ -962,6 +980,10 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
                 return await dht.finished(asyncio.to_thread(fn, *args))
             fn(*args)
             return False
+
+        async def read(fn, *args):
+            """A read from disk, off the loop for the same reason."""
+            return await asyncio.to_thread(fn, *args) if tab else fn(*args)
 
         try:
             target, c.session, btn = await find_page(a.tab)
@@ -1008,12 +1030,7 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
             async def refusal_retry(why: list[str]) -> bool:
                 # A box that differs because the draft already went out (sent by hand) is never a retry:
                 # a re-stage and send would post it twice (#291)
-                if not retryable(why):
-                    return False
-                if channel:
-                    return await channel_already(c.ev, channel, same) == "no"
-                seen = await own_matches(c, want["markdown"])
-                return not (seen["ids"] or seen["no_id"])
+                return retryable(why) and await (unsent() if tab else not_there())
 
             why = await diff()
             if why:
@@ -1024,7 +1041,7 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
             title = await c.ev(ds.op("title", "return document.title"))
             base = {"id": m["id"], "chat": m["to"], "thread_id": tid, "hash": h, "target": target, "title": title,
                     **({"channelTarget": channel} if channel else {})}
-            m = recheck(m, appr, want)
+            m = await read(recheck, m, appr, want)
             rec = {"event": "attempt", "id": m["id"], "decision_id": appr["decision_id"],
                    "attempt_id": uuid.uuid4().hex, "at": drafts.now(), "pid": os.getpid(), "chat": m["to"],
                    "thread_id": tid, "hash": h, "approval": appr, **({"members": members} if members else {}),
@@ -1044,7 +1061,7 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
                 except dht.StepFailed as exc:
                     raise await stayed_hidden(exc) from exc
             await aimed()
-            why = log_refusals(m["id"], appr["decision_id"], read_log())
+            why = log_refusals(m["id"], appr["decision_id"], await read(read_log))
             if why:
                 raise SendRefused("; ".join(why))
             if a.dry_run:
@@ -1068,7 +1085,7 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
                 if not snapshot:
                     stopped = await write(drafts.save, m) or stopped
                 check_signalled()  # a signal in the sync steps above only recorded itself: stop before the press
-                if stopped:  # Ctrl-C: asyncio cancels the send without a signal recorded here
+                if stopped:  # cancelled without a signal recorded here
                     raise drafts.SendInterrupted("Interrupted")
                 if tab:
                     tab.in_time()
@@ -1107,6 +1124,11 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
                                                "the new chat", exit_code=EXIT_UNCONFIRMED),
                            **{k: out[k] for k in ("box_emptied", "message_shown", "mid")}}
             return {**base, **out, "attempt_at": rec["at"], "approval": appr}
+        except SendRefused as exc:
+            if tab and tab.took and exc.retry:
+                await tab.give_back()  # first: until then the user can still press Send in it
+                exc.retry = await unsent()
+            raise
         finally:
             try:
                 if tab:
@@ -1291,7 +1313,7 @@ def check_signalled() -> None:
 
 
 async def interruptible(coro):
-    """Await coro so SIGTERM and SIGHUP stop the send wherever they land (#300). drafts.send_signal_handlers raises
+    """Await coro so SIGTERM, SIGHUP and Ctrl-C stop the send wherever they land (#300). drafts.send_signal_handlers raises
     from the signal handler, which runs in whatever frame is current: inside websockets' data_received (a protocol
     callback) the exception was caught there, so the signal became "browser connection closed" or "sent 1011" or was
     lost and the send went on. Here the handler raises nothing: it records the signal, which run() checks right
@@ -1299,7 +1321,8 @@ async def interruptible(coro):
     same SendInterrupted. The sender's
     own handlers are put back afterwards."""
     loop, task = asyncio.get_running_loop(), asyncio.current_task()
-    sigs = (signal.SIGTERM, signal.SIGHUP)
+    # SIGINT too: asyncio's own handler lets a second Ctrl-C break off the cleanup, with the user's tab still away
+    sigs = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
     before = {sig: signal.getsignal(sig) for sig in sigs}
     _signalled.clear()
     _signal_raised.clear()

@@ -141,8 +141,10 @@ class Browser(FakeTeams):
             return {"result": {}}
         if method == "Target.activateTarget":
             self.moves.append((time.monotonic(), params["targetId"]))
-            if self.can_activate and params["targetId"] != OTHER:
-                self.front = self.keyboard = params["targetId"]
+            if self.can_activate:
+                self.keyboard = params["targetId"]
+                if self.keyboard != OTHER:
+                    self.front = self.keyboard
             self.note()
             return {"result": {}}
         if method == "Runtime.evaluate":
@@ -242,7 +244,7 @@ class Hidden(SendBase):
         m = drafts.load(did)
         cmd = [str(ROOT / "whosaid"), "drafts", "send"] if cli else [sys.executable, base.SENDER]
         env = {} if cli else {"TEAMS_OUTBOX_LOCK": str(self.root)}
-        return subprocess.Popen([*cmd, did, "--approved-by", "a", "--approval-words", "send it", "--decision-id", "D-1",
+        return subprocess.Popen([*cmd, did, "--approved-by", "a", "--approval-words", "send it", "--decision-id", f"D-{did}",
                                  "--expect-hash", drafts.content_hash(m), "--expect-thread-id", m["thread_id"],
                                  "--cdp-port", str(f.port)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                 env={**os.environ, "WHOSAID_PYTHON": sys.executable, **env}, **kw)
@@ -467,9 +469,11 @@ class LastLook(Hidden):
                 end = time.monotonic() + 20
                 while not (self.root / "writing").exists() and time.monotonic() < end:
                     time.sleep(0.01)
+                self.assertTrue((self.root / "writing").exists())
                 p.send_signal(sig)
                 out, err = p.communicate(timeout=20)
                 self.assertEqual(p.returncode, 1, out + err)
+                self.assertIn(f"Interrupted by {sig.name}", out)
                 f.no_input(self)
                 self.assertEqual([r["event"] for r in self.log()][-2:], ["attempt", "aborted"])
                 self.back(f)
@@ -530,6 +534,100 @@ class Front(Hidden):
         out = self.send(self.browser(emulation=False), self.staged())
         self.assertEqual(out["tab_step"], {"way": "front", "failed": None, "idle": "unread"}, out)
 
+    def sent_by_hand(self, f, why):
+        did = self.staged(to=why)
+        out = self.send(f, did, decision=why)
+        self.assertEqual((out["exit"], out["sent"], f.sent), (1, False, 1), out)
+        self.assertIn(why, out["error"])
+        self.assertIs(out["retry"], False, "staging and sending again would post it twice")
+        f.no_input(self)
+        self.back(f)
+
+    def test_sent_by_hand_while_the_page_wakes(self):
+        f = self.browser(emulation=False)
+        f.slow["layout"] = 9
+        real = f.act
+
+        def act(msg, me):
+            if msg["method"] == "Target.activateTarget" and msg["params"]["targetId"] == AGENT:
+                threading.Timer(1.5, f.press_send).start()
+            return real(msg, me)
+        f.act = act
+        self.sent_by_hand(f, "still read hidden in front")
+
+    @unittest.skipUnless(MAC, "idle time is read on macOS only")
+    def test_sent_by_hand_right_after_the_checks(self):
+        f = self.browser(emulation=False)
+
+        def hand(fake):
+            if not fake.sent:
+                fake.press_send()
+                self.input_at.write_text(str(time.time()))
+        f.on_op["send_hit"] = hand
+        self.sent_by_hand(f, "you were typing")
+
+    def test_sent_by_hand_while_the_log_is_written(self):
+        with self.patched("_f=os.fsync\ndef s(fd):\n time.sleep(.7); return _f(fd)\nos.fsync=s"):
+            f, n = self.browser(emulation=False), []
+
+            def hand(fake):
+                n.append(1)
+                if len(n) == 2:
+                    threading.Timer(0.3, fake.press_send).start()
+            f.on_op["send_hit"] = hand
+            self.sent_by_hand(f, "took too long")
+
+    def test_sent_by_hand_then_another_chat(self):
+        f = self.browser(emulation=False)
+
+        def hand(fake):
+            if not fake.sent:
+                fake.press_send()
+                fake.tid, fake.own = base.OTHER_TID, []
+        f.on_op["layout"] = hand
+        self.sent_by_hand(f, "is not the open chat")
+
+    def test_the_keyboard_was_in_another_window(self):
+        f = self.browser(emulation=False)
+        f.keyboard = OTHER
+        out = self.send(f, self.staged())
+        self.steps(out, "front")
+        self.assertEqual((f.keyboard, f.front), (OTHER, HIS))
+
+        class Loses(Browser):
+            def act(self, msg, me):
+                out = super().act(msg, me)
+                if msg["method"] == "Target.activateTarget":
+                    self.keyboard = HIS
+                return out
+        f = Loses(emulation=False)
+        self.fakes.append(f)
+        f.keyboard = OTHER
+        out = self.send(f, self.staged(to="loses"), decision="D-2")
+        self.assertEqual(out["exit"], 0, out)
+        self.steps(out, "front", "put-back")
+
+    def test_a_slow_read_of_the_draft_cannot_hold_the_front(self):
+        with self.patched("import drafts\n_o,n=drafts.load,[0]\ndef l(*a,**k):\n n[0]+=1\n if n[0]==3: time.sleep(7)\n"
+                          " return _o(*a,**k)\ndrafts.load=l"):
+            f = self.browser(emulation=False)
+            out = self.send(f, self.staged())
+        self.not_sent(out, f, "front", "took longer than")
+        self.assertLess(f.moves[1][0] - f.moves[0][0], 5)
+        self.back(f)
+
+    @unittest.skipUnless(MAC, "the front app is read on macOS only")
+    def test_an_app_that_comes_back_late_is_said(self):
+        path = self.root / "bin" / "osascript"
+        path.write_text(path.read_text().replace("import re,sys;", "import re,sys,time;time.sleep(2.7);"))
+        f = self.browser(emulation=False)
+        f.slow["title"] = 9
+        f.on_op["layout"] = lambda fake: self.app.write_text("222")
+        out = self.send(f, self.staged())
+        self.assertEqual(out["exit"], 1, out)
+        self.steps(out, "front", "put-back")
+        self.back(f)
+
     def slow_back(self, f):
         """The browser takes the front app, and each tab switch takes a moment."""
         f.on_op["layout"] = lambda fake: self.app.write_text("222")
@@ -566,8 +664,12 @@ class Front(Hidden):
         while not f.moves and time.monotonic() < end:
             time.sleep(0.02)
         time.sleep(1.2)
-        os.killpg(p.pid, signal.SIGINT)
-        p.communicate(timeout=20)
+        for _ in range(3):  # pressed again and again
+            os.killpg(p.pid, signal.SIGINT)
+            time.sleep(0.15)
+        out, err = p.communicate(timeout=20)
+        self.assertEqual(json.loads(out)["exit"], 3, out + err)  # what the launcher says of any sender it stopped
+        self.assertNotIn("Traceback", err)
         f.no_input(self)
         self.back(f)
 
@@ -751,9 +853,31 @@ class Lock(Hidden):
             took.append(a.take())
             return got
         b._age = late
+        b.take, a.take = b._take, a._take  # as another tool sharing the lock does it
         took.append(b.take())
         self.assertEqual(took, [True, False])
         self.assertEqual((path / "owner").read_text(), a.owner)
+
+    def test_many_jobs_find_the_same_stale_lock(self):
+        for n in range(60):
+            path = self.root / f"many{n}.lock"
+            path.mkdir()
+            (path / "owner").write_text(f"a killed job\n{time.time() - 500}\n")
+            jobs, took, go = [dht.FrontLock(path) for _ in range(8)], [], threading.Barrier(8)
+            for i, j in enumerate(jobs):
+                j.owner = f"{i}\n{time.time()}\n"
+
+            def run(j, go=go, took=took):
+                go.wait()
+                if j.take():
+                    took.append(j.owner)
+            threads = [threading.Thread(target=run, args=(j,)) for j in jobs]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            self.assertEqual(took, [(path / "owner").read_text()])
+            self.assertEqual([p.name for p in self.root.glob(f"many{n}.lock.*")], [f"many{n}.lock.takeover"])
 
 
 class Reader(unittest.TestCase):

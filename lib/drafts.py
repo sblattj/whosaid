@@ -4082,9 +4082,13 @@ def send(draft_id: str, approved_by: str | None = None, approval_words: str | No
                 # The launcher can have an orphaned child. An empty log does not prove no dispatch.
                 # Asked to stop first: the sender may still have to put the user's own tab back in front.
                 child.terminate()
-                try:
-                    child.wait(timeout=5)
-                except subprocess.TimeoutExpired:
+                end = time.monotonic() + 5
+                while child.poll() is None and time.monotonic() < end:
+                    try:
+                        child.wait(timeout=max(0.0, end - time.monotonic()))
+                    except (subprocess.TimeoutExpired, KeyboardInterrupt, SendInterrupted):
+                        pass  # a second Ctrl-C doesn't cut that short
+                if child.poll() is None:
                     child.kill()
                 reason = str(exc) if isinstance(exc, SendInterrupted) else "The sender stopped without a delivery result"
                 return send_error(reason, exit_code=1 if dry_run else 3, draft_id=draft_id)

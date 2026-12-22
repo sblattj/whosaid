@@ -41,9 +41,13 @@ box and the button are read once more right before the attempt is logged, and wh
 than half a second the send is refused, since the page may have changed. No step
 here runs again after the press, so none can lead to a second one. `--dry-run` tries only the quiet step.
 
+You can press Send yourself while the tab is in front. So a refusal after that says `retry: true` only when,
+with your tab back, the same chat is still open, its box still has text, and the message is not in the chat (a
+channel: its messages were read and it is not there).
+
 - `WHOSAID_SEND_REPORT_TAB=1` adds `tab_step` to the JSON result:
   `{"way": "visible" | "quiet" | "front" | "none", "failed": null | "quiet" | "front" | "put-back"}`. `put-back`
-  means your tab, app or keyboard focus may not have come back; it says nothing about the message. `idle: "unread"`
+  means your tab, app or keyboard focus may not have come back, or came back after more than 5 seconds; it says nothing about the message. `idle: "unread"`
   is added when the tab was brought forward without knowing whether you were typing (always so on Linux). A
   refusal before the page was looked at has no `tab_step`.
 - `WHOSAID_FRONT_LOCK=PATH` is the lock directory of the front step (default: `.front.lock` in the drafts

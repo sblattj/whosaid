@@ -17,6 +17,7 @@ Nothing here presses, types or sends. A dry run never takes the front.
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import json
 import os
 import re
@@ -128,6 +129,12 @@ class FrontLock:
 
     def take(self) -> bool:
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        # whosaid's own jobs one at a time: with three on one stale lock, moving a live one back could come too late
+        with self.path.with_name(self.path.name + ".takeover").open("ab") as gate:
+            fcntl.flock(gate, fcntl.LOCK_EX)
+            return self._take()
+
+    def _take(self) -> bool:
         if not self.path.exists() and self._place():
             return True
         stale = self._read(self.path)
@@ -179,7 +186,8 @@ class HiddenTab:
         self.ui: list[str] = []  # Vivaldi's window pages, attached
         self.other: ds.CDP | None = None
         self.wsock = None
-        self.took = self.locked = self.his_focus = False
+        self.took = self.locked = False
+        self.holder: str | None = None  # the tab that had the keyboard, in any window
         self.app: int | None = None
         self.his: list[str] = []  # tabs to put back, the one in the agent tab's window first
         self.ends = self.since = 0.0
@@ -334,7 +342,7 @@ class HiddenTab:
         bounds = (await o.send("Browser.getWindowForTarget", {"targetId": self.target})).get("bounds") or {}
         if bounds.get("windowState") == "minimized":
             raise StepFailed("front", "its window is minimized, and it could not be put back that way")
-        self.his_focus = here[0][3]
+        self.holder = next((r[0] for r in rows if r[3]), None)
         self.his = [here[0][0]] + [r[0] for r in there[:1]]
         self.app = await asyncio.to_thread(ds.front_app_pid)
         if self.app is None and sys.platform == "darwin" and os.environ.get("WHOSAID_STAGER_RESTORE_FRONT", "1") != "0":
@@ -425,8 +433,10 @@ class HiddenTab:
                     now = await asyncio.to_thread(ds.front_app_pid)
                     if now != self.app and not await asyncio.to_thread(ds.restore_front_app, self.app):
                         ok = await asyncio.to_thread(ds.front_app_pid) == self.app and ok
-                if ok and self.his_focus:
-                    ok = await self._has_keyboard(self.his[0])
+                if ok and self.holder:
+                    ok = await self._has_keyboard(self.holder)
+                if time.monotonic() - self.since > FRONT_SECS:  # back, but later than promised
+                    ok = False
         except Exception:  # noqa: BLE001
             ok = False
         finally:
