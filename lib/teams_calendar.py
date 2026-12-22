@@ -320,9 +320,11 @@ def _cache_file() -> Path:
 
 def _read_all(d: Path, owa: list[Path]) -> dict:
     sources: dict[str, dict] = {}
+    copied = True
     try:
         legacy = decode(read_calendar(d))
     except CacheError as e:
+        copied = not isinstance(e, tc.CopyError)
         legacy = {"events": [], "synced_at": None, "sync_state": None, "error": str(e)}
     sources["teams"] = {"store": str(tc._leveldb(d)), **_covers(legacy["events"]),
                         "synced_at": legacy.get("synced_at"), "sync_state": legacy.get("sync_state")}
@@ -341,7 +343,7 @@ def _read_all(d: Path, owa: list[Path]) -> dict:
         raise CacheError(legacy.get("error") or "the Teams cache has no calendar events; open the Calendar tab "
                          "in the Teams desktop app once so it syncs")
     return {"events": merge(legacy["events"], new), "sources": sources,
-            "synced_at": legacy.get("synced_at"), "sync_state": legacy.get("sync_state")}
+            "synced_at": legacy.get("synced_at"), "sync_state": legacy.get("sync_state"), "_copied": copied}
 
 
 def load(path=None, use_cache: bool = True) -> dict:
@@ -362,9 +364,10 @@ def load(path=None, use_cache: bool = True) -> dict:
             pass
     t0 = time.time()
     data = _read_all(d, owa)
+    copied = data.pop("_copied")  # a store that couldn't be copied just now may be fine next time: don't save without it
     data.update(read_seconds=round(time.time() - t0, 1), read_at=datetime.now(timezone.utc).isoformat()[:19] + "Z",
                 cache=str(d), cached=False)
-    if use_cache:
+    if use_cache and copied:
         try:
             cf.parent.mkdir(parents=True, exist_ok=True)
             tmp = cf.with_suffix(".tmp")

@@ -248,6 +248,22 @@ class Outlook(unittest.TestCase):
             (prof / "WebStorage" / "QuotaManager").unlink()
             self.assertEqual(len(cal.owa_stores(prof / "IndexedDB")), 3)  # no QuotaManager: try every bucket
 
+    def test_a_calendar_read_without_the_teams_store_is_not_saved(self):
+        import teams_cache as tc
+        outlook = [owa("U1", "2026-11-09T15:30:00.000Z", "2026-11-09T16:00:00.000Z", "Standup")]
+        for error, saved in ((tc.CopyError("could not copy"), False), (tc.CacheError("no calendar in it"), True)):
+            with self.subTest(type(error).__name__), tempfile.TemporaryDirectory() as d:
+                cf, ldb = Path(d) / "cache" / "teams-calendar.json", Path(d) / "store"
+                ldb.mkdir()
+                with patch.object(cal, "read_calendar", side_effect=error), patch.object(cal, "read_owa", return_value=outlook), \
+                        patch.object(cal, "owa_stores", return_value=[ldb]), patch.object(cal, "_cache_file", return_value=cf), \
+                        patch.object(tc, "_leveldb", return_value=ldb), patch.object(tc, "cache_dir", return_value=Path(d)):
+                    got = cal.load(d)
+                self.assertEqual([e["subject"] for e in got["events"]], ["Standup"])
+                self.assertIn("error", got["sources"]["teams"])
+                self.assertNotIn("_copied", got)
+                self.assertEqual(cf.exists(), saved)
+
 
 class ParseWhen(unittest.TestCase):
     def test_forms(self):

@@ -60,7 +60,7 @@ TID_SUFFIX = ("people-picker-selected-user-", "file-chiclet-")
 # from a person, a team, a channel or a message id, and nothing in the name itself says which part that is. Any
 # other word, and any number of two or more digits, becomes "?" ("reply-1765400000123" reads "reply-?"). A new
 # Teams control therefore shows up with a "?" in it: add its word here once a person has looked at it. Keep words
-# that are also common names off the list.
+# that are also common names off the list; a control that needs one goes in UI_NAMES whole.
 UI_WORDS = frozenset("""
 a actions activity add all app area attach attachment author avatar background bar block body bold bottom
 box bubble bulleted button cancel card channel channels chat chiclet ck ckeditor close code collapse collapsed color
@@ -78,6 +78,7 @@ flowto fui has haspopup height href id is itemid itemscope itemtype keyshortcuts
 modal multiline orientation owns parent posinset pressed ref required roledescription self setsize skip
 spellcheck src tabindex tid track value valuemax valuemin valuenow width
 """.split())
+UI_NAMES = ("RichStyle", "TextHighlightColor")  # kept only as written here, never their words alone
 ARIA_ROLES = frozenset("""
 alert application article banner button cell checkbox columnheader combobox complementary contentinfo dialog document
 feed figure form grid gridcell group heading img link list listbox listitem log main menu menubar menuitem
@@ -97,10 +98,10 @@ def selectors_hash(sels: dict[str, str]) -> str:
     return hashlib.sha256(json.dumps(sels, sort_keys=True).encode()).hexdigest()[:12]
 
 
-# keep: {words, roles} for a live page, null for a committed skeleton (nothing private in it). maskName keeps the
+# keep: {words, names, roles} for a live page, null for a committed skeleton (nothing private in it). maskName keeps the
 # separators and the known words; cleanTag is an HTML element's own name, or the masked name of a made-up one.
-MASK_JS = r"""const maskName=v=>keep?v.replace(/[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+|[^A-Za-z0-9_*-]+/g,w=>
-  /^[0-9]$/.test(w)||keep.words.includes(w.toLowerCase())?w:'?').replace(/\?{2,}/g,'?'):v;
+MASK_JS = r"""const maskName=v=>keep?v.replace(/(?:""" + "|".join(UI_NAMES) + r""")(?![A-Za-z])|[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+|[^A-Za-z0-9_*-]+/g,w=>
+  /^[0-9]$/.test(w)||keep.names.includes(w)||keep.words.includes(w.toLowerCase())?w:'?').replace(/\?{2,}/g,'?'):v;
 const cleanTag=n=>keep&&(n.localName.includes('-')||Object.prototype.toString.call(n)==='[object HTMLUnknownElement]')
   ?maskName(n.localName):n.localName;
 const cleanRole=n=>{const r=n.getAttribute('role');
@@ -200,7 +201,7 @@ return {channel:true,count,boxes,messages,named_buttons:start,open_row:rows,
 
 def channel_js() -> str:
     """One read-only expression: the channel page's structure around each compose box, ids as opaque labels."""
-    keep = json.dumps({"words": sorted(UI_WORDS), "roles": sorted(ARIA_ROLES)})
+    keep = json.dumps({"words": sorted(UI_WORDS), "names": UI_NAMES, "roles": sorted(ARIA_ROLES)})
     return (f"{CHANNEL_FN}({json.dumps(ds.EDITOR_SEL)},{json.dumps(CHANNEL_MARKS)},"
             f"{json.dumps(CHANNEL_LABEL_OK.pattern)},{json.dumps(list(TID_SUFFIX))},{keep})")
 
@@ -209,7 +210,7 @@ def capture_js(sels: dict[str, str] | None = None) -> str:
     """One read-only expression: the compose footer's skeleton and the selector matches, or footer false."""
     sels = sels or selectors()
     label_ok = LABEL_OK.pattern
-    keep = json.dumps({"words": sorted(UI_WORDS), "roles": sorted(ARIA_ROLES)})
+    keep = json.dumps({"words": sorted(UI_WORDS), "names": UI_NAMES, "roles": sorted(ARIA_ROLES)})
     return ("(()=>{"
             f"const ED=()=>document.querySelector({json.dumps(ds.EDITOR_SEL)});"
             f"const AT={json.dumps(ds.ATTACH_SEL)};"

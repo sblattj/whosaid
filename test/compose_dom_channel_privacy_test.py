@@ -146,6 +146,17 @@ class ChannelCaptureKeepsStructureOnly(unittest.TestCase):
     def test_words_that_are_also_names_are_not_on_the_list(self):
         self.assertEqual(cd.UI_WORDS & {"rich", "lang", "announcement", "feed", "highlight"}, set())
 
+    def test_a_control_is_kept_whole_but_not_its_words(self):
+        tids = ("newMessageCommands-RichStyle", "newMessageCommands-TextHighlightColor", "card-Rich", "Rich-Style",
+                "card-RichStyleson", "card-TextHighlightColors", "Highlight-reel")
+        page = PAGES["footer"].replace('<x-zelda', "".join(f'<i data-tid="{t}"></i>' for t in tids) + "<x-zelda")
+        text = self.captured(page)
+        self.assertIn('"newMessageCommands-RichStyle"', text)
+        self.assertIn('"newMessageCommands-TextHighlightColor"', text)
+        rest = text.replace("newMessageCommands-RichStyle", "").replace("newMessageCommands-TextHighlightColor", "")
+        for word in ("Rich", "Highlight", "son"):
+            self.assertNotIn(word, rest)
+
     def test_a_page_with_no_channel_open_is_refused(self):
         with self.assertRaises(AssertionError) as e:
             self.captured('<div data-tid="message-pane-footer"></div>', "--channel")

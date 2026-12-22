@@ -322,7 +322,6 @@ class SendRefusals(ChannelCase):
                     self.assertEqual(self.send(target)["exit"], 1, "sent again after an unconfirmed press")
                     self.assertEqual(len(self.presses()), 1)
 
-
     def test_someone_elses_same_text_is_not_this_send(self):
         for target in (POST, REPLY):
             with self.subTest(kind=target["kind"], case="theirs and ours"):
@@ -339,6 +338,48 @@ class SendRefusals(ChannelCase):
                 out = self.send(target)
                 self.assertEqual((out["exit"], out["result"], out["mid"]), (3, "unconfirmed", None), out)
                 self.assertEqual(len(self.presses()), 1)
+
+    def test_a_retry_is_offered_only_when_the_text_is_seen_not_to_be_there(self):
+        gone = ";document.querySelector('#compose').remove()"
+        hide = ";Object.defineProperty(document,'visibilityState',{configurable:true,get:()=>'hidden'})"
+        blank = ";document.querySelectorAll('[id^=content-]').forEach(e=>e.removeAttribute('id'))"
+        for target in (POST, REPLY):
+            for name, js, retry in (
+                    ("by hand, then hidden", "fx.byHand()" + hide, False),
+                    ("hidden, nothing posted", hide, True),
+                    ("by hand, then its text can't be read", "fx.byHand()" + blank + gone, False),
+                    ("by hand, then another channel", f"fx.byHand();fx.openChannel('{OTHER}')", False),
+                    ("another channel, nothing seen", f"fx.openChannel('{OTHER}')", False)):
+                with self.subTest(kind=target["kind"], case=name):
+                    self.ready(target)
+                    self.js(js)
+                    out = self.send(target)
+                    self.assertEqual((out["exit"], out["sent"], out["retry"]), (1, False, retry), out)
+                    self.assertEqual([c for c in self.f.calls[self.mark:] if c[0].startswith("Input.")], [])
+        with self.subTest("the same text in another channel is not called already there"):
+            self.ready(POST)
+            self.js(f"fx.openChannel('{OTHER}');fx.byHand()")
+            self.assertNotIn("already there", self.send(POST)["error"])
+
+    def test_another_field_that_is_filled_in_or_on(self):
+        put = "document.querySelector('#posts-col').insertAdjacentHTML('beforeend', %s)"
+        at = 'data-rect="210,660,100,20"'
+        for html, sends in (
+                (f'<div contenteditable="true" {at}>a subject</div>', False),
+                (f'<input type="checkbox" checked {at}>', False),
+                (f'<div role="switch" aria-checked="true" {at}></div>', False),
+                (f'<select {at}><option value="all">everyone</option></select>', False),
+                (f'<textarea {at}>a subject</textarea>', False),
+                (f'<div contenteditable="true" {at}></div><input type="checkbox" {at}><input {at}>', True),
+                (f'<input type="search" value="find me" {at}><input role="searchbox" value="find me" {at}>', True)):
+            with self.subTest(html):
+                self.ready(POST)
+                self.js(put % json.dumps(html))
+                out = self.send(POST)
+                if sends:
+                    self.assertEqual(out["exit"], 0, out)
+                else:
+                    self.refused(out, "another field")
 
     def test_posted_by_hand_is_never_a_retry(self):
         gone = ";document.querySelector('#compose').remove()"

@@ -161,10 +161,16 @@ const press=root?[...root.querySelectorAll({json.dumps(ANY_PRESS + "," + send_gu
   kinds:Object.keys(sel).filter(k=>b.matches(sel[k])),id:b.getAttribute({json.dumps(PRESS_ID_ATTR)})}})):[];
 const ids=root?[...root.querySelectorAll('[{PRESS_ID_ATTR}]')].map(b=>b.getAttribute({json.dumps(PRESS_ID_ATTR)})):[];
 const replies=shown(REPLIES);
-// a filled field (a subject) anywhere in the column the editor is in, inside its compose box or not
+// a field that is filled in or switched on (a subject, "also post to") anywhere in the column the editor is in, inside
+// its compose box or not. Not one inside a message, and not a search box: neither is part of what gets posted
 const col=eds.length===1?column(eds[0]):null;
-const fields=col?[...col.querySelectorAll('input,textarea')].filter(e=>vis(e)&&nm(e.value)&&
-  !['checkbox','radio','button','submit','reset','hidden','file'].includes(e.type)).length:0;
+const set=e=>e.matches('select')?!!e.value:e.matches('[type=checkbox],[type=radio]')?e.checked:
+  e.matches('input,textarea')?!['button','submit','reset','hidden','file','image'].includes(e.type)&&!!nm(e.value):
+  e.matches('[aria-checked]')?e.getAttribute('aria-checked')!=='false':!!nm(e.textContent);
+const fields=col?[...col.querySelectorAll('input,textarea,select,[role=checkbox],[role=switch],[role=radio],'+
+  '[contenteditable]:not([contenteditable=false])')].filter(e=>vis(e)&&!e.contains(eds[0])&&!eds[0].contains(e)&&
+  !(e.closest(MSG)&&!e.closest(MSG).contains(eds[0]))&&!e.matches('[type=search],[role=searchbox]')&&
+  !e.closest('[role=search]')&&set(e)).length:0;
 return {{fields, rows:rows().map(({{e,...r}})=>r), posts:shown(POSTS).length, replies:replies.length,
   editors:eds.length, editorIsOurs:eds.length===1&&eds[0]===ED(), pane:eds.length===1?pane(eds[0]):null,
   box:!!root, press, ids:[...new Set(ids)],
@@ -216,7 +222,7 @@ def page_problems(facts: object, target: dict) -> list[str]:
     elif not facts["box"]:
         why.append("the text box has no compose box around it")
     if facts["fields"]:
-        why.append("another field beside the text box is filled in, a subject perhaps")
+        why.append("another field beside the text box is filled in or switched on, a subject perhaps")
     if reply:
         if facts["replies"] != 1:
             why.append("the thread's replies are not open")
@@ -241,6 +247,39 @@ def page_problems(facts: object, target: dict) -> list[str]:
     elif press[0]["id"] != target["channelId"] or facts["ids"] != [target["channelId"]]:
         why.append("the compose box does not name this channel")
     return why
+
+
+def shows(facts: object, target: dict) -> bool:
+    """The page shows the pane this target posts to, whatever its compose box looks like."""
+    if not isinstance(facts, dict):
+        return False
+    if [r["id"] for r in facts["rows"] if r["selected"]] != [target["channelId"]]:
+        return False
+    if target["kind"] == "channel-post":
+        return facts["posts"] == 1
+    root = target["rootId"]
+    return (facts["replies"] == 1 and all(m["chain"] == root for m in facts["thread"])
+            and sum(m["mid"] == root for m in facts["thread"]) == 1)
+
+
+def already(facts: object, msgs: object, target: dict, same) -> str:
+    """Before a press: is this text already there, posted by hand? "yes", "no", or "unseen" when the page doesn't
+    show the pane, or a message that may be the user's can't be read. Only "no" makes sending again safe to offer."""
+    if not shows(facts, target) or not isinstance(msgs, list):
+        return "unseen"
+    unseen = False
+    for m in msgs:
+        mid, chain, text = m.get("mid"), m.get("chain"), m.get("text")
+        if m.get("mine") is False:
+            continue
+        if isinstance(mid, str) and isinstance(chain, str) and (
+                mid == chain or chain != target["rootId"] if target["kind"] == "channel-reply" else mid != chain):
+            continue  # a thread's root when the target is a reply, a reply when it is a post, or another thread
+        if not isinstance(text, str):
+            unseen = True
+        elif same(text):
+            return "yes"
+    return "unseen" if unseen else "no"
 
 
 def arrived(msgs: object, target: dict, before: set[str], same, mine: tuple = (True,)) -> list[str]:

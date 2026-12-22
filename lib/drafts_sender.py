@@ -343,7 +343,7 @@ def _read_approval(a) -> dict:
             raise SendRefused(f"can't read the approval file {a.approval_file}: {exc}", 2)
         if not isinstance(rec, dict):
             raise SendRefused("the approval file must hold one JSON object", 2)
-        if "channelTarget" in rec:  # only read_snapshot checks one; never drop it and send to the chat
+        if rec.get("channelTarget") is not None:  # only read_snapshot checks one; never drop it and send to the chat
             raise SendRefused("the approval names a channelTarget, which only goes with --snapshot", 2)
         appr = {k: rec.get(k) for k in ("by", "words", "decision_id", "hash", "id", "threadId")}
         appr["file"] = os.path.abspath(a.approval_file)
@@ -757,12 +757,27 @@ async def find_chat_page(c: SenderCDP, tid: str, want_tab: str | None, port: int
     return hits[0]
 
 
+ALREADY = {"yes": "a message with this text is already there: check the channel",
+           "unseen": "it can't be seen here whether the text was already posted: check the channel",
+           "no": "stage it (whosaid drafts stage-file) and send again"}
+
+
+async def channel_already(read, target: dict, same) -> str:
+    """teams_channel_target.already() for one page. read evaluates an expression there."""
+    try:
+        facts = await read(ds.op("channel_page", JS_CHANNEL_PAGE))
+        msgs = await read(ds.op("channel_msgs", tct.JS_MESSAGES, kind=target["kind"]))
+    except ds.StagerError:
+        return "unseen"
+    return tct.already(facts, msgs, target, same)
+
+
 async def find_channel_page(c: SenderCDP, target: dict, same, want_tab: str | None,
                             port: int | None = None) -> tuple[str, str, dict]:
     """#317: the one Teams page proven to show this channelTarget's compose box (teams_channel_target's
     page_problems is empty), and its one Post or Reply button. Never opens a tab, a channel or a thread.
-    When none is, a page already showing this text there, by the user or by nobody it names, rules out a retry:
-    posting by hand can close the compose box."""
+    When none is, a retry is offered only if a page shows the channel or thread and this text is not in it: posting by
+    hand can close the compose box, and staging again would then post it twice."""
     tabs = (await c.send("Target.getTargets")).get("targetInfos", [])
     pages = [t for t in tabs if t.get("type") == "page" and ds.IS_TEAMS.search(t.get("url", ""))]
     if want_tab:
@@ -771,32 +786,28 @@ async def find_channel_page(c: SenderCDP, target: dict, same, want_tab: str | No
             raise SendRefused(why)
         pages = [t]
     if not pages:
-        raise SendRefused("no Teams page is open on this DevTools port; stage the draft first", retry=True)
-    hits, last, there = [], [], False
+        raise SendRefused(f"no Teams page is open on this DevTools port; {ALREADY['unseen']}")
+    hits, last, found = [], [], set()
     for t in pages:
         sid = (await c.send("Target.attachToTarget", {"targetId": t["targetId"], "flatten": True}))["sessionId"]
         try:
             facts = await _eval_in(c, sid, ds.op("channel_page", JS_CHANNEL_PAGE))
         except ds.StagerError:
             facts = None
+        found.add(await channel_already(lambda js: _eval_in(c, sid, js), target, same))
         last = tct.page_problems(facts, target)
         if not last:
             hits.append((t["targetId"], sid, facts["press"][0]))
             continue
-        try:
-            msgs = await _eval_in(c, sid, ds.op("channel_msgs", tct.JS_MESSAGES, kind=target["kind"]))
-            there = there or bool(tct.arrived(msgs, target, set(), same, (True, None)))
-        except ds.StagerError:
-            pass
         try:
             await c.send("Target.detachFromTarget", {"sessionId": sid})
         except ds.StagerError:
             pass
     if len(hits) != 1:
         seen = f"{len(hits)} pages" if hits else "; ".join(last) if len(pages) == 1 else "none"
+        state = next(x for x in ("yes", "no", "unseen") if x in found)
         raise SendRefused(f"{tct.destination(target)} is not proven to be open for this draft on exactly one Teams page "
-                          f"({seen}); " + ("a message with this text is already there: check the channel" if there else
-                                           "stage it (whosaid drafts stage-file) and send again"), retry=not there)
+                          f"({seen}); {ALREADY[state]}", retry=state == "no")
     return hits[0]
 
 
@@ -914,7 +925,8 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
             press_tid = btn["id"] if channel else btn["tid"]  # the Send control's own id: the chat's, or a new chat's 19:preview- id
             if await c.ev(ds.op("visibility", ds.JS_VISIBILITY)) != "visible":
                 raise SendRefused("the Teams page is hidden; bring it to the front and send again "
-                                  "(the sender never raises it)", retry=True)
+                                  "(the sender never raises it)",
+                                  retry=not channel or await channel_already(c.ev, channel, same) == "no")
 
             attachment_counts = Counter(os.path.basename(path) for path in want["pages"])
             compose_state = ds.op("compose_state", ds.compose_state_js(channel),
@@ -931,7 +943,7 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
                 if not retryable(why):
                     return False
                 if channel:
-                    return not tct.arrived(await channel_messages(c, channel), channel, set(), same, (True, None))
+                    return await channel_already(c.ev, channel, same) == "no"
                 seen = await own_matches(c, want["markdown"])
                 return not (seen["ids"] or seen["no_id"])
 

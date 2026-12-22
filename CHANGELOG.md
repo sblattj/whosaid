@@ -14,6 +14,7 @@ All notable changes to whosaid are documented here. This project adheres to
 ### Changed
 - `drafts stage-file` and `drafts send` take a channel only as a `channelTarget`; a channel's id as `threadId` is refused. `drafts stage` and `drafts stage --edit` refuse a draft whose thread id is a channel (#317).
 - `drafts send --approval-file` without `--snapshot` refuses an approval that names a `channelTarget` (#317).
+- A calendar read that couldn't copy Teams' own store is no longer saved, so the next read tries that store again (#317).
 - `whosaid teams compose-dom capture` keeps only known interface words in a control's name, element name, role and `contenteditable`; anything else prints as `?` (#317).
 
 ### Fixed
