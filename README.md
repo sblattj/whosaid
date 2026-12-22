@@ -630,7 +630,7 @@ whosaid drafts html                             # review page of every open draf
   any press return exit 1 or 2, `sent: false` and `result: "not_sent"`, with a boolean `retry` (#291)
   so a caller need not read the `error` prose: `true` means re-stage the same draft (no new approval)
   and send once more can work, since the page refused and not the draft (the chat is not open, the
-  Teams page is hidden or missing, the box's text, links, mentions or chips no longer match, the draft
+  Teams page is missing or stayed hidden, the box's text, links, mentions or chips no longer match, the draft
   is verified but not staged, another stage or send holds the lock); `false` means stop, the same
   text, approval or setup is refused again (sending is off, usage, any approval or send-log problem,
   an unexpected element or class in the box, formatting or colors that differ while the text matches,
@@ -643,9 +643,11 @@ whosaid drafts html                             # review page of every open draf
   `bodyHash` (SHA-256 of the UTF-8 draft text), and ordered `attachments`
   (each with `name` and SHA-256 `hash`).
 
-  Staging and sending both need a visible Teams page (a CDP target of type `page`). A hidden or
-  background surface (CDP type `other`, for example) is never used, by design. The stager brings a
-  hidden Teams tab forward, and the sender refuses one.
+  Staging and sending both need a Teams page (a CDP target of type `page`). A background surface of
+  another CDP type (`other`, for example) is never used, by design. The stager brings a hidden Teams
+  tab forward. The sender sends from a hidden tab that an agent opened without moving anything on your
+  screen, or else with the tab in front for at most 5 seconds; it refuses any other hidden tab. See
+  [A hidden Teams tab](docs/fleet-snapshot-send.md#a-hidden-teams-tab).
 
   **Drafts kept outside this store.** An outbox with its own ledger stages with
   `whosaid drafts stage-file FILE` (JSON `{id, destination, threadId, body_file, attachments, mentions}`;

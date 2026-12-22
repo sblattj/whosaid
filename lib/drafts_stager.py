@@ -801,7 +801,9 @@ class CDP:
             async for raw in self.ws:
                 d = json.loads(raw)
                 if d.get("id") in self.pending:
-                    self.pending.pop(d["id"]).set_result(d)
+                    fut = self.pending.pop(d["id"])
+                    if not fut.done():  # a caller that stopped waiting must not end this reader
+                        fut.set_result(d)
                 elif d.get("method"):
                     self.events.append(d)
         finally:

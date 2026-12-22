@@ -4080,7 +4080,12 @@ def send(draft_id: str, approved_by: str | None = None, approval_words: str | No
                 stdout, stderr = child.communicate(timeout=300)
             except (OSError, subprocess.TimeoutExpired, KeyboardInterrupt, SendInterrupted) as exc:
                 # The launcher can have an orphaned child. An empty log does not prove no dispatch.
-                child.kill()
+                # Asked to stop first: the sender may still have to put the user's own tab back in front.
+                child.terminate()
+                try:
+                    child.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    child.kill()
                 reason = str(exc) if isinstance(exc, SendInterrupted) else "The sender stopped without a delivery result"
                 return send_error(reason, exit_code=1 if dry_run else 3, draft_id=draft_id)
     finally:

@@ -34,8 +34,10 @@ of a chat. teams_channel_target.page_problems must then find nothing wrong: that
 is a new post, or the reply box of that thread, and one Post or Reply button names the channel. It is pressed once,
 under the same rules, and the message must show up on the right thread. A kind this build has not checked on a real
 page (`whosaid drafts targets`) is refused before any page is touched, reason structure_unseen.
-It never opens, navigates, activates or raises a tab, and never dispatches a key event or inserted text:
-its CDP wrapper refuses every Input.* call except the one mouse press on Send, armed once.
+It never opens or navigates a tab, and never dispatches a key event or inserted text: its CDP wrapper refuses every
+Input.* call except the one mouse press on Send, armed once, and every call that activates a tab. When the page is
+hidden and an agent opened its tab, drafts_hidden_tab.py makes it act as visible first (focus emulation, else in front
+for at most 5 seconds over a connection of its own), and every check runs after that. Any other hidden page is refused.
 
 Order under the sender's own file lock: re-read the draft, read the compose box again, hit test
 the Send button, re-read the send log, append and sync an `attempt` line with the approval record
@@ -53,6 +55,11 @@ usage. mid is the posted message's Teams id (the n of its content-<n> element, e
 exactly one new message of yours reads as the draft, carries one parseable id and is your last message;
 otherwise null. A message of yours that already read as the draft before the press does not count.
 
+With WHOSAID_SEND_REPORT_TAB=1 the JSON also has tab_step {way, failed} once the page's visibility was read: way is
+visible, quiet, front or none (never visible, nothing pressed); failed is null, or the step that ended it (quiet, front),
+or put-back (the user's tab, app or keyboard focus did not come back, whatever the send did). idle "unread" is added when
+the front was taken without knowing whether the user was typing.
+
 FAKE-CDP CONTRACT (ops this module adds; the stager's ops are documented in drafts_stager.py):
   send_targets {}        [{x, y, tid}] Send controls (SEND_GUARD) in the compose footer carrying
                          data-track-thread-id
@@ -68,7 +75,8 @@ FAKE-CDP CONTRACT (ops this module adds; the stager's ops are documented in draf
   channel_hit {x, y, kind, id}  bool, a press at x,y lands on this kind's Post or Reply button in our compose box, and
                          the button names channel id
   channel_msgs {kind}    [{mid, chain, text}] messages in the pane the target posts to; text null when unreadable
-Also used: visibility, footer_chip_names, title (drafts_stager.py).
+Also used: visibility, footer_chip_names, title (drafts_stager.py). A hidden page adds layout, blur, has_focus,
+front_state, ui_window and ui_refocus (drafts_hidden_tab.py).
 """
 
 from __future__ import annotations
@@ -92,6 +100,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import drafts  # noqa: E402
+import drafts_hidden_tab as dht  # noqa: E402
 import drafts_stager as ds  # noqa: E402
 import teams_channel_target as tct  # noqa: E402
 
@@ -704,13 +713,27 @@ class SenderCDP(ds.CDP):
             self.armed -= 1
         return await super().send(method, params, session)
 
-    async def press(self, x: float, y: float) -> None:
+    async def press(self, x: float, y: float, then: list | None = None) -> None:
+        """The one press. then: commands ((method, params, session)) sent in the same burst, right behind it; how they
+        end never changes the press. None: the release waits for the press to answer."""
         if self.presses:
             raise ds.StagerError("refusing a second press", 1)
         self.presses += 1
         self.armed = 2
-        for typ in ("mousePressed", "mouseReleased"):
-            await self.s("Input.dispatchMouseEvent", {"type": typ, "x": x, "y": y, "button": "left", "clickCount": 1})
+        mouse = [self.s("Input.dispatchMouseEvent", {"type": typ, "x": x, "y": y, "button": "left", "clickCount": 1})
+                 for typ in ("mousePressed", "mouseReleased")]
+        if then is None:
+            try:
+                for one in mouse:
+                    await one
+            finally:
+                mouse[1].close()  # never awaited when the press itself failed
+        else:
+            burst = [asyncio.ensure_future(x) for x in mouse + [self.send(*t) for t in then]]
+            for t in burst:
+                t.add_done_callback(lambda t: t.cancelled() or t.exception())
+            await asyncio.gather(*burst[:2])
+            await asyncio.wait(burst, timeout=0.5)
         self.armed = 0
 
 
@@ -913,22 +936,35 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
         from websockets import connect
     async with connect(ws_url, max_size=None, ping_interval=None) as wsock:
         c = SenderCDP(wsock)
+        tab = None  # the hidden tab's steps; None for a page that was visible
 
         def same(text: str) -> bool:
             return drafts.same_message(want["markdown"], text)
 
-        try:
+        async def find_page(only: str | None) -> tuple[str, str, dict]:
             if members:
-                target, c.session, btn = await find_new_chat_page(c, members, a.tab, a.cdp_port)
-            elif channel:
-                target, c.session, btn = await find_channel_page(c, channel, same, a.tab, a.cdp_port)
-            else:
-                target, c.session, btn = await find_chat_page(c, tid, a.tab, a.cdp_port)
+                return await find_new_chat_page(c, members, only, a.cdp_port)
+            if channel:
+                return await find_channel_page(c, channel, same, only, a.cdp_port)
+            return await find_chat_page(c, tid, only, a.cdp_port)
+
+        async def stayed_hidden(exc: dht.StepFailed) -> SendRefused:
+            return SendRefused(f"the Teams tab stayed hidden (failed step: {exc.step}): {exc.why}"[:199],
+                               retry=not channel or await channel_already(c.ev, channel, same) == "no")
+
+        try:
+            target, c.session, btn = await find_page(a.tab)
+            seen = await c.ev(ds.op("visibility", ds.JS_VISIBILITY)) == "visible"
+            a.tab_step = {"way": "visible" if seen else "none", "failed": None}
+            if not seen:
+                tab = dht.HiddenTab(c, target, ws_url, a.tab_step, drafts.root() / ".front.lock")
+                try:
+                    await tab.open(a.dry_run)
+                except dht.StepFailed as exc:
+                    raise await stayed_hidden(exc) from exc
+                # the page may have been laid out again: the same page, its button read anew
+                target, c.session, btn = await find_page(target)
             press_tid = btn["id"] if channel else btn["tid"]  # the Send control's own id: the chat's, or a new chat's 19:preview- id
-            if await c.ev(ds.op("visibility", ds.JS_VISIBILITY)) != "visible":
-                raise SendRefused("the Teams page is hidden; bring it to the front and send again "
-                                  "(the sender never raises it)",
-                                  retry=not channel or await channel_already(c.ev, channel, same) == "no")
 
             attachment_counts = Counter(os.path.basename(path) for path in want["pages"])
             compose_state = ds.op("compose_state", ds.compose_state_js(channel),
@@ -972,6 +1008,11 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
             why = await diff()
             if why:
                 raise SendRefused("the compose box changed: " + "; ".join(why), retry=await refusal_retry(why))
+            if tab:
+                try:
+                    tab.in_time()  # given back already: say so, not that the page changed
+                except dht.StepFailed as exc:
+                    raise await stayed_hidden(exc) from exc
             if channel:  # the whole proof again, then what is under the pointer
                 now = await c.ev(ds.op("channel_page", JS_CHANNEL_PAGE))
                 why = tct.page_problems(now, channel)
@@ -993,6 +1034,14 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
                 raise SendRefused("; ".join(why))
             if a.dry_run:
                 return {**base, "ok": True, "result": "dry-run", "sent": False, "would_press": btn}
+            if tab:
+                why = await diff()  # once more: keys typed since the page became visible must not be in the box
+                if why:
+                    raise SendRefused("the compose box changed: " + "; ".join(why), retry=await refusal_retry(why))
+                try:
+                    await tab.ready()
+                except dht.StepFailed as exc:
+                    raise await stayed_hidden(exc) from exc
             try:
                 append_log(rec)
             except OSError as exc:
@@ -1001,18 +1050,29 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
                 if not snapshot:
                     drafts.save(m)
                 check_signalled()  # a signal in the sync steps above only recorded itself: stop before the press
-            except (OSError, drafts.SendInterrupted) as exc:
+                if tab:
+                    tab.in_time()
+            except (OSError, drafts.SendInterrupted, dht.StepFailed) as exc:
+                late = isinstance(exc, dht.StepFailed)
                 try:
-                    append_log({"event": "aborted", "id": m["id"], "attempt_id": rec["attempt_id"],
-                                "at": drafts.now(), "reason": "draft save failed before press"})
+                    append_log({"event": "aborted", "id": m["id"], "attempt_id": rec["attempt_id"], "at": drafts.now(),
+                                "reason": "out of time in front before press" if late else "draft save failed before press"})
                 except OSError as log_error:
                     raise SendRefused(f"Draft save failed. Nothing was pressed. Restore writable storage. "
                                       f"Remove the attempt with attempt_id {rec['attempt_id']} using the repair "
                                       f"steps. {LOG_REPAIR}: {exc}; could not record the abort: {log_error}") from exc
+                if late:
+                    raise await stayed_hidden(exc) from exc
                 raise SendRefused(f"Draft save failed. Nothing was pressed. The attempt was cleared. "
                                   f"Fix the save error, then retry: {exc}") from exc
             attempt.update(base, attempt_at=rec["at"], approval=appr)
-            await c.press(btn["x"], btn["y"])
+            if tab:
+                try:
+                    await c.press(btn["x"], btn["y"], tab.after_press())
+                finally:
+                    await tab.after()
+            else:
+                await c.press(btn["x"], btn["y"])
             if channel:
                 out = await confirm_channel(c, channel, same, compose_state, before)
             else:
@@ -1027,7 +1087,11 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
                            **{k: out[k] for k in ("box_emptied", "message_shown", "mid")}}
             return {**base, **out, "attempt_at": rec["at"], "approval": appr}
         finally:
-            c.reader.cancel()
+            try:
+                if tab:
+                    await tab.close()
+            finally:
+                c.reader.cancel()
 
 
 def _mid(x: dict) -> str | None:
@@ -1118,12 +1182,14 @@ async def confirm_channel(c: SenderCDP, target: dict, same, compose_state: str, 
     return {**out, "box_emptied": emptied, "message_shown": len(got) == 1, "mid": got[0] if ok else None}
 
 
-def finish(m: dict, out: dict, appr: dict, surface: str | None = None, port: int | None = None) -> None:
+def finish(m: dict, out: dict, appr: dict, surface: str | None = None, port: int | None = None,
+           tab_step: dict | None = None) -> None:
+    step = {"tab_step": tab_step} if tab_step and tab_step["way"] != "visible" else {}
     ev = "sent" if out["result"] == "sent" else "unconfirmed"
     append_log({"event": ev, "id": m["id"], "at": drafts.now(), "box_emptied": out.get("box_emptied"),
                 **({"thread_id": out.get("thread_id")} if m.get("members") else {}),
                 "message_shown": out.get("message_shown"), **({"mid": out["mid"]} if out.get("mid") else {}),
-                **({"surface": surface, "port": port} if surface else {}),
+                **({"surface": surface, "port": port} if surface else {}), **step,
                 **({"via": "snapshot"} if m.get("snapshot") else {})})
     if m.get("snapshot"):
         return
@@ -1132,6 +1198,7 @@ def finish(m: dict, out: dict, appr: dict, surface: str | None = None, port: int
     m["history"][-1]["approval"] = appr
     if surface:
         m["history"][-1]["surface"] = surface
+    m["history"][-1].update(step)
     drafts.save(m)
 
 
@@ -1252,14 +1319,16 @@ def send_locked(a, attempt: dict) -> dict:
     try:
         out = asyncio.run(interruptible(run(a, m, want if want is not None else expected(m, appr), appr, attempt)))
         if not a.dry_run:
-            finish(m, out, appr, getattr(a, "press_surface", None), getattr(a, "press_port", None))
+            finish(m, out, appr, getattr(a, "press_surface", None), getattr(a, "press_port", None),
+                   getattr(a, "tab_step", None))
         return out
     except (Exception, KeyboardInterrupt) as exc:
         if not attempt:
             raise
         out = {**attempt, **drafts.send_error(str(exc) or type(exc).__name__, exit_code=EXIT_UNCONFIRMED)}
         try:
-            finish(m, out, appr, getattr(a, "press_surface", None), getattr(a, "press_port", None))
+            finish(m, out, appr, getattr(a, "press_surface", None), getattr(a, "press_port", None),
+                   getattr(a, "tab_step", None))
         except Exception as finish_error:
             # The synced attempt is sufficient to block retries even if outcome bookkeeping failed.
             print(f"drafts_sender: could not record unconfirmed outcome: {finish_error}", file=sys.stderr)
@@ -1268,6 +1337,7 @@ def send_locked(a, attempt: dict) -> dict:
 
 def main(argv: list[str] | None = None) -> int:
     attempt: dict = {}
+    a = None
     try:
         if os.environ.get(SWITCH) != "1":
             raise SendRefused(f"sending is off: set {SWITCH}=1 to allow `whosaid drafts send` (off by default)")
@@ -1288,6 +1358,8 @@ def main(argv: list[str] | None = None) -> int:
         out = {**attempt, **drafts.send_error(str(exc) or type(exc).__name__, exit_code=code, retry=retry)}
         if not attempt and getattr(exc, "reason", None):
             out["reason"] = exc.reason
+    if os.environ.get("WHOSAID_SEND_REPORT_TAB") == "1" and getattr(a, "tab_step", None):
+        out["tab_step"] = a.tab_step  # asked for: the receipt's keys are a contract with its readers
     if out.get("error"):
         print(f"drafts_sender: {out['error']}", file=sys.stderr)
     print(json.dumps(out))

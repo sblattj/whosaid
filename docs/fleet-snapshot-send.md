@@ -9,7 +9,7 @@ through whosaid's Teams stager and sender. The flow has two commands:
 
 Neither command reads or writes whosaid's draft store. Both refuse an id that is also a whosaid draft.
 
-## Both need a visible Teams page
+## Both need a Teams page
 
 Staging and sending work only on a Teams page that is open in a browser or in the Teams app with a
 DevTools port. In CDP terms that is a target of type `page`. A target of any other type, for example
@@ -17,9 +17,38 @@ the type `other` that a hidden or background surface reports, is never used. Thi
 
 - The stager picks a Teams `page` target. A hidden tab ignores clicks in the chat list, so the stager
   brings it forward first and then gives focus back to the app you were using.
-- The sender never raises or activates anything. When its Teams page is hidden it refuses with "the
-  Teams page is hidden". It needs exactly one visible Teams page whose Send button carries the chat's
-  thread id.
+- The sender needs exactly one Teams page whose Send button carries the chat's thread id. When that page
+  is hidden, see [A hidden Teams tab](#a-hidden-teams-tab).
+
+### A hidden Teams tab
+
+A send works from a tab that is behind another tab or in a minimized window, when an agent opened that tab
+with cdp-toolkit (its origin record in `CDP_ARTIFACT_DIR`, default `/tmp/cdp-toolkit`, says so). Any other
+hidden tab is yours: it is left alone and the send is refused. The steps, in order:
+
+1. **quiet**: focus emulation makes the page act as if it were in front. Nothing moves on your screen, and
+   it is turned off again after the send or the refusal. In Vivaldi a mouse press in a hidden tab takes the
+   keyboard from the tab in front, so the command that gives it back goes out right behind the press.
+2. **front**, only when the quiet step failed: once the keyboard and mouse have been still for 2 seconds
+   (macOS; waited for at most 30 seconds), the tab comes forward for at most 5 seconds, then your own tab and
+   app come back. Input while it is in front stops the send before the press. A minimized window is never
+   brought forward.
+3. Neither worked: nothing is pressed, and the error names the step, for example
+   `the Teams tab stayed hidden (failed step: front): not sent, you were typing: the keyboard or mouse was in use`.
+
+Every check of the chat, the box, the approval and the Send button runs after the page is visible. No step
+here runs again after the press, so none can lead to a second one. `--dry-run` tries only the quiet step.
+
+- `WHOSAID_SEND_REPORT_TAB=1` adds `tab_step` to the JSON result:
+  `{"way": "visible" | "quiet" | "front" | "none", "failed": null | "quiet" | "front" | "put-back"}`. `put-back`
+  means your tab, app or keyboard focus may not have come back; it says nothing about the message. `idle: "unread"`
+  is added when the tab was brought forward without knowing whether you were typing (always so on Linux). A
+  refusal before the page was looked at has no `tab_step`.
+- `WHOSAID_FRONT_LOCK=PATH` is the lock directory of the front step (default: `.front.lock` in the drafts
+  folder), so another tool that brings tabs forward can share it.
+
+Measured in a headless Vivaldi, where the quiet way left the front tab without the keyboard for about
+0.3 ms. A Vivaldi with real windows was not measured.
 
 ## 1. Stage: `whosaid drafts stage-file FILE [--dry-run] [--replace | --replace-if-box PREV] [--app-only] [--tab TARGET]`
 
