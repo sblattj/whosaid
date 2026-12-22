@@ -217,6 +217,8 @@ class SendRefusals(ChannelCase):
         "a second text box": "const e=document.createElement('div');e.setAttribute('role','textbox');"
                              "e.setAttribute('contenteditable','true');e.setAttribute('data-rect','0,650,90,30');document.body.append(e)",
         "a subject line": "const s=document.createElement('div');s.textContent='a subject';ed.before(s)",
+        "a subject field above the box": "const s=document.createElement('input');s.value='a subject';"
+                                         "s.setAttribute('data-rect','210,705,100,4');document.querySelector('#compose').before(s)",
         "a second button": "const b=[...document.querySelectorAll('#compose button')].pop();b.after(b.cloneNode(true))",
         "a chat's Send beside it": "const b=document.createElement('button');b.setAttribute('aria-label','Send');"
                                    "b.setAttribute('data-rect','600,950,40,20');document.querySelector('#compose').append(b)",
@@ -284,6 +286,27 @@ class SendRefusals(ChannelCase):
                 self.refused(self.send(target))
                 self.assertEqual(self.f.ask.__name__, "ask", "the page never changed: the case tested nothing")
 
+    def test_the_receipt_changes_while_it_is_sending(self):
+        other = self.root / "other.html"
+        other.write_text("<html>other</html>")
+        attachment = [{"name": "page.html", "path": str(other), "hash": hashlib.sha256(other.read_bytes()).hexdigest()}]
+        for change in ({"attachments": attachment}, {"words": "send"}, {"channelTarget": {**REPLY, "rootId": OTHER_POST}}, {}):
+            with self.subTest(list(change)):
+                self.ready(REPLY)
+                ask, changed = self.f.ask, []
+
+                def hooked(q):
+                    if "/*op:title*/" in q.get("eval", "") and not changed:
+                        changed.append(self.receipt(REPLY, **change))
+                    return ask(q)
+                self.f.ask = hooked
+                out = self.send(REPLY)
+                self.assertTrue(changed)
+                if change:
+                    self.refused(out, "changed during send")
+                else:  # the control: the same receipt written again
+                    self.assertEqual(out["exit"], 0, out)
+
     def test_not_confirmed(self):
         for target in (POST, REPLY):
             for mode in ("stuck=1", "lost=1", "twice=1") + (("far=1",) if target is REPLY else ()):
@@ -300,14 +323,52 @@ class SendRefusals(ChannelCase):
                     self.assertEqual(len(self.presses()), 1)
 
 
+    def test_someone_elses_same_text_is_not_this_send(self):
+        for target in (POST, REPLY):
+            with self.subTest(kind=target["kind"], case="theirs and ours"):
+                self.ready(target, "mate=1")
+                out = self.send(target)
+                self.assertEqual((out["exit"], out["result"]), (0, "sent"), out)
+            with self.subTest(kind=target["kind"], case="only theirs"):
+                self.ready(target, "mate=1&lost=1")
+                out = self.send(target)
+                self.assertEqual((out["exit"], out["result"], out["mid"], out["message_shown"]),
+                                 (3, "unconfirmed", None, False), out)
+            with self.subTest(kind=target["kind"], case="the page doesn't say whose"):
+                self.ready(target, "noauthor=1")
+                out = self.send(target)
+                self.assertEqual((out["exit"], out["result"], out["mid"]), (3, "unconfirmed", None), out)
+                self.assertEqual(len(self.presses()), 1)
+
+    def test_posted_by_hand_is_never_a_retry(self):
+        gone = ";document.querySelector('#compose').remove()"
+        for target in (POST, REPLY):
+            for name, mode, then in (("the box is empty", "ok=1", ""), ("the box is gone", "ok=1", gone),
+                                     ("the page doesn't say whose", "noauthor=1", gone)):
+                with self.subTest(kind=target["kind"], case=name):
+                    self.ready(target, mode)
+                    self.js("fx.byHand()" + then)
+                    out = self.send(target)
+                    self.assertEqual((out["exit"], out["sent"], out["retry"]), (1, False, False), out)
+                    self.assertEqual([c for c in self.f.calls[self.mark:] if c[0].startswith("Input.")], [])
+            with self.subTest(kind=target["kind"], case="control: nothing was posted"):
+                self.ready(target)
+                self.js("document.querySelector('#compose').remove()")
+                self.assertTrue(self.send(target)["retry"])
+
+
 class Arrived(unittest.TestCase):
     """Which messages count as the one just sent. NEW is newer than every message that was there before."""
     NEW, NEWER = "1765400900001", "1765400900002"
     before = {ROOT_POST, OTHER_POST}
 
     def got(self, target, *msgs):
-        return tct.arrived([{"mid": m, "chain": c, "text": t} for m, c, t in msgs], target, self.before,
-                           lambda t: t == "hello")
+        return tct.arrived([{"mid": m, "chain": c, "text": t, "mine": (mine or [True])[0]} for m, c, t, *mine in msgs],
+                           target, self.before, lambda t: t == "hello")
+
+    def test_only_your_own_message_counts(self):
+        for mine in (False, None, "true"):
+            self.assertEqual(self.got(REPLY, (self.NEW, ROOT_POST, "hello", mine)), [], mine)
 
     def test_a_reply_counts_only_in_its_thread(self):
         self.assertEqual(self.got(REPLY, (self.NEW, ROOT_POST, "hello")), [self.NEW])

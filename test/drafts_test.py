@@ -867,6 +867,9 @@ class ChatHistoryTest(DraftsBase):
             self.assertIn("much longer than the sent message", r["failed"][0]["why"])
             r = drafts.stage([did], ws=self.ws, edit=True, allow_longer=True, dry_run=True)
             self.assertIn("--edit-sent", r["would_run"][0]["argv"])
+            with patch.object(drafts, "chat_thread_id", lambda *a: "19:general-a@thread.tacv2"):
+                r = drafts.stage([did], ws=self.ws, edit=True, allow_longer=True)
+            self.assertIn("channel, not a chat", r["failed"][0]["why"])
             with self.assertRaisesRegex(drafts.DraftsError, "one draft id"):
                 drafts.stage(all_ready=True, edit=True)
         self.assertEqual(len(self.stager_calls()), 1, "only the normal stage ran the stager")
@@ -2382,6 +2385,14 @@ class ThreadIdTest(DraftsBase):
         with self.staging_stager("19:other@thread.v2"):
             drafts.stage([did])
         self.assertEqual(drafts.load(did)["thread_id"], "19:given@thread.v2")
+
+    def test_a_channel_id_is_not_staged_as_a_chat(self):
+        did = self.ready(to="General", thread_id="19:general-a@thread.tacv2")
+        for dry in (True, False):
+            with patch.object(drafts.subprocess, "run", side_effect=AssertionError("the stager ran")):
+                r = drafts.stage([did], dry_run=dry)
+            self.assertEqual((r["staged"], r.get("would_run", [])), ([], []))
+            self.assertIn("channel, not a chat", r["failed"][0]["why"])
 
     def test_a_new_draft_reuses_the_id_other_drafts_to_that_chat_agree_on(self):
         a = self.ready(to="Alice Adams, Bob Brown")

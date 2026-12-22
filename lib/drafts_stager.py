@@ -3725,6 +3725,8 @@ def check_args(a: argparse.Namespace, env=os.environ) -> None:
         raise StagerError("--replace-if-box-mention/--replace-if-box-attach need --replace-if-box-md", 2)
     if a.only_these_attachments and not a.replace:
         raise StagerError("--only-these-attachments requires --replace", 2)
+    if tct.is_channel_id(a.thread_id):
+        raise StagerError("--thread-id: that is a Teams channel, not a chat", 2)
     check_channel_target(a)
 
 

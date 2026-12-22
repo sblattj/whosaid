@@ -1150,6 +1150,11 @@ for name in ("check_current_draft", "read_log", "append_log"):
                 r = drafts.send(did, approval_file=str(p), cdp_port=f.port)
                 self.assertEqual(r["exit"], 1, r)
                 self.assertIn(want, r["error"])
+        chan = self.root / "chan.json"
+        chan.write_text(json.dumps({**json.loads(good.read_text()), "channelTarget": {"kind": "channel-post"}}))
+        r = drafts.send(did, approval_file=str(chan), cdp_port=f.port)
+        self.assertNotEqual(r["exit"], 0, r)
+        self.assertIn("channelTarget", r["error"])
         self.assertEqual(f.calls, [])
         r = drafts.send(did, approval_file=str(good), cdp_port=f.port)
         self.assertEqual(r["exit"], 0, r)

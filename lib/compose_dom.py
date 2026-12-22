@@ -62,19 +62,19 @@ TID_SUFFIX = ("people-picker-selected-user-", "file-chiclet-")
 # Teams control therefore shows up with a "?" in it: add its word here once a person has looked at it. Keep words
 # that are also common names off the list.
 UI_WORDS = frozenset("""
-a actions activity add all announcement app area attach attachment author avatar background bar block body bold bottom
+a actions activity add all app area attach attachment author avatar background bar block body bold bottom
 box bubble bulleted button cancel card channel channels chat chiclet ck ckeditor close code collapse collapsed color
 column command commands compose container content conversation count create delete delivery dialog discard dismiss div
-draft drafts edit editor emoji enter expand expanded extension favorite feed fields file flyout focus font footer
-format formatting forward fun gif group gutter header hidden hide highlight horizontal hyperlink icon image in indent
+draft drafts edit editor emoji enter expand expanded extension favorite fields file flyout focus font footer
+format formatting forward fun gif group gutter header hidden hide horizontal hyperlink icon image in indent
 inline input insert italic item l label layout left link list loop main mention mentions menu message messages meta more
 my name new notice notification numbered open options out outdent overflow pane panel people picker placeholder
-popup post posts preview quote react reactions readonly recipient redo remove replies reply response rich right role
+popup post posts preview quote react reactions readonly recipient redo remove replies reply response right role
 root row rule sc scroll search section selected semo send share show side simplified size slot start sticker strike
 style subject submit summary surface tab table tabs team teams text thread title toggle tooltip toolbar top tree type
 underline undo unified url user users video view viewport well window wrapper
 alt aria autocomplete busy chain checked class contenteditable controls current data describedby dir disabled expandedby
-flowto fui has haspopup height href id is itemid itemscope itemtype keyshortcuts labelledby lang level live mid mine
+flowto fui has haspopup height href id is itemid itemscope itemtype keyshortcuts labelledby level live mid mine
 modal multiline orientation owns parent posinset pressed ref required roledescription self setsize skip
 spellcheck src tabindex tid track value valuemax valuemin valuenow width
 """.split())

@@ -71,7 +71,7 @@ def target_kind(tid: str, path=None) -> dict:
         return {"id": tid, "kind": k, "from": "id"}
     try:
         got = record_kind(tc.read_store(path), tid)
-    except tc.CacheError:
+    except (tc.CacheError, OSError):
         got = None
     return {"id": tid, "kind": got or "unknown", "from": "cache" if got else None}
 
@@ -132,7 +132,10 @@ def channel_messages(raw: dict, channel: str) -> list[dict]:
         if _deleted(m) or str(m.get("messageType") or "").startswith(NOT_MESSAGES):
             continue
         ms = _int(m.get("originalArrivalTime")) or int(mid)
-        at = datetime.fromtimestamp(ms / 1000, timezone.utc).isoformat(timespec="milliseconds")
+        try:
+            at = datetime.fromtimestamp(ms / 1000, timezone.utc).isoformat(timespec="milliseconds")
+        except (ValueError, OverflowError, OSError):
+            raise Unknown("unclear_thread", "a message in this channel has a time that can't be read") from None
         out.append({"id": mid, "at": at.replace("+00:00", "Z"), "rootId": root,
                     "own": m.get("creator") == me if me and m.get("creator") else None, "hash": _hash(m)})
     return sorted(out, key=lambda x: int(x["id"]), reverse=True)
@@ -145,9 +148,11 @@ def newest(channel: str, root: str | None = None, max_age: float = MAX_AGE, path
         written = tc._written(tc._leveldb(d))  # before the copy, so as_of never claims more than was read
         if not written:
             raise Unknown("no_cache", f"no Teams cache with files in {d}")
-        raw = tc.read_store(d)
+        raw = tc.read_store(path)  # not d: a path naming one store must read that store
     except tc.CacheError as e:
         raise Unknown("no_cache", str(e)) from None
+    except OSError as e:
+        raise Unknown("no_cache", f"the Teams cache could not be read: {type(e).__name__}") from None
     age = max(0, int((time.time() if now is None else now) - written))
     as_of = datetime.fromtimestamp(written, timezone.utc).isoformat()[:19] + "Z"
     if age > max_age:

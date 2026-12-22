@@ -83,6 +83,10 @@ class CacheError(Exception):
     """The Teams cache is missing, unreadable or in a shape this reader does not know."""
 
 
+class CopyError(CacheError):
+    """The store's files could not be copied."""
+
+
 # ---- where and how fresh -------------------------------------------------------------
 
 _PINNED: dict[Path, str] = {}  # IndexedDB dir -> origin, for a cache given as one <origin>.leveldb path
@@ -241,10 +245,17 @@ def _plain(v):
 
 def _snapshot(d: Path, o: str) -> Path:
     tmp = Path(tempfile.mkdtemp(prefix="whosaid-teams-"))
-    for sub in (f"{o}.leveldb", f"{o}.blob"):
-        src = d / sub
-        if src.is_dir():
-            shutil.copytree(src, tmp / sub, ignore=shutil.ignore_patterns("LOCK"))
+    try:
+        for sub in (f"{o}.leveldb", f"{o}.blob"):
+            src = d / sub
+            if src.is_dir():
+                shutil.copytree(src, tmp / sub, ignore=shutil.ignore_patterns("LOCK"))
+    except OSError as e:  # shutil.Error is one: a file vanished mid-copy, or can't be read
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise CopyError(f"could not copy the Teams cache: {type(e).__name__}") from None
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
     return tmp
 
 
@@ -264,7 +275,13 @@ def read_dbs(reader, path=None):
     from ccl_chromium_reader import ccl_chromium_indexeddb as idb  # vendored, MIT
     last: Exception | None = None
     for attempt in range(2):  # Teams may be mid-write when we copy; a second copy settles it
-        snap = _snapshot(d, o)
+        try:
+            snap = _snapshot(d, o)
+        except CopyError:
+            if attempt:
+                raise
+            time.sleep(0.5)
+            continue
         try:
             w = idb.WrappedIndexDB(str(snap / f"{o}.leveldb"), str(snap / f"{o}.blob"))
             dbs: dict[str, int] = {}

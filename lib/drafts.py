@@ -1845,6 +1845,12 @@ def chat_thread_id(m: dict, ws: Path | None) -> str | None:
     return resolve_chat_id(m.get("to") or "", names, data.get("rosters") or {}) or _thread_id_from_other_drafts(m)
 
 
+def _chat_id_refusal(tid: str | None) -> str | None:
+    """Why a draft can't be staged into tid: it is a channel (#317). None for a chat or no id."""
+    import teams_channel_target as tct
+    return tct.chat_id_refusal(tid)
+
+
 def _thread_id_from_other_drafts(m: dict) -> str | None:
     """The thread id other drafts to the same recipient were given or staged into, when they all agree."""
     want = (m.get("to") or "").strip().lower()
@@ -3830,6 +3836,10 @@ def stage(ids: list[str] | None = None, all_ready: bool = False, dry_run: bool =
             # a new-chat draft to a group passes the id of the chat those members already have, when the cache
             # knows exactly one, so the stager opens it instead of starting a duplicate (#223); a 1:1 doesn't
             tid = chat_thread_id(m, wsp) if (not m.get("new_chat") or _is_group(m["to"])) else None
+            no = _chat_id_refusal(tid)
+            if no:
+                res["failed"].append({"id": draft_id, "why": no})
+                continue
             if tid:
                 argv += ["--thread-id", tid]
             if dry_run:
@@ -4136,6 +4146,9 @@ def _stage_edit(draft_id: str, dry_run: bool, tab: str | None, wsp: Path | None,
     if allow_newer:
         argv += ["--allow-newer"]
     tid = chat_thread_id(m, wsp)
+    no = _chat_id_refusal(tid)
+    if no:
+        raise DraftsError(no)
     if tid:
         argv += ["--thread-id", tid]
     if tab:

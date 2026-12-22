@@ -12,7 +12,8 @@ All notable changes to whosaid are documented here. This project adheres to
 - A stage file and a snapshot receipt can name a Teams channel post or a reply to one thread with `channelTarget`. Both are refused for now, with `reason: "structure_unseen"` and no page touched: the staging and sending code has only run on a made-up page, and a real channel's compose box has not been checked. `whosaid drafts targets --json` lists what the installed version can send to (#317).
 
 ### Changed
-- `drafts stage-file` and `drafts send` take a channel only as a `channelTarget`; a channel's id as `threadId` is refused (#317).
+- `drafts stage-file` and `drafts send` take a channel only as a `channelTarget`; a channel's id as `threadId` is refused. `drafts stage` and `drafts stage --edit` refuse a draft whose thread id is a channel (#317).
+- `drafts send --approval-file` without `--snapshot` refuses an approval that names a `channelTarget` (#317).
 - `whosaid teams compose-dom capture` keeps only known interface words in a control's name, element name, role and `contenteditable`; anything else prints as `?` (#317).
 
 ### Fixed

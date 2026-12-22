@@ -143,6 +143,9 @@ class ChannelCaptureKeepsStructureOnly(unittest.TestCase):
         self.assertEqual(box["attrs"]["data-track-thread-id"], got["open_row"][0]["attrs"]["data-?"])
         self.assertIn("Send", [b.get("al") for b in got["boxes"][0]["controls"]])
 
+    def test_words_that_are_also_names_are_not_on_the_list(self):
+        self.assertEqual(cd.UI_WORDS & {"rich", "lang", "announcement", "feed", "highlight"}, set())
+
     def test_a_page_with_no_channel_open_is_refused(self):
         with self.assertRaises(AssertionError) as e:
             self.captured('<div data-tid="message-pane-footer"></div>', "--channel")

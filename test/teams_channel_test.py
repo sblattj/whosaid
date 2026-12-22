@@ -14,6 +14,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 import teams_cache as tc  # noqa: E402
 import teams_channel as ch  # noqa: E402
+import teams_channel_target as tct  # noqa: E402
 
 CHAN = "19:aaaa1111@thread.tacv2"
 OTHER = "19:bbbb2222@thread.tacv2"
@@ -138,6 +139,42 @@ class NeverNothingNew(Base):
         self.unknown("no_cache")
         with patch.dict(os.environ, {"WHOSAID_TEAMS_CACHE": str(self.dir / "none")}):
             self.unknown("no_cache")
+
+    def test_a_file_that_cannot_be_copied(self):
+        with patch.object(tc.shutil, "copytree", side_effect=tc.shutil.Error([("a", "b", "denied")])), \
+                patch.object(tc.time, "sleep"):
+            for argv, want in ((["channel-newest", "--channel", CHAN], "no_cache"), (["target-kind", "--id", OLD], None)):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                    rc = ch.main([*argv, "--json"])
+                self.assertEqual((rc, json.loads(out.getvalue()).get("reason")), (4, want))
+            self.assertIsNone(tct.chat_id_refusal(OLD), "an old-style chat is still a chat when the cache can't say")
+
+    def test_nothing_is_left_behind_when_a_copy_fails(self):
+        with patch.object(tc.shutil, "copytree", side_effect=OSError("denied")), patch.object(tc.time, "sleep"), \
+                tempfile.TemporaryDirectory() as t, patch.object(tempfile, "tempdir", t):
+            with self.assertRaises(tc.CacheError):
+                tc.read_store(self.dir)
+            self.assertEqual(os.listdir(t), [])
+
+    def test_the_age_and_the_messages_are_of_the_same_store(self):
+        for o in tc.ORIGINS:
+            (self.dir / f"{o}.leveldb").mkdir(exist_ok=True)
+            (self.dir / f"{o}.leveldb" / "000001.log").write_text("x")
+        asked = []
+
+        def read(path=None):
+            asked.append(tc.origin(tc.cache_dir(path)))
+            return store(*usual())
+        for o in tc.ORIGINS:
+            with patch.object(tc, "read_store", read):
+                ch.newest(CHAN, path=self.dir / f"{o}.leveldb")
+        self.assertEqual(asked, list(tc.ORIGINS))
+
+    def test_a_time_no_clock_can_show(self):
+        for m in (msg("1765400000000123", "1765400000000123"), {**msg(R1, R1), "originalArrivalTime": 9e17},
+                  {**msg(R1, R1), "originalArrivalTime": 9e21}):
+            self.unknown("unclear_thread", raw=store(m))
 
     def test_channel_not_in_the_cache(self):
         self.unknown("no_channel", raw=store(msg(R1, R1, conv=OTHER), convs=((OTHER, "Space"),)))

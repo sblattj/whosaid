@@ -23,7 +23,7 @@ What is known about the page, and from where:
     the team row around them, the two message panes, data-mid and data-reply-chain-id, the button that opens a
     post's replies and the one that closes them.
   - UNVERIFIED, everything in the UNVERIFIED block below: how a selected row is marked, the Post and Reply buttons,
-    and the attribute that names the channel on them.
+    the attribute that names the channel on them, and the one that says a message is the user's own.
 """
 
 from __future__ import annotations
@@ -43,6 +43,7 @@ ROOT_ID = re.compile(r"[1-9][0-9]{12,15}")  # a message id: epoch ms
 PRESS_SEL = {"channel-post": 'button[aria-label="Post" i]', "channel-reply": 'button[aria-label="Reply" i]'}
 PRESS_ID_ATTR = "data-track-thread-id"  # what a chat's Send button carries
 SELECTED = 'e.getAttribute("aria-selected")==="true"'
+MINE = '({"true":true,"false":false})[m.getAttribute("data-is-mine")]??null'  # a chat's own messages; null = can't tell
 # ---- end of UNVERIFIED ---------------------------------------------------------------------------------------
 
 ANY_PRESS = ",".join(PRESS_SEL.values())
@@ -150,15 +151,21 @@ def js_page(editor_sel: str, send_guard: str) -> str:
     """channel_page: every fact page_problems() needs, from one read of the page."""
     return _COMMON + f"""
 const has=(n,s)=>n.matches(s)||!!n.querySelector(s);
-const pane=e=>{{for(let n=e.parentElement;n&&n!==document.documentElement;n=n.parentElement){{
-  const p=has(n,POSTS), r=has(n,REPLIES); if(p||r)return p&&r?'both':r?'replies':'posts'}}return null}};
+const column=e=>{{let n=e.parentElement;while(n&&n!==document.documentElement){{
+  if(has(n,POSTS)||has(n,REPLIES))return n;n=n.parentElement}}return null}};
+const pane=e=>{{const n=column(e);if(!n)return null;
+  const p=has(n,POSTS), r=has(n,REPLIES);return p&&r?'both':r?'replies':'posts'}};
 const eds=shown({json.dumps(editor_sel)});
 const root=ROOT(), sel={json.dumps(PRESS_SEL)};
 const press=root?[...root.querySelectorAll({json.dumps(ANY_PRESS + "," + send_guard)})].filter(vis).map(b=>({{...mid(b),
   kinds:Object.keys(sel).filter(k=>b.matches(sel[k])),id:b.getAttribute({json.dumps(PRESS_ID_ATTR)})}})):[];
 const ids=root?[...root.querySelectorAll('[{PRESS_ID_ATTR}]')].map(b=>b.getAttribute({json.dumps(PRESS_ID_ATTR)})):[];
 const replies=shown(REPLIES);
-return {{rows:rows().map(({{e,...r}})=>r), posts:shown(POSTS).length, replies:replies.length,
+// a filled field (a subject) anywhere in the column the editor is in, inside its compose box or not
+const col=eds.length===1?column(eds[0]):null;
+const fields=col?[...col.querySelectorAll('input,textarea')].filter(e=>vis(e)&&nm(e.value)&&
+  !['checkbox','radio','button','submit','reset','hidden','file'].includes(e.type)).length:0;
+return {{fields, rows:rows().map(({{e,...r}})=>r), posts:shown(POSTS).length, replies:replies.length,
   editors:eds.length, editorIsOurs:eds.length===1&&eds[0]===ED(), pane:eds.length===1?pane(eds[0]):null,
   box:!!root, press, ids:[...new Set(ids)],
   thread:replies.flatMap(v=>[...v.querySelectorAll(MSG)]).map(m=>({{mid:m.getAttribute('data-mid'),
@@ -182,11 +189,12 @@ JS_CLOSE_REPLIES = _COMMON + f"return {{open:shown(REPLIES).length,buttons:shown
 # the element a press at x,y would land on is this kind's button, in our compose box, and names the channel
 JS_PRESS_HIT = (f"const root=ROOT(), e=document.elementFromPoint(A.x,A.y), b=e&&e.closest({json.dumps(PRESS_SEL)}[A.kind]);"
                 f"return !!(root&&b&&root.contains(b)&&b.getAttribute({json.dumps(PRESS_ID_ATTR)})===A.id)")
-# the messages in the pane the target posts to; text is null when the message's own body can't be found
-JS_MESSAGES = _COMMON + """
+# the messages in the pane the target posts to; text is null when the message's own body can't be found, mine is null
+# when the message doesn't say whether it is the user's
+JS_MESSAGES = _COMMON + "const mine=m=>" + MINE + ";" + """
 return shown(A.kind==='channel-reply'?REPLIES:POSTS).flatMap(v=>[...v.querySelectorAll(MSG)]).map(m=>{
   const id=m.getAttribute('data-mid'), b=/^\\d+$/.test(id)?document.getElementById('content-'+id):null;
-  return {mid:id,chain:m.getAttribute('data-reply-chain-id'),text:b&&m.contains(b)?b.innerText:null}})"""
+  return {mid:id,chain:m.getAttribute('data-reply-chain-id'),text:b&&m.contains(b)?b.innerText:null,mine:mine(m)}})"""
 
 
 def page_problems(facts: object, target: dict) -> list[str]:
@@ -207,6 +215,8 @@ def page_problems(facts: object, target: dict) -> list[str]:
         why.append(f"{facts['editors']} text boxes are visible, not one")
     elif not facts["box"]:
         why.append("the text box has no compose box around it")
+    if facts["fields"]:
+        why.append("another field beside the text box is filled in, a subject perhaps")
     if reply:
         if facts["replies"] != 1:
             why.append("the thread's replies are not open")
@@ -233,9 +243,10 @@ def page_problems(facts: object, target: dict) -> list[str]:
     return why
 
 
-def arrived(msgs: object, target: dict, before: set[str], same) -> list[str]:
+def arrived(msgs: object, target: dict, before: set[str], same, mine: tuple = (True,)) -> list[str]:
     """Ids of the messages that are this draft, posted since BEFORE was read (every id then in the pane): newer than
-    all of them, on the right chain, with the same text. More or fewer than one is not a confirmation."""
+    all of them, on the right chain, with the same text, and the user's own. More or fewer than one is not a
+    confirmation. MINE names what a message may say about whose it is: (None,) finds those that don't say."""
     floor = max((int(x) for x in before), default=0)
     out = set()
     for m in msgs if isinstance(msgs, list) else []:
@@ -243,6 +254,6 @@ def arrived(msgs: object, target: dict, before: set[str], same) -> list[str]:
         if not isinstance(mid, str) or not ROOT_ID.fullmatch(mid) or int(mid) <= floor:
             continue
         right = chain == target["rootId"] and mid != chain if target["kind"] == "channel-reply" else chain == mid
-        if right and isinstance(m.get("text"), str) and same(m["text"]):
+        if right and any(m.get("mine") is x for x in mine) and isinstance(m.get("text"), str) and same(m["text"]):
             out.add(mid)
     return sorted(out)

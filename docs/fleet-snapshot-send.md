@@ -240,14 +240,17 @@ What the code does on a page it can use:
 1. **Stage** opens the channel by its id in Teams' list, never by a name search, then the thread for a reply. It
    does not scroll to look for a thread. It won't click a Post or Reply button.
 2. **Send** needs exactly one page that proves all of this: the one channel marked open is `channelId` and reads
-   `team` and `channel`; one text box is visible; it is the channel's new-post box, or the reply box of the thread
-   `rootId`; and one button would post it, a Post or a Reply to match `kind`, naming the channel. Then the
-   compose-box checks of any draft, and the whole proof once more right before it presses the button once.
-   Anything missing, doubled or unexpected is a refusal with nothing pressed.
-3. **Result.** Sent means the box emptied and exactly one new message with this text showed up: a new post, or a
-   message in that thread. The fields are the ones above plus `channelTarget`; `thread_id` is `channelId` and `mid`
-   the new message's id. `approval` echoes `threadId: null` and `channelTarget`. Not confirmed is exit 3: check the
-   channel, and never send it again.
+   `team` and `channel`; one text box is visible, with no other filled field (a subject) beside it;
+   it is the channel's new-post box, or the reply box of the thread `rootId`; and one button would post it, a Post
+   or a Reply to match `kind`, naming the channel. Then the compose-box checks of any draft, and the whole proof
+   once more right before it presses the button once.
+   Anything missing, doubled or unexpected is a refusal with nothing pressed. If the text is already there, posted
+   by hand, the refusal says `retry: false`.
+3. **Result.** Sent means the box emptied and exactly one new message of yours with this text showed up: a new
+   post, or a message in that thread. Someone else's message with the same words doesn't count, and if the page
+   doesn't say whose a matching message is, the send is not confirmed. The fields are the ones above plus
+   `channelTarget`; `thread_id` is `channelId` and `mid` the new message's id. `approval` echoes `threadId: null` and
+   `channelTarget`. Not confirmed is exit 3: check the channel, and never send it again.
 
 The approval rules are those of a chat: the same words, hashes, card number and label, and one decision sends once.
 

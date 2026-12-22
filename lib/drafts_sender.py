@@ -343,6 +343,8 @@ def _read_approval(a) -> dict:
             raise SendRefused(f"can't read the approval file {a.approval_file}: {exc}", 2)
         if not isinstance(rec, dict):
             raise SendRefused("the approval file must hold one JSON object", 2)
+        if "channelTarget" in rec:  # only read_snapshot checks one; never drop it and send to the chat
+            raise SendRefused("the approval names a channelTarget, which only goes with --snapshot", 2)
         appr = {k: rec.get(k) for k in ("by", "words", "decision_id", "hash", "id", "threadId")}
         appr["file"] = os.path.abspath(a.approval_file)
         a.card = receipt_card(rec)  # checked in preflight, not echoed
@@ -503,8 +505,8 @@ def preflight(draft_id: str, appr: dict, ws, log: list[dict], card: dict | None 
     if not tid:
         why.append("the draft has no recorded Teams thread id (a chat not created yet can't be sent to; "
                    "send it by hand, or stage an existing chat)")
-    elif tct.chat_id_refusal(tid):
-        why.append(tct.chat_id_refusal(tid))
+    elif no := tct.chat_id_refusal(tid):  # once: an old-style id reads the cache each time
+        why.append(no)
     elif not REAL_THREAD.match(tid):
         why.append(f"the recorded thread id {tid!r} is not a real chat id (19:...@thread.v2, 19:...@unq.gbl.spaces, "
                    "48:notes); a preview id is refused")
@@ -755,10 +757,12 @@ async def find_chat_page(c: SenderCDP, tid: str, want_tab: str | None, port: int
     return hits[0]
 
 
-async def find_channel_page(c: SenderCDP, target: dict, want_tab: str | None,
+async def find_channel_page(c: SenderCDP, target: dict, same, want_tab: str | None,
                             port: int | None = None) -> tuple[str, str, dict]:
     """#317: the one Teams page proven to show this channelTarget's compose box (teams_channel_target's
-    page_problems is empty), and its one Post or Reply button. Never opens a tab, a channel or a thread."""
+    page_problems is empty), and its one Post or Reply button. Never opens a tab, a channel or a thread.
+    When none is, a page already showing this text there, by the user or by nobody it names, rules out a retry:
+    posting by hand can close the compose box."""
     tabs = (await c.send("Target.getTargets")).get("targetInfos", [])
     pages = [t for t in tabs if t.get("type") == "page" and ds.IS_TEAMS.search(t.get("url", ""))]
     if want_tab:
@@ -768,7 +772,7 @@ async def find_channel_page(c: SenderCDP, target: dict, want_tab: str | None,
         pages = [t]
     if not pages:
         raise SendRefused("no Teams page is open on this DevTools port; stage the draft first", retry=True)
-    hits, last = [], []
+    hits, last, there = [], [], False
     for t in pages:
         sid = (await c.send("Target.attachToTarget", {"targetId": t["targetId"], "flatten": True}))["sessionId"]
         try:
@@ -780,13 +784,19 @@ async def find_channel_page(c: SenderCDP, target: dict, want_tab: str | None,
             hits.append((t["targetId"], sid, facts["press"][0]))
             continue
         try:
+            msgs = await _eval_in(c, sid, ds.op("channel_msgs", tct.JS_MESSAGES, kind=target["kind"]))
+            there = there or bool(tct.arrived(msgs, target, set(), same, (True, None)))
+        except ds.StagerError:
+            pass
+        try:
             await c.send("Target.detachFromTarget", {"sessionId": sid})
         except ds.StagerError:
             pass
     if len(hits) != 1:
         seen = f"{len(hits)} pages" if hits else "; ".join(last) if len(pages) == 1 else "none"
         raise SendRefused(f"{tct.destination(target)} is not proven to be open for this draft on exactly one Teams page "
-                          f"({seen}); stage it (whosaid drafts stage-file) and send again", retry=True)
+                          f"({seen}); " + ("a message with this text is already there: check the channel" if there else
+                                           "stage it (whosaid drafts stage-file) and send again"), retry=not there)
     return hits[0]
 
 
@@ -890,11 +900,15 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
         from websockets import connect
     async with connect(ws_url, max_size=None, ping_interval=None) as wsock:
         c = SenderCDP(wsock)
+
+        def same(text: str) -> bool:
+            return drafts.same_message(want["markdown"], text)
+
         try:
             if members:
                 target, c.session, btn = await find_new_chat_page(c, members, a.tab, a.cdp_port)
             elif channel:
-                target, c.session, btn = await find_channel_page(c, channel, a.tab, a.cdp_port)
+                target, c.session, btn = await find_channel_page(c, channel, same, a.tab, a.cdp_port)
             else:
                 target, c.session, btn = await find_chat_page(c, tid, a.tab, a.cdp_port)
             press_tid = btn["id"] if channel else btn["tid"]  # the Send control's own id: the chat's, or a new chat's 19:preview- id
@@ -905,9 +919,6 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
             attachment_counts = Counter(os.path.basename(path) for path in want["pages"])
             compose_state = ds.op("compose_state", ds.compose_state_js(channel),
                                   attachmentCounts=list(attachment_counts.items()))
-
-            def same(text: str) -> bool:
-                return drafts.same_message(want["markdown"], text)
 
             async def diff() -> list[str]:
                 box = await c.ev(compose_state)
@@ -920,7 +931,7 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
                 if not retryable(why):
                     return False
                 if channel:
-                    return not tct.arrived(await channel_messages(c, channel), channel, set(), same)
+                    return not tct.arrived(await channel_messages(c, channel), channel, set(), same, (True, None))
                 seen = await own_matches(c, want["markdown"])
                 return not (seen["ids"] or seen["no_id"])
 
@@ -1062,7 +1073,8 @@ async def confirm(c: SenderCDP, text: str, compose_state: str, before: dict) -> 
 
 
 async def confirm_channel(c: SenderCDP, target: dict, same, compose_state: str, before: list[dict]) -> dict:
-    """#317, after the press: the box empties and exactly one new message with this text shows on the right thread.
+    """#317, after the press: the box empties and exactly one new message of the user's own with this text shows on the
+    right thread. Someone else's same text is not it, and one that doesn't say whose it is leaves the send unconfirmed.
     New: its id, a time in ms, is later than every id shown before the press and than a minute before it, so an old
     copy that only now scrolls in doesn't count. Same results as confirm()."""
     try:
@@ -1076,8 +1088,9 @@ async def confirm_channel(c: SenderCDP, target: dict, same, compose_state: str, 
         chips = await c.ev(ds.op("footer_chip_names", ds.JS_FOOTER_CHIP_NAMES))
         emptied = (bool(box) and chips == [] and not box["leftover"]
                    and not squash(box["text"]) and not squash(box["rawText"]))
-        got = tct.arrived(await channel_messages(c, target), target, ids, same)
-        if (emptied and len(got) == 1) or len(got) > 1 or time.monotonic() >= end:
+        msgs = await channel_messages(c, target)
+        got, unsure = (tct.arrived(msgs, target, ids, same, whose) for whose in ((True,), (None,)))
+        if (emptied and len(got) == 1 and not unsure) or len(got) > 1 or time.monotonic() >= end:
             break
         await ds.nap(0.25)
     if len(got) > 1:
@@ -1085,7 +1098,7 @@ async def confirm_channel(c: SenderCDP, target: dict, same, compose_state: str, 
         return {"ok": False, "result": "unconfirmed", "sent": True,
                 "error": f"{label} posted {len(got)} copies of the message. Check the channel before taking any further action",
                 "exit": EXIT_UNCONFIRMED, "retry": False, "box_emptied": emptied, "message_shown": True, "mid": None}
-    ok = emptied and len(got) == 1
+    ok = emptied and len(got) == 1 and not unsure
     out = {"ok": True, "result": "sent", "sent": True} if ok else drafts.send_error(
         "The compose box did not empty or the message did not appear", exit_code=EXIT_UNCONFIRMED)
     return {**out, "box_emptied": emptied, "message_shown": len(got) == 1, "mid": got[0] if ok else None}

@@ -7,6 +7,7 @@
      it keeps its text when it moves. window.__fx: presses = every Post or Reply that went through.
      ?hidden=1 a hidden tab, ?stuck=1 a press does nothing, ?lost=1 a press empties the box and shows no message,
      ?twice=1 a press shows two copies, ?far=1 a press posts to another thread, ?subject=1 a filled subject box,
+     ?mate=1 someone else posts the same text right after yours, ?noauthor=1 messages don't say whose they are,
      ?extra=1 a second text box, ?noid=1 the button names no channel, ?both=1 a Post and a Reply button. -->
 <html><head><title>Activity | Microsoft Teams</title></head><body>
 <div role="tree" data-rect="0,0,200,600">
@@ -57,8 +58,10 @@
   };
   const box = $("#compose"), ed = $('#compose [data-tid="ckeditor"]'), col = $("#replies-col");
   let channel = "19:builds-a@thread.tacv2", thread = null;
+  const mine = new Set();  // the ids posted from this page
   const message = (mid, chain, text, rect) => {
     const m = el("div", {"data-mid": mid, "data-reply-chain-id": chain, "data-rect": rect});
+    if (!on("noauthor")) m.setAttribute("data-is-mine", String(mine.has(mid)));
     const b = el("div", {id: "content-" + mid}); b.textContent = text;
     m.appendChild(b); return m;
   };
@@ -103,16 +106,18 @@
     fx.presses.push({label, channel, thread, text});
     if (on("stuck")) return;
     ed.innerHTML = "";
-    if (on("lost")) return;
+    if (on("lost") && !on("mate")) return;
     const home = data[channel];
-    for (let n = 0; n < (on("twice") ? 2 : 1); n++) {
+    for (let n = on("lost") ? 1 : 0; n < (on("twice") || on("mate") ? 2 : 1); n++) {
       const mid = String(Date.now() + n);
+      if (!on("mate") || n === 0) mine.add(mid);
       if (!thread) home.push([mid, text, []]);
       else if (on("far")) home[2][2].push([mid, text]);
       else home.find(p => p[0] === thread)[2].push([mid, text]);
     }
     draw();
   };
+  fx.byHand = () => press("by hand");  // the user posts it themselves
   fx.openThread = root => { thread = root; draw(); };
   fx.openChannel = id => { channel = id; thread = null; draw(); };
   document.querySelectorAll("[data-item-type=channel]").forEach(r => r.addEventListener("click", e => {

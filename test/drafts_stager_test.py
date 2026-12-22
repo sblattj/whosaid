@@ -212,6 +212,14 @@ class Args(unittest.TestCase):
         ds.check_args(self.args(), env={"TEAMS_OUTBOX_LOCK": self.lock})
         ds.check_args(self.args("--bypass-outbox"), env={})
 
+    def test_a_channel_is_not_a_thread_id(self):
+        env = {"TEAMS_OUTBOX_LOCK": self.lock}
+        for extra in ([], ["--edit-sent", "--match-file", self.args().md]):
+            with self.subTest(extra), self.assertRaises(ds.StagerError) as e:
+                ds.check_args(self.args("--thread-id", "19:general-a@thread.tacv2", *extra), env=env)
+            self.assertIn("channel, not a chat", str(e.exception))
+            ds.check_args(self.args("--thread-id", "19:ann@thread.v2", *extra), env=env)
+
     def test_only_these_attachments_needs_replace(self):
         env = {"TEAMS_OUTBOX_LOCK": self.lock}
         with self.assertRaises(ds.StagerError) as e:
