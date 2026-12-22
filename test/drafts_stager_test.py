@@ -3362,7 +3362,7 @@ class AppOnlyPort(unittest.TestCase):
         with self.assertRaises(ds.StagerError) as cm:
             ds.resolve_port(a)
         self.assertEqual((cm.exception.code, cm.exception.reason), (1, "no_app"))
-        self.assertNotEqual(a.cdp_port, 9222, "fell back to the browser port")
+        self.assertNotEqual(a.cdp_port, ds.browser_port(), "fell back to the browser port")
 
     def test_every_non_app_path_refuses(self):
         app = self.fake(browser="Edg/150.0", targets=[{"id": "T1", "title": "Chat | x", "url": ds.TEAMS_URL}])

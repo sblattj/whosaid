@@ -1189,7 +1189,7 @@ Mac app's, turns this second look off.
 
 Each file attached to a message adds one more entry after the images:
 `{"kind": "file", "name", "type", "path": null, "mime": null, "size": null, "preview"}`. `type` is the file's
-extension. The file itself is not in the app's cache, so `path` is always `null` and no link is given. `preview` is an
+type as Teams gives it, lower case (`pdf`), or `null`. The file itself is not in the app's cache, so `path` is always `null` and no link is given. `preview` is an
 image entry like the ones above for the picture Teams shows of it (image files have one), else `null`; it is never
 fetched, also not with `--fetch-images`. The name is cleaned first: one line, no control characters, `(` and `)` for
 square brackets, 120 characters at most. Plain `teams live` prints `[file: name]` after the text.

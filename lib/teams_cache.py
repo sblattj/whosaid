@@ -50,6 +50,7 @@ import hashlib
 import html
 import json
 import os
+import posixpath
 import re
 import shutil
 import struct
@@ -60,7 +61,7 @@ import unicodedata
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 _LIB = Path(__file__).resolve().parent
 sys.path.insert(0, str(_LIB))
@@ -466,9 +467,20 @@ def file_label(files: list[dict]) -> str:
 PREVIEW_URL_MAX = 2048
 
 
-def _bare_url(url) -> str | None:
-    """A link without its query, fragment, letter case and escapes, to tell whether two name the same file."""
-    return unquote(re.split(r"[?#]", url, maxsplit=1)[0]).casefold() if isinstance(url, str) else None
+def _bare_url(url) -> tuple | None:
+    """(host, port, path) of a link, spelled one way, to tell whether two name the same file: no scheme, sign-in
+    name, usual port, query, fragment, letter case, escapes or dot segments. None when it is not a usable link."""
+    try:
+        u = urlsplit(url)
+        host, port = (u.hostname or "").rstrip("."), u.port
+    except (ValueError, TypeError, AttributeError):
+        return None
+    if not isinstance(url, str) or not host:
+        return None
+    path = u.path
+    for _ in range(4):  # escapes of escapes
+        path = unquote(path)
+    return host, None if port in (80, 443) else port, posixpath.normpath("/" + path.lstrip("/")).casefold()
 
 
 def file_refs(props: dict) -> list[dict]:
@@ -495,7 +507,7 @@ def file_refs(props: dict) -> list[dict]:
         shot = f.get("filePreview")
         url = shot.get("previewUrl") if isinstance(shot, dict) else None
         if (not isinstance(url, str) or len(url) > PREVIEW_URL_MAX or not re.fullmatch(r"https?://[!-~]+", url)
-                or _bare_url(url) in map(_bare_url, links)):
+                or (bare := _bare_url(url)) is None or bare in map(_bare_url, links)):
             url = None  # printed as is, so short plain ASCII; and never the file's own link
         out.append({"name": clean_file_name(name), "type": ext if re.fullmatch(r"[a-z0-9_+-]{1,12}", ext) else None,
                     "preview": image_ref({"src": url, "alt": None}) if url else None})
@@ -826,7 +838,8 @@ def _cache_key(f: Path) -> str | None:
         magic, _ver, klen, _kh = struct.unpack_from("<QIII", head)
         if magic != _SC_MAGIC or not 0 < klen < 16384:
             return None
-        return fh.read(klen).decode("utf-8", "replace")
+        key = fh.read(klen)
+        return key.decode("utf-8", "replace") if len(key) == klen else None  # cut short: still being written
 
 
 def _cache_body(f: Path) -> bytes | None:
@@ -858,7 +871,6 @@ def fetch_hosts() -> tuple[str, ...]:
 
 def fetchable(url: str | None) -> bool:
     """An https URL on a Teams image host: a message body can name any src, so nothing else is fetched."""
-    from urllib.parse import urlsplit
     try:
         u = urlsplit(url or "")
     except ValueError:

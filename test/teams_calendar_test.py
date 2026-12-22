@@ -343,7 +343,7 @@ class Missing(unittest.TestCase):
 @unittest.skipUnless(os.environ.get("WHOSAID_TEAMS_CACHE_IT") == "1", "real cache smoke read is opt-in")
 class RealCache(unittest.TestCase):
     def test_reads(self):
-        st = cal.status()
+        st = cal.status(no_real_teams.REAL_TEAMS_CACHE)
         print(f"\nreal calendar cache: {st['events']} events, {st['first_start']} .. {st['last_start']}")
         self.assertTrue(st["ok"])
 

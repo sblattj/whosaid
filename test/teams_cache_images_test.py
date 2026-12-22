@@ -232,7 +232,17 @@ class AttachedFiles(unittest.TestCase):
         for same in ("https://sp.test/sites/a/my%20file.pdf?web=1", "https://SP.test/sites/a/my%20file.pdf#x"):
             self.assertIsNone(url(same, objectUrl=own), same)
             self.assertIsNone(url(same, fileInfo={"fileUrl": own}), same)
-        self.assertIsNotNone(url("https://sp.test/sites/a/thumb.png?f=my%20file.pdf", objectUrl=own), "control")
+        for same in ("https://sp.test:443/sites/a/my%20file.pdf", "https://sp.test/./sites/b/../a/my%20file.pdf",
+                     "https://u:p@sp.test/sites/a/my%20file.pdf", "http://sp.test/sites/a/my%20file.pdf",
+                     "https://sp.test//sites/a/my%20file.pdf/", "https://sp.test/sites/a/my%2520file.pdf",
+                     "https://sp.test./sites/a/my%20file.pdf", "https://sp.test:80/sites/a/my%20file.pdf"):
+            self.assertIsNone(url(same, objectUrl=own), same)
+        for broken in ("https://[x/a.png", "https://x.test:9x/a.png", "https:///a.png"):
+            self.assertIsNone(url(broken), broken)
+        for other in ("https://sp.test/sites/a/thumb.png?f=my%20file.pdf", "https://cdn.test/sites/a/my%20file.pdf",
+                      "https://sp.test:8443/sites/a/my%20file.pdf"):
+            self.assertIsNotNone(url(other, objectUrl=own), "control")
+        self.assertIsNotNone(url(SHOT, objectUrl="https://[x/a.pdf"), "a broken file link hides nothing")
         longest = "https://x.test/" + "a" * (tc.PREVIEW_URL_MAX - 15)
         self.assertIsNotNone(url(longest), "control")
         self.assertIsNone(url(longest + "a"), "one letter too long")
@@ -543,6 +553,17 @@ class HttpCachePictures(unittest.TestCase):
         self.put(10, AMS, PNG)
         got, seen = self.reads(self.look)
         self.assertEqual((bool(got[0]["path"]), seen), (True, [f"{10:016x}_0"]))
+
+    def test_an_entry_cut_inside_its_key_is_tried_again(self):
+        whole = cache_entry(self.PREFIX + AMS, PNG)
+        for n, cut in enumerate((24, 40, 106)):
+            with self.subTest(cut):
+                f = self.http / f"{n + 1:016x}_0"
+                f.write_bytes(whole[:cut])
+                self.assertIsNone(self.look()[0]["path"])
+                f.write_bytes(whole)
+                self.assertIsNotNone(self.look()[0]["path"])
+                f.unlink()
 
     def test_an_entry_that_could_not_be_opened_is_tried_again(self):
         """Permission given back, or a passing "too many open files": neither changes the entry's own time."""

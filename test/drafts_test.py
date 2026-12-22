@@ -1675,6 +1675,13 @@ class FileOnlyMessageTest(DraftsBase):
                 patch.object(teams_cache, "messages", return_value={"messages": msgs}):
             return fn()
 
+    def test_the_audit_says_when_your_last_message_is_only_a_file(self):
+        did = self.staged(text="can you add the two DNS records?")
+        for only in (True, False):
+            r = self.live([(True, self.LABEL, only)], lambda: drafts.audit(self.ws, did))
+            last = r["drafts"][0]["last_own_in_target"]
+            self.assertEqual((last["text"], last.get("file_only", False)), (self.LABEL, only), r)
+
     def test_control_the_same_text_typed_is_the_draft(self):
         did = self.staged()
         r = self.live([(True, self.LABEL, False)], lambda: drafts.sent_check(self.ws))
@@ -4131,7 +4138,11 @@ class NoRealTeamsTest(DraftsBase):
     def test_every_default_port_is_closed(self):
         for name in self.PORTS:
             with self.subTest(name):
-                self.assert_closed(int(os.environ.get(name) or no_real_teams.CLOSED_PORT))
+                port = os.environ.get(name)
+                if name == "WHOSAID_CDP_PORT" and port == "":  # DraftsBase blanks it: the two others decide
+                    continue
+                self.assertTrue(port, f"{name} is not set: the code would use its real default")
+                self.assert_closed(int(port))
         self.assertEqual(os.environ["CDP_BASE"], f"http://127.0.0.1:{no_real_teams.CLOSED_PORT}")
 
     def test_home_and_the_drafts_folder_are_scratch(self):
@@ -4139,14 +4150,19 @@ class NoRealTeamsTest(DraftsBase):
         self.assertNotIn(no_real_teams.REAL_HOME / ".drafts", [drafts.root(), *drafts.root().parents])
 
     def test_every_test_that_loads_the_drafts_code_imports_the_guard_first(self):
+        import ast
         import re
-        loads = re.compile(r"^\s*(?:import|from) (?:drafts\w*|teams_cache|compose_dom|mcp_server)\b", re.M)
+        code = re.compile(r"drafts\w*|teams_cache|compose_dom|mcp_server")
         missing = []
         for f in sorted(Path(__file__).parent.glob("*_test.py")):
-            src = f.read_text()
-            m = loads.search(src)
-            g = re.search(r"^import no_real_teams\b", src, re.M)
-            if m and not (g and g.start() < m.start()):
+            tree = ast.parse(f.read_text())
+
+            def names(n):
+                return [a.name for a in n.names] if isinstance(n, ast.Import) else \
+                    [n.module or ""] if isinstance(n, ast.ImportFrom) else []
+            loads = [n.lineno for n in ast.walk(tree) if any(code.fullmatch(x) for x in names(n))]
+            guard = [n.lineno for n in tree.body if "no_real_teams" in names(n)]  # a real import, not text
+            if loads and not (guard and guard[0] < min(loads)):
                 missing.append(f.name)
         self.assertEqual(missing, [])
 

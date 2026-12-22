@@ -2511,7 +2511,8 @@ def audit_one(ws: Path, m: dict, pool: dict, tiers: tuple[str, ...] = ("exact", 
         caveat = "cache has no messages in this chat at all: can't rule out a send from another device"
     row.update(verdict="not sent", message=None, chats_searched=sorted(searched),
                last_own_in_target={k: own[-1].get(k) for k in ("mid", "at", "chat", "folder")} | {
-                   "text": own[-1]["text"][:200]} if own else None,
+                   "text": own[-1]["text"][:200]} | (
+                       {"file_only": True} if own[-1].get("file_only") else {}) if own else None,
                coverage={"target": m["to"] if has_target else None, "thread_id": tid,
                          "newest_at": (datetime.fromtimestamp(newest / 1000, timezone.utc).isoformat()[:19] + "Z")
                          if newest else None, "caveat": caveat, "notes": pool["notes"]})

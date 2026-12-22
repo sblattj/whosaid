@@ -4,13 +4,13 @@
 A loopback HTTP server stands in for Deepgram; no request ever leaves the machine and no real
 recording is used (the clips are sine tones made here with ffmpeg). A stub `uv` first on PATH
 records any attempt to start the local MLX path and fails, so a test can tell "went local"
-import no_real_teams  # noqa: E402,F401  (first: closes the real Teams and browser ports)
 from "went to the cloud" without loading a model. HOME and XDG_CONFIG_HOME point at temp dirs.
 
 Run: uv run python test/asr_cloud_test.py
 """
 from __future__ import annotations
 
+import no_real_teams  # noqa: E402,F401  (first: closes the real Teams and browser ports)
 import importlib.util
 import io
 import json
@@ -330,7 +330,8 @@ class Decide(unittest.TestCase):
         self.td = tempfile.TemporaryDirectory()
         self.audio = tone(Path(self.td.name) / "c.m4a", seconds=0.5)
         self.env = patch.dict(os.environ, {k: v for k, v in os.environ.items()
-                                           if not k.startswith(("WHOSAID_", "DEEPGRAM_"))}, clear=True)
+                                           if not k.startswith(("WHOSAID_", "DEEPGRAM_")) or k in no_real_teams.GUARD},
+                              clear=True)
         self.env.start()
 
     def tearDown(self):
@@ -436,7 +437,8 @@ class McpGuard(unittest.TestCase):
         self.mod = mcp_server
         self.tool = getattr(mcp_server.whosaid_transcribe, "fn", mcp_server.whosaid_transcribe)
         self.env = patch.dict(os.environ, {k: v for k, v in os.environ.items()
-                                           if not k.startswith(("WHOSAID_", "DEEPGRAM_"))}, clear=True)
+                                           if not k.startswith(("WHOSAID_", "DEEPGRAM_")) or k in no_real_teams.GUARD},
+                              clear=True)
         self.env.start()
         self.addCleanup(self.env.stop)
 

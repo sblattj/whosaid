@@ -944,7 +944,7 @@ class FindByMembers(unittest.TestCase):
 @unittest.skipUnless(os.environ.get("WHOSAID_TEAMS_CACHE_IT") == "1", "set WHOSAID_TEAMS_CACHE_IT=1 to read the real cache")
 class RealCache(unittest.TestCase):
     def test_reads(self):
-        d = tc.decode(tc.read_store())
+        d = tc.decode(tc.read_store(no_real_teams.REAL_TEAMS_CACHE))
         print(f"\n  real cache: {len(d['messages'])} messages, {len(d['chats'])} chats")
         self.assertTrue(d["self"]["mri"])
 
