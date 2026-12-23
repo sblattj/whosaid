@@ -13,6 +13,9 @@ All notable changes to whosaid are documented here. This project adheres to
 ### Changed
 - A `drafts send` that is interrupted asks its sender to stop and gives it 5 seconds before killing it, so your own tab is put back.
 
+### Fixed
+- `whosaid autorecord` no longer crashes when a program on the Mac has a byte that is not UTF-8 in its command line. Before, `status` failed, and reinstalling or restarting could stop the recorder and then crash, leaving it off. The process list is now split on newlines only, so a character such as U+2028 inside an argument no longer makes up a launcher. A `ps`, `pkill` or `launchctl print` that is missing, fails or hangs no longer stops a restart part way; `status --json` reports `loaded: null` when launchd can't be asked. (#323)
+
 ## [1.79.0] - 2026-12-22
 
 ### Added

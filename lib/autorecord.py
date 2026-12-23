@@ -644,8 +644,20 @@ def build_plist(a: argparse.Namespace, app: Path | None, preserved_env: dict | N
     }
 
 
+READ_TIMEOUT = 10.0  # seconds for ps, pkill and `launchctl print`
+
+
 def launchctl(*args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(["launchctl", *args], capture_output=True, text=True)
+    """`print` only reads: when it cannot run or times out, the returncode is None
+    (not known), so a restart in progress goes on."""
+    read = args[0] == "print"
+    try:  # `print` shows the job's environment, which need not be UTF-8
+        return subprocess.run(["launchctl", *args], capture_output=True, text=True, errors="replace",
+                              timeout=READ_TIMEOUT if read else None)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        if not read:
+            raise
+        return subprocess.CompletedProcess(args, None, "", str(e))
 
 
 def domain() -> str:
@@ -662,13 +674,22 @@ def launcher_args(program: list[str]) -> list[str] | None:
     return program[program.index("--args") + 1:]
 
 
-def running_launchers(ps_out: str | None = None) -> list[dict]:
+def running_launchers(ps_out: str | None = None) -> list[dict] | None:
     """Running launcher app instances: [{pid, command}] from `ps` (the app's own argv,
-    which is intact; `open` rewrites its argv, so its ps line looks truncated)."""
+    which is intact; `open` rewrites its argv, so its ps line looks truncated).
+    None when the process list could not be read."""
     if ps_out is None:
-        ps_out = subprocess.run(["ps", "-axww", "-o", "pid=,command="], capture_output=True, text=True).stdout or ""
+        # Bytes: any program's argv can hold anything, and text mode would raise on
+        # non-UTF-8 and turn a carriage return into a new line.
+        try:
+            r = subprocess.run(["ps", "-axww", "-o", "pid=,command="], capture_output=True, timeout=READ_TIMEOUT)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if r.returncode != 0:
+            return None
+        ps_out = (r.stdout or b"").decode("utf-8", "replace")
     out = []
-    for line in ps_out.splitlines():
+    for line in ps_out.split("\n"):  # not splitlines(): U+2028 and friends sit inside argv
         pid, _, cmd = line.strip().partition(" ")
         if pid.isdigit() and LAUNCHER_MARK in cmd:
             out.append({"pid": int(pid), "command": cmd.strip()})
@@ -709,16 +730,22 @@ def stop_running(label: str = LABEL, wait: float = 15.0, sleep=time.sleep, kill_
         kill_launcher = label == APP_LABEL or plist_is_app_mode(read_plist(label))
     launchctl("bootout", f"{domain()}/{label}")
     if kill_launcher:
-        subprocess.run(["pkill", "-TERM", "-f", LAUNCHER_MARK], capture_output=True)
+        try:
+            subprocess.run(["pkill", "-TERM", "-f", LAUNCHER_MARK], capture_output=True, timeout=READ_TIMEOUT)
+        except (OSError, subprocess.TimeoutExpired) as e:  # the job is already out: go on and start it again
+            log(f"autorecord: could not stop the launcher ({e})")
     deadline = time.monotonic() + wait
-    while launchctl("print", f"{domain()}/{label}").returncode == 0 and time.monotonic() < deadline:
+    # Not known (None) is not "gone": keep waiting out the window.
+    while launchctl("print", f"{domain()}/{label}").returncode in (0, None) and time.monotonic() < deadline:
         sleep(0.25)
-    while kill_launcher and running_launchers() and time.monotonic() < deadline:
+    while kill_launcher and running_launchers() != [] and time.monotonic() < deadline:
         sleep(0.25)
     if not kill_launcher:
         return
     left = running_launchers()
-    if left:
+    if left is None:
+        log("autorecord: could not read the process list, so the launcher may still be running")
+    elif left:
         log(f"autorecord: launcher still running after {wait:g}s (pid {', '.join(str(l['pid']) for l in left)}); "
             "the new job starts once it exits")
 
@@ -1019,7 +1046,8 @@ def status(into_arg: str | None = None) -> dict:
     into = Path(into_arg or (cfg or {}).get("into") or DEFAULT_INTO).expanduser()
     loaded = None
     if cfg is not None and sys.platform == "darwin":
-        loaded = launchctl("print", f"{domain()}/{cfg['agent']}").returncode == 0
+        rc = launchctl("print", f"{domain()}/{cfg['agent']}").returncode
+        loaded = None if rc is None else rc == 0
     data = read_json(into / STATE_NAME)
     owner_alive = bool(data) and data.get("state") != "stopped" and pid_alive(data.get("pid"))
     if owner_alive and age_seconds(data.get("updated")) > STALE_STATE_SECONDS:
@@ -1052,7 +1080,7 @@ def status(into_arg: str | None = None) -> dict:
     stale = []
     app_cfg = next((c for c in cfgs if c["mode"] == "app"), None)
     if app_cfg is not None and sys.platform == "darwin":
-        stale = stale_launchers(installed_program(app_cfg["agent"]), running_launchers())
+        stale = stale_launchers(installed_program(app_cfg["agent"]), running_launchers() or [])
     return {"installed": cfg is not None, "loaded": loaded, "running": running, "stale_launchers": stale,
             "controls": live_file, "mode": (cfg or data or {}).get("mode"), "app": (cfg or data or {}).get("app"),
             "live": bool((cfg or data or {}).get("live")), "label": (cfg or data or {}).get("label"),
