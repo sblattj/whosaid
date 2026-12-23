@@ -12,6 +12,7 @@ import asyncio
 import json
 import os
 import signal
+import no_real_teams  # noqa: E402,F401  (first: closes the real Teams and browser ports)
 import subprocess
 import sys
 import threading
