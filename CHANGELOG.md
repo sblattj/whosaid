@@ -6,6 +6,10 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Fixed
+- `whosaid autorecord install` checks the new job file before it stops the running recorder. A setting that can't be written to it (a control character, or bytes that are not UTF-8) is refused by name, without its value, and a full disk or a folder that can't be written no longer leaves the recorder off or its job file half written. If the new file can't be put in place, the old recorder is started again. A job file cut short by an earlier failure is replaced instead of crashing the install, a mistyped `--env` is no longer echoed back, and `whosaid backup` skips such a file instead of failing. (#324)
+- The voice memo watcher's status (`whosaid watch status`, the app's menu bar) no longer fails or shows wrong values when its job environment holds bytes that are not UTF-8, or a character such as U+2028. (#324)
+
 ## [1.80.0] - 2026-12-22
 
 ### Added
@@ -17,8 +21,6 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ### Fixed
 - `whosaid autorecord` no longer crashes when a program on the Mac has a byte that is not UTF-8 in its command line. Before, `status` failed, and reinstalling or restarting could stop the recorder and then crash, leaving it off. The process list is now split on newlines only, so a character such as U+2028 inside an argument no longer makes up a launcher. A `ps`, `pkill` or `launchctl print` that is missing, fails or hangs no longer stops a restart part way; `status --json` reports `loaded: null` when launchd can't be asked. (#323)
-- `whosaid autorecord install` checks the new job file before it stops the running recorder. A setting that can't be written to it (a control character, or bytes that are not UTF-8) is refused by name, without its value, and a full disk or a folder that can't be written no longer leaves the recorder off or its job file half written. If the new file can't be put in place, the old recorder is started again. A job file cut short by an earlier failure is replaced instead of crashing the install, a mistyped `--env` is no longer echoed back, and `whosaid backup` skips such a file instead of failing. (#324)
-- The voice memo watcher's status (`whosaid watch status`, the app's menu bar) no longer fails or shows wrong values when its job environment holds bytes that are not UTF-8, or a character such as U+2028. (#324)
 
 ## [1.79.0] - 2026-12-22
 
