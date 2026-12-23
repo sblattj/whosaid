@@ -53,6 +53,8 @@ class Browser(FakeTeams):
         self.slow: dict[str, float] = {}  # op or method -> seconds
         self.on_op: dict = {}
         self.refocus_works = True
+        self.off_works, self.off_at, self.off_lag = True, 0.0, 0.02  # still reads visible that long after "off"
+        self.browser_known = True
         self.minimized_reads_visible = False
         self.pid = 111  # the browser is the front app, unless a test says otherwise
         self.top = 1  # the window on top
@@ -152,14 +154,17 @@ class Browser(FakeTeams):
             return {"result": {"windowId": 2 if other else 1, "bounds": {
                 "windowState": "minimized" if self.minimized and not other else "normal"}}}
         if method == "SystemInfo.getProcessInfo":
-            return {"result": {"processInfo": [{"type": "renderer", "id": 5}, {"type": "browser", "id": self.pid}]}}
+            return {"result": {"processInfo": [{"type": "renderer", "id": 5}, {"type": "browser" if self.browser_known else "gpu", "id": self.pid}]}}
         if method == "Emulation.setFocusEmulationEnabled":
             if params["enabled"]:
                 self.emulated += 1
                 if self.emulation:
                     self.emulating.add(me)
+            elif not self.off_works:
+                return {"error": {"message": "no"}}
             else:
                 self.emulating.discard(me)
+                self.off_at = time.monotonic()
             self.note()
             return {"result": {}}
         if method == "Target.activateTarget":
@@ -189,6 +194,8 @@ class Browser(FakeTeams):
             return ["visible" if shown else "hidden", tab == self.keyboard]
         if op == "visibility" and tab != AGENT:
             return "visible" if shown else "hidden"
+        if op == "visibility" and time.monotonic() - self.off_at < self.off_lag:
+            return "visible"
         if op == "layout":
             return json.dumps(self.send_xy)
         if op == "blur":
@@ -316,12 +323,15 @@ class Quiet(Hidden):
         self.back(f)
 
     def test_the_keyboard_does_not_come_back(self):
-        f = self.browser(vivaldi=True)
-        f.refocus_works = False
-        out = self.send(f, self.staged())
-        self.assertEqual((out["exit"], out["sent"]), (0, True), out)
-        self.steps(out, "quiet", "put-back")
-        f.one_press(self)
+        for name, over in (("lag", {}), ("long lag", {"off_lag": 0.4}), ("off fails", {"off_works": False})):
+            with self.subTest(name):
+                f = self.browser(vivaldi=True)
+                f.refocus_works = False
+                f.__dict__.update(over)
+                out = self.send(f, self.staged(to=name), decision=name)
+                self.assertEqual((out["exit"], out["sent"]), (0, True), out)
+                self.steps(out, "quiet", "put-back")
+                f.one_press(self)
 
     def test_text_typed_into_the_box_meanwhile_is_not_sent(self):
         f = self.browser()
@@ -344,7 +354,8 @@ class Quiet(Hidden):
         f.on_op["layout"] = lambda fake: setattr(fake, "tid", base.OTHER_TID)
         out = self.send(f, self.staged())
         self.assertEqual((out["exit"], out["sent"]), (1, False), out)
-        self.assertIn("is not the open chat", out["error"])
+        self.assertIn("Look in the chat first", out["error"])
+        self.assertNotIn("send again", out["error"])
         self.assertIs(out["retry"], False, "the draft may have been sent by hand before the chat was left")
         self.steps(out, "quiet")
         f.no_input(self)
@@ -627,7 +638,7 @@ class Front(Hidden):
                 fake.press_send()
                 fake.tid, fake.own = base.OTHER_TID, []
         f.on_op["layout"] = hand
-        self.sent_by_hand(f, "is not the open chat")
+        self.sent_by_hand(f, "Look in the chat first")
 
     def test_sent_by_hand_then_something_else_typed(self):
         """The sent message shows late, and the box holds the next one already."""
@@ -696,7 +707,7 @@ class Front(Hidden):
     @unittest.skipUnless(MAC, "the front app is read on macOS only")
     def test_another_app_has_the_keyboard(self):
         f = self.browser(emulation=False)
-        f.keyboard, f.pid = None, 222
+        f.keyboard = None
         f.awake, f.awake_window = "T4", 3  # its focus is not the user's
         f.pid = 222
         f.on_op["layout"] = lambda fake: self.app.write_text("222")
@@ -789,6 +800,30 @@ class Front(Hidden):
                 self.not_sent(out, f, "front", "typing")
                 self.steps(out, "front", "front")
                 self.assertEqual((self.app.read_text(), f.front), ("333", HIS))
+
+    @unittest.skipUnless(MAC, "the front app is read on macOS only")
+    def test_he_goes_to_another_app_right_after_his_tab_is_back(self):
+        for late in (0.02, 0.2):
+            with self.subTest(late=late):
+                self.app.write_text("444")
+                f = self.browser(emulation=False)
+                real = f.act
+
+                def act(msg, me, real=real, late=late):
+                    if msg["method"] == "Target.activateTarget" and msg["params"]["targetId"] == HIS:
+                        threading.Timer(late, lambda: self.app.write_text("333")).start()
+                    return real(msg, me)
+                f.act = act
+                out = self.send(f, self.staged(to=str(late)), decision=str(late))
+                time.sleep(0.4)
+                self.assertEqual((out["exit"], self.app.read_text(), f.front), (0, "333", HIS), out)
+                self.steps(out, "front")
+
+    @unittest.skipUnless(MAC, "the front app is read on macOS only")
+    def test_the_browser_process_is_not_known(self):
+        f = self.browser(emulation=False)
+        f.browser_known = False
+        self.refused_unmoved(f, "could not tell whether the browser was in front")
 
     @unittest.skipUnless(MAC, "the front app is read on macOS only")
     def test_the_browser_takes_the_front_late(self):

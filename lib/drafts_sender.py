@@ -1007,8 +1007,10 @@ async def run(a, m: dict, want: dict, appr: dict, attempt: dict) -> dict:
                 try:
                     target, c.session, btn = await find_page(target)
                 except SendRefused as exc:
-                    exc.retry = False  # someone is using the tab, and may have sent the draft before leaving the chat
-                    raise
+                    # someone is using the tab, and may have sent the draft before leaving the chat
+                    raise SendRefused("the Teams tab changed while it woke up: its chat is not open there, ready to send. "
+                                      "Look in the chat first, the draft may have been sent by hand",
+                                      reason=exc.reason) from exc
             press_tid = btn["id"] if channel else btn["tid"]  # the Send control's own id: the chat's, or a new chat's 19:preview- id
 
             async def aimed() -> None:

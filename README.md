@@ -636,7 +636,7 @@ whosaid drafts html                             # review page of every open draf
   an unexpected element or class in the box, formatting or colors that differ while the text matches,
   an unknown error). A refusal with several reasons is `true` only when every one is. A box that
   differs while one of your messages already reads as the draft (sent by hand) is `false`, so a retry
-  never posts it twice, and a retry that comes back refused again means stop. Unconfirmed receipts carry `retry: false`. An error after dispatch begins or a missing
+  never posts it twice (so is a chat that is no longer open once its hidden tab was woken), and a retry that comes back refused again means stop. Unconfirmed receipts carry `retry: false`. An error after dispatch begins or a missing
   sender result returns exit 3 with `result: "unconfirmed"` and `sent: null`, including if the
   CLI catches SIGTERM or SIGHUP while delivery is uncertain. Check the chat before taking further
   action. A snapshot receipt additionally binds `app: "teams"`, `destination`,

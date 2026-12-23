@@ -17,6 +17,7 @@ Nothing here presses, types or sends. A dry run never takes the front.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import fcntl
 import json
 import os
@@ -183,6 +184,7 @@ class HiddenTab:
         self.session = c.session  # emulation is tied to this session; the page is attached again later
         self.lock = FrontLock(Path(os.environ.get(LOCK_ENV) or lock))
         self.emulating = self.pressed = self.had_focus = False
+        self.off = False  # the browser confirmed that emulation is off
         self.ui: list[str] = []  # Vivaldi's window pages, attached
         self.other: ds.CDP | None = None
         self.wsock = None
@@ -275,6 +277,7 @@ class HiddenTab:
         try:
             async with asyncio.timeout(2):
                 await self.c.send("Emulation.setFocusEmulationEnabled", {"enabled": False}, self.session)
+            self.off = True
         except Exception:  # noqa: BLE001
             pass  # it ends with the connection, which closes right after
         self.emulating = False
@@ -293,8 +296,12 @@ class HiddenTab:
         if not (self.pressed and self.ui and self.step["way"] == "quiet") or self.had_focus:
             return
         try:
-            if await self.visible():
-                return  # the user opened it
+            # the page still reads visible for some ms after emulation is off (up to 15 measured in Vivaldi)
+            end = time.monotonic() + 1
+            while self.off and await self.visible():
+                if time.monotonic() >= end:
+                    return  # the user opened it
+                await ds.nap(0.02)
             for last in (False, True):
                 if await self._in(self.c, self.session, "has_focus", JS_FOCUS) is not True:
                     return
@@ -368,6 +375,8 @@ class HiddenTab:
         if self.app is not None:
             procs = (await o.send("SystemInfo.getProcessInfo")).get("processInfo") or []
             self.browser = {p.get("id") for p in procs if p.get("type") == "browser"}
+            if not self.browser:
+                raise StepFailed("front", "could not tell whether the browser was in front, so it could not be put back")
             if self.app not in self.browser:
                 return  # the keyboard is in another app, whatever a page says
         focused = [r for r in rows if r[3]]
@@ -448,15 +457,19 @@ class HiddenTab:
             self.back = asyncio.create_task(self._give_back())
         await asyncio.shield(self.back)
 
+    def _stays(self, now: int | None, app: int) -> int:
+        """The app to leave in front: one the user went to meanwhile, else the one from before."""
+        return app if now is None or now in self.browser else now
+
     async def _give_back(self) -> None:
         ok = not self.took  # until everything below was seen to be back
         try:
             if self.took:
                 app = self.app
                 if app is not None:
-                    now = await asyncio.to_thread(ds.front_app_pid)
-                    if now is not None and now != app and now not in self.browser:
-                        app = now  # the user went to another app meanwhile: that one stays in front
+                    with contextlib.suppress(TimeoutError):  # the tab goes back in time, whatever this read does
+                        async with asyncio.timeout(0.3):
+                            app = self._stays(await asyncio.to_thread(ds.front_app_pid), app)
                 try:
                     for tid in self.his:
                         async with asyncio.timeout(1):
@@ -468,7 +481,9 @@ class HiddenTab:
                     # the browser may take the front a moment after its tab was switched: look again
                     end = time.monotonic() + (0 if app in self.browser else 0.3)
                     while True:
-                        back = await asyncio.to_thread(ds.front_app_pid) == app
+                        now = await asyncio.to_thread(ds.front_app_pid)
+                        app = self._stays(now, app)
+                        back = now == app
                         if not back:
                             back = (await asyncio.to_thread(ds.restore_front_app, app)
                                     or await asyncio.to_thread(ds.front_app_pid) == app)
