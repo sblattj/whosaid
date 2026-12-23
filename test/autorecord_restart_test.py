@@ -492,9 +492,10 @@ for _job, _argv in ((APP_JOB, APP_ARGV), (BROWSER_JOB, BROWSER_ARGV)):
     def _(job=_job, argv=_argv):
         clean()
         job.write_bytes(plistlib.dumps({"Label": job.stem})[:120])
-        rc, _fake, _said = install(argv)
+        rc, _fake, said = install(argv)
         assert rc == 0, f"install returned {rc}"
         assert plistlib.loads(job.read_bytes())["Label"] == job.stem
+        assert "pass them again" in said, said
 
 
 for _name, _ch in (("U+FFFF", "\uffff"), ("U+FFFE", "\ufffe")):
@@ -519,17 +520,33 @@ def _():
     clean()
     real_file = Path(SCRATCH.name) / "linked.plist"
     real_file.write_bytes(old_job())
-    real_file.chmod(0o600)
+    real_file.chmod(0o640)
     APP_JOB.unlink()
     APP_JOB.symlink_to(real_file)
     try:
         rc, _fake, _said = install(APP_ARGV + ["--env", "A=b"])
         assert rc == 0 and APP_JOB.is_symlink(), rc
         assert plistlib.loads(real_file.read_bytes())["EnvironmentVariables"]["A"] == "b"
-        assert real_file.stat().st_mode & 0o7777 == 0o600
+        assert real_file.stat().st_mode & 0o7777 == 0o640
     finally:
         APP_JOB.unlink()
         real_file.unlink()
+
+
+@case("backup skips a half-written job file")
+def _():
+    import backup
+    clean()
+    WS = Path(SCRATCH.name) / "ws"
+    WS.mkdir(exist_ok=True)
+    APP_JOB.write_bytes(plistlib.dumps({"Label": "x"})[:120])
+    real = backup.launch_agents_dir
+    backup.launch_agents_dir = lambda: ar.LAUNCH_AGENTS
+    try:
+        backup.watcher_snapshot(WS)
+    finally:
+        backup.launch_agents_dir = real
+        clean()
 
 
 if FAILED:

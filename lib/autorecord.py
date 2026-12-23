@@ -821,11 +821,14 @@ def cmd_install(a: argparse.Namespace) -> int:
         return 2
     prior_env = installed_env(label) or (installed_env(LABEL) if a.app and legacy else {})
     data = build_plist(a, app_dir() if a.app else None, prior_env)
+    if plist_path(label).is_file() and read_plist(label) is None:
+        log(f"autorecord install: {plist_path(label)} could not be read, so any --env settings it held are "
+            "not carried over; pass them again")
     # Before anything is built or stopped: a value the job file cannot hold ends it here.
     bad = bad_setting(a, data)
     if bad:
-        log(f"autorecord install: {bad} holds a control character or bytes that are not UTF-8, so the job "
-            "file cannot be written. Nothing was changed.")
+        log(f"autorecord install: {bad} holds a character the job file cannot store (a control character, or "
+            "bytes that are not UTF-8). Nothing was changed.")
         return 2
     if a.app:
         app, rebuilt = ensure_launcher_app(a.dry_run)

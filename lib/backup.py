@@ -938,6 +938,7 @@ def watcher_snapshot(ws: Path) -> dict | None:
     """The launchd agents (com.whosaid.*) whose arguments name this workspace: label, program
     arguments, environment and schedule. Data only; restore never loads it into launchd."""
     import plistlib
+    from xml.parsers.expat import ExpatError
     d = launch_agents_dir()
     if not d.is_dir():
         return None
@@ -948,7 +949,7 @@ def watcher_snapshot(ws: Path) -> dict | None:
         try:
             with open(p, "rb") as fh:
                 data = plistlib.load(fh)
-        except (OSError, plistlib.InvalidFileException, ValueError):
+        except (OSError, plistlib.InvalidFileException, ValueError, ExpatError):  # ExpatError: cut short
             continue
         args = [str(a) for a in (data.get("ProgramArguments") or [])]
         named = False
