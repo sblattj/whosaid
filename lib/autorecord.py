@@ -54,9 +54,11 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
+from xml.parsers.expat import ExpatError
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from watch import CERTIFICATE_ENV, OFFLINE_ENV, parse_env_pairs  # noqa: E402  (shared with the watch agent)
@@ -600,7 +602,7 @@ def read_plist(label: str) -> dict | None:
     try:
         with open(plist_path(label), "rb") as fh:
             data = plistlib.load(fh)
-    except (OSError, plistlib.InvalidFileException, ValueError):
+    except (OSError, plistlib.InvalidFileException, ValueError, ExpatError):  # ExpatError: cut short
         return None
     return data if isinstance(data, dict) else None
 
@@ -642,6 +644,54 @@ def build_plist(a: argparse.Namespace, app: Path | None, preserved_env: dict | N
         "StandardOutPath": str(into / ".autorecord.launchd.log"),
         "StandardErrorPath": str(into / ".autorecord.launchd.log"),
     }
+
+
+def writable(value: object) -> bool:
+    """True when a plist can hold `value` and give it back: no control characters, no
+    undecodable bytes, no U+FFFE or U+FFFF (written, but the file cannot be read)."""
+    try:
+        plistlib.loads(plistlib.dumps(value))
+    except (ValueError, ExpatError):  # UnicodeEncodeError is a ValueError
+        return False
+    return True
+
+
+def bad_setting(a: argparse.Namespace, data: dict) -> str | None:
+    """The name of the first setting the job file cannot hold, never its value."""
+    for key, value in data["EnvironmentVariables"].items():
+        if not writable({key: value}):
+            return f"the environment variable {ascii(key)}"
+    for name, value in (("--into", str(Path(a.into).expanduser())), ("--whosaid", a.whosaid), ("--app", a.app),
+                        ("--target", a.target), ("--label", a.label),
+                        ("WHOSAID_AUTORECORD_APP_DIR", str(app_dir()) if a.app else None)):
+        if value is not None and not writable(value):
+            return name
+    return None if writable(data) else "one of the settings"
+
+
+def stage_file(path: Path, blob: bytes) -> Path:
+    """Write `blob` beside `path`, ready for os.replace. OSError (no file left) when `path`
+    cannot be replaced or the bytes cannot all be written."""
+    if path.is_dir():
+        raise IsADirectoryError(f"{path} is a folder")
+    try:
+        mode = path.stat().st_mode & 0o7777
+    except FileNotFoundError:
+        umask = os.umask(0)
+        os.umask(umask)
+        mode = 0o666 & ~umask
+    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    staged = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(blob)
+            fh.flush()
+            os.fsync(fh.fileno())
+        staged.chmod(mode)
+    except BaseException:
+        staged.unlink(missing_ok=True)
+        raise
+    return staged
 
 
 READ_TIMEOUT = 10.0  # seconds for ps, pkill and `launchctl print`
@@ -769,10 +819,16 @@ def cmd_install(a: argparse.Namespace) -> int:
             "two agents on one folder fight over its lock. Pick another --into, or "
             f"`whosaid autorecord uninstall --{other_cfg['mode']}` first.")
         return 2
+    prior_env = installed_env(label) or (installed_env(LABEL) if a.app and legacy else {})
+    data = build_plist(a, app_dir() if a.app else None, prior_env)
+    # Before anything is built or stopped: a value the job file cannot hold ends it here.
+    bad = bad_setting(a, data)
+    if bad:
+        log(f"autorecord install: {bad} holds a control character or bytes that are not UTF-8, so the job "
+            "file cannot be written. Nothing was changed.")
+        return 2
     if a.app:
         app, rebuilt = ensure_launcher_app(a.dry_run)
-    prior_env = installed_env(label) or (installed_env(LABEL) if a.app and legacy else {})
-    data = build_plist(a, app, prior_env)
     if a.dry_run:
         log("== DRY RUN: nothing written, nothing loaded ==")
         log(f"mode      -> {'app ' + a.app if a.app else 'browser, CDP port ' + str(a.cdp_port)}")
@@ -787,16 +843,49 @@ def cmd_install(a: argparse.Namespace) -> int:
         sys.stdout.write(plistlib.dumps(data).decode())
         return 0
     into.mkdir(parents=True, exist_ok=True)
+    # The new job file is written in full beside the real one before anything stops, so a
+    # full disk or a folder that cannot be written leaves the running recorder alone.
+    # The old file stays in place until then: stop_running reads it.
+    target = Path(os.path.realpath(plist_path(label)))  # a linked job file stays linked
+    try:
+        LAUNCH_AGENTS.mkdir(parents=True, exist_ok=True)
+        staged = stage_file(target, plistlib.dumps(data))
+    except OSError as e:
+        log(f"autorecord install: cannot write the job file in {target.parent} ({e.strerror or e}). "
+            "Nothing was stopped.")
+        return 1
+    stopped = [label]
+    try:
+        if a.app and legacy:
+            stop_running(LABEL)  # the older app job and its launcher
+            stopped.insert(0, LABEL)
+        elif legacy:
+            log(f"replacing the older app-mode agent under {LABEL}; re-run `install --app ...` to keep both")
+        stop_running(label)
+        try:
+            os.replace(staged, target)
+        except OSError as e:
+            log(f"autorecord install: cannot put the new job file in place ({e.strerror or e})")
+            for old in stopped:
+                if not plist_path(old).is_file():
+                    continue
+                again = launchctl("bootstrap", domain(), str(plist_path(old)))
+                if again.returncode == 0:
+                    log(f"autorecord install: started the old job {old} again")
+                else:
+                    log(f"autorecord install: could not start the old job {old} again "
+                        f"({again.stderr.strip() or again.returncode}); run: "
+                        f"launchctl bootstrap {domain()} {plist_path(old)}")
+            return 1
+    finally:
+        staged.unlink(missing_ok=True)
     if a.app and legacy:
-        stop_running(LABEL)  # the older app job and its launcher
-        plist_path(LABEL).unlink(missing_ok=True)
-        log(f"moved the older app-mode agent from {LABEL} to {APP_LABEL}")
-    elif legacy:
-        log(f"replacing the older app-mode agent under {LABEL}; re-run `install --app ...` to keep both")
-    stop_running(label)
-    LAUNCH_AGENTS.mkdir(parents=True, exist_ok=True)
-    with open(plist_path(label), "wb") as fh:
-        plistlib.dump(data, fh)
+        try:
+            plist_path(LABEL).unlink(missing_ok=True)
+            log(f"moved the older app-mode agent from {LABEL} to {APP_LABEL}")
+        except OSError as e:  # the new job must still start
+            log(f"autorecord install: could not remove {plist_path(LABEL)} ({e.strerror or e}); "
+                "delete it, or both jobs start at the next login")
     boot = launchctl("bootstrap", domain(), str(plist_path(label)))
     if boot.returncode != 0:
         log(f"autorecord install: launchctl bootstrap failed ({boot.stderr.strip() or boot.returncode})")

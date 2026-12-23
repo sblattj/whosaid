@@ -106,6 +106,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from xml.parsers.expat import ExpatError
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from workspace import AUDIO_EXTS  # noqa: E402  (read-only import)
@@ -257,10 +258,11 @@ def find_whosaid(arg: str | None) -> str:
 
 def parse_env_pairs(pairs: list[str] | None) -> dict[str, str]:
     out: dict[str, str] = {}
-    for pair in pairs or []:
+    for n, pair in enumerate(pairs or [], 1):
         key, sep, value = pair.partition("=")
         if not sep or not key.strip():
-            raise SystemExit(f"whosaid: --env expects KEY=VALUE (got {pair!r})")
+            raise SystemExit(f"whosaid: --env expects KEY=VALUE (--env number {n} has no name or no '='; "
+                             "not shown, it may hold a secret)")
         out[key.strip()] = value
     return out
 
@@ -650,7 +652,7 @@ def read_plist(label: str) -> dict | None:
         with open(plist_path(label), "rb") as fh:
             data = plistlib.load(fh)
         return data if isinstance(data, dict) else None
-    except (OSError, plistlib.InvalidFileException, ValueError):
+    except (OSError, plistlib.InvalidFileException, ValueError, ExpatError):  # ExpatError: cut short
         return None
 
 
@@ -680,7 +682,7 @@ def installed_agent_workspaces(agents_dir: Path | None = None) -> list[tuple[str
         try:
             with open(plist, "rb") as fh:
                 data = plistlib.load(fh)
-        except (OSError, plistlib.InvalidFileException, ValueError):
+        except (OSError, plistlib.InvalidFileException, ValueError, ExpatError):
             continue
         ws = plist_workspace(data if isinstance(data, dict) else None)
         if ws is None:
@@ -709,7 +711,11 @@ def watcher_source(data: dict | None, ws: Path | None) -> tuple[Path | None, Pat
 
 
 def launchctl(*args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(["launchctl", *args], capture_output=True, text=True)
+    r = subprocess.run(["launchctl", *args], capture_output=True)
+    # `print` shows the job's environment, which need not be UTF-8. Decoded here because
+    # text=True would also turn a \r inside a value into a new line.
+    return subprocess.CompletedProcess(r.args, r.returncode, r.stdout.decode("utf-8", "replace"),
+                                       r.stderr.decode("utf-8", "replace"))
 
 
 def domain() -> str:
@@ -1104,7 +1110,7 @@ def launchctl_status(label: str) -> tuple[bool, int | None, int | None, str]:
         return False, None, None, ""
     pid = last = None
     state = ""
-    for line in out.stdout.splitlines():
+    for line in out.stdout.split("\n"):  # not splitlines: U+2028 in a value is no new line
         s = line.strip()
         if m := re.match(r"pid = (\d+)", s):
             pid = int(m.group(1))
