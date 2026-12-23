@@ -6,6 +6,8 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.80.1] - 2026-12-23
+
 ### Fixed
 - `whosaid autorecord install` checks the new job file before it stops the running recorder. A setting that can't be written to it (a control character, or bytes that are not UTF-8) is refused by name, without its value, and a full disk or a folder that can't be written no longer leaves the recorder off or its job file half written. If the new file can't be put in place, the old recorder is started again. A job file cut short by an earlier failure is replaced instead of crashing the install, a mistyped `--env` is no longer echoed back, and `whosaid backup` skips such a file instead of failing. (#324)
 - The voice memo watcher's status (`whosaid watch status`, the app's menu bar) no longer fails or shows wrong values when its job environment holds bytes that are not UTF-8, or a character such as U+2028. (#324)
