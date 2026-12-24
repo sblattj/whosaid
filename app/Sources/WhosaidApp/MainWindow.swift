@@ -73,6 +73,9 @@ struct DetailView: View {
       }
     }
     .navigationTitle(item.title)
+    .toolbar {
+      if item == .meetings { ImportAudioButton() }
+    }
   }
 
   @ViewBuilder var workspaceContent: some View {

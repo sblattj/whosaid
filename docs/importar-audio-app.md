@@ -1,0 +1,9 @@
+# Importar audio desde la aplicación
+
+Fecha: 2026-12-15.
+
+En Meetings, **Import audio** permite seleccionar un audio existente para el espacio de trabajo activo. `LibraryViews.swift` consulta `whosaid watch status --into <workspace> --json` y exige un vigilante instalado y cargado con una fuente legible. `AudioImport.swift` copia el archivo a esa fuente mediante un temporal oculto y lo publica tras completar la copia; evita sobrescribir una grabación con el mismo nombre. La app informa de la cola, no de una transcripción terminada. El vigilante existente decide cuándo procesarla, con su configuración de idioma y deduplicación. Los clips necesitan conservar la copia.
+
+Se usa el vigilante existente para que el proceso sobreviva al cierre de la interfaz y respete la configuración; lanzar una transcripción como proceso hijo de la ventana obligaría a gestionar su ciclo de vida por separado. Se rechazan archivos no compatibles y la biblioteca de Notas de Voz como destino, ya que no es una carpeta de importación ordinaria. Si no está configurado el vigilante, hay que configurarlo antes de importar. Una grabación ya procesada puede omitirse por deduplicación; no hay una indicación de progreso individual. El reconocimiento de voces puede requerir corrección manual.
+
+Pruebas: `swift test --package-path app` ejecuta, entre otras, las pruebas de copia, colisión y rechazo en `app/Tests/WhosaidKitTests/AudioImportTests.swift`. Para compilar la app: `./whosaid app build`. Con un espacio de trabajo y vigilante de pruebas configurados, abrir la aplicación, elegir Meetings > Import audio y seleccionar un archivo; verificar que se conserva el original, aparece una copia completa en la fuente y, al terminar el vigilante, aparece la reunión. Probar también el aviso con el vigilante detenido y con un nombre de archivo que ya exista.

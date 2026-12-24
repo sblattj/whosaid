@@ -1,3 +1,8 @@
+## 2026-12-15 — Importación de audio en la aplicación
+
+- Añadido **Import audio** en Meetings para copiar grabaciones a la carpeta del vigilante y transcribirlas en segundo plano, sin sobrescribir archivos.
+- Valida el vigilante, el tipo de audio y los errores; se añadieron pruebas de importación. Ver `docs/importar-audio-app.md`.
+
 # Changelog
 
 All notable changes to whosaid are documented here. This project adheres to
