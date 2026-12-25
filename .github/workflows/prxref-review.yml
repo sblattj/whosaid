@@ -3,7 +3,7 @@ name: prxref review
 # Runs on pull_request (not pull_request_target): since 2026-11-09 every
 # pull_request_target run in this repo ended in startup_failure, even for a
 # one-line PR. Same-repo PRs get the secrets and the pull-requests: write
-# token; a fork PR gets neither and prxref exits 0 without a review. This
+# token; a fork PR gets neither, so it may go unreviewed and stays green. This
 # workflow never checks out or executes the pull request's code: prxref
 # fetches the diff over the GitHub API from the PR URL alone, from PyPI.
 # It runs on a self-hosted runner on the owner's Mac (label prxref-codex),
@@ -22,13 +22,16 @@ jobs:
     name: prxref review
     if: github.event.pull_request.user.login == 'sblattj'
     runs-on: [self-hosted, prxref-codex]
-    timeout-minutes: 45
-    # prxref is non-blocking by design (exits 0 on all network/LLM/forge errors),
-    # but continue-on-error provides belt-and-braces protection for CI continuity.
-    continue-on-error: true
+    # Above the sum of the step limits: the last step has to outlive them to
+    # turn the check red and say why.
+    timeout-minutes: 55
 
     steps:
       - name: Install uv
+        id: uv
+        timeout-minutes: 5
+        # A fork's check never goes red; the last step still sees the failure.
+        continue-on-error: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
         uses: astral-sh/setup-uv@v5
         env:
           # The self-hosted runner keeps the last run's .venv, and uv venv
@@ -38,6 +41,9 @@ jobs:
           python-version: "3.12"
 
       - name: Run prxref review
+        id: review
+        timeout-minutes: 45
+        continue-on-error: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
         env:
           PRXREF_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # Codex 6.2 Sol through the Codex CLI on the runner's ChatGPT login.
@@ -56,4 +62,76 @@ jobs:
           # Repository context (prxref 0.16+): off, diff or repo. Off unless the
           # repository variable opts in; see prxref's README, Repository Context.
           PRXREF_REPO_CONTEXT: ${{ vars.PRXREF_REPO_CONTEXT || 'off' }}
-        run: uvx prxref@latest review --pr-url "${{ github.event.pull_request.html_url }}" -v
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        # prxref exits 0 even when it could not review, so this step only keeps
+        # a copy of its output and exit code; the next step reads them. The log
+        # is unchanged: stdout goes to "out", stderr to "err", both still print.
+        run: |
+          d="$RUNNER_TEMP/prxref-review"
+          mkdir -p "$d"
+          rm -f "$d/out" "$d/err" "$d/exit"
+          set -o pipefail
+          code=0
+          { uvx prxref@latest review --pr-url "$PR_URL" -v 2>&1 >&3 | tee "$d/err" >&2; } 3>&1 | tee "$d/out" || code=$?
+          echo "$code" > "$d/exit"
+
+      # Red only when the review did not run to the end, never because of what
+      # it found. The reasons are fixed wording plus numbers, so no model output,
+      # address or key can reach the annotation.
+      - name: Check that the review ran
+        if: ${{ !cancelled() }}
+        env:
+          UV_OUTCOME: ${{ steps.uv.outcome }}
+          REVIEW_OUTCOME: ${{ steps.review.outcome }}
+          REVIEW_MINUTES: "45"
+          FROM_FORK: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
+        run: |
+          d="$RUNNER_TEMP/prxref-review"
+          code="" verdict="" coverage="" why="" http=""
+          if [ "$UV_OUTCOME" != success ]; then
+            why="uv could not be installed"
+          elif [ "$REVIEW_OUTCOME" != success ] || [ ! -s "$d/exit" ]; then
+            why="it was stopped before it finished (the limit is $REVIEW_MINUTES minutes)"
+          else
+            code=$(cat "$d/exit")
+            # The first "verdict:" line is prxref's own; "coverage:" follows it
+            # directly, and only when part of the review failed.
+            verdict=$(awk '/^verdict: / { print $2; exit }' "$d/out")
+            coverage=$(awk 'seen { if ($1 == "coverage:") print $2; exit } /^verdict: / { seen = 1 }' "$d/out")
+            if [ "$code" = 2 ] && grep -q '^configuration error:' "$d/err"; then
+              why="prxref's settings are missing or wrong"
+            elif [ "$code" != 0 ]; then
+              why="prxref could not be installed or crashed (exit code $code)"
+            elif [ -z "$verdict" ]; then
+              why="prxref stopped without a result"
+              if grep -q '^unrecognized PR URL' "$d/err"; then
+                why="prxref did not recognize the pull request's address"
+              fi
+            elif [ "$verdict" = Error ]; then
+              if grep -q 'ERROR Total LLM failure' "$d/err"; then
+                why="the model gave no usable answer"
+                http=$(sed -n 's/.*ERROR Total LLM failure.*HTTP \([0-9][0-9][0-9]\).*/\1/p' "$d/err" | tail -n 1)
+                if [ -n "$http" ]; then why="$why (HTTP $http)"; fi
+              elif grep -Eq 'ERROR get_(pr|diff) failed' "$d/err"; then
+                why="the pull request could not be read from GitHub"
+              else
+                why="prxref reported an error"
+              fi
+            elif [ -n "$coverage" ] || [ "$verdict" = Incomplete ]; then
+              why="only part of the pull request was reviewed"
+              case "$coverage" in
+                *[!0-9/]*|"") ;;
+                *) why="$why ($coverage parts)" ;;
+              esac
+            elif [ "$verdict" != Approved ] && [ "$verdict" != Request-Changes ]; then
+              why="prxref gave a result this check does not know"
+            fi
+          fi
+          if [ -z "$why" ]; then
+            echo "The review ran to the end."
+          elif [ "$FROM_FORK" = true ]; then
+            echo "::notice title=Not reviewed::Pull requests from a fork get no key or write access, so there was no complete review: $why."
+          else
+            echo "::error title=The review did not run to the end::$why. The log of this job has the details."
+            exit 1
+          fi
