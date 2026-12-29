@@ -164,13 +164,18 @@ class TranscribeMlxTest(unittest.TestCase):
         mod = types.ModuleType("mlx_whisper")
         mod.transcribe = fake_transcribe
         mod.writers = writers
+        reuse = types.ModuleType("encoder_reuse")  # needs the real package; test/encoder_reuse_test.py
+        reuse.install = lambda: self.reuse_installs.append(1)
+        self.reuse_installs = []
         with tempfile.TemporaryDirectory() as td:
             audio = Path(td) / "a.wav"
             audio.write_bytes(b"x")
             argv = ["transcribe_mlx.py", str(audio), "--outdir", td, *extra]
-            with mock.patch.dict(sys.modules, {"mlx_whisper": mod, "mlx_whisper.writers": writers}), \
+            with mock.patch.dict(sys.modules, {"mlx_whisper": mod, "mlx_whisper.writers": writers,
+                                                    "encoder_reuse": reuse}), \
                     mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(transcribe_mlx.main(), 0)
+        self.assertEqual(self.reuse_installs, [1], "transcribe must turn the encoder reuse on")
         return calls[0]
 
     def test_initial_prompt_passed(self):

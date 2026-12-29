@@ -13,6 +13,7 @@ has() { grep -qE -- "$1" "$2" && PASS=$((PASS+1)) || fail "$3"; }
 make_case() {
   CASE="$TMP/$1"; HOME="$CASE/home"; BIN="$HOME/.local/bin"; LOG="$CASE/calls"
   mkdir -p "$BIN" "$CASE/repo/lib"
+  cp "$ROOT/lib/mlx_env.sh" "$CASE/repo/lib/mlx_env.sh"
   cp "$ROOT/bootstrap.sh" "$CASE/repo/bootstrap.sh"; chmod +x "$CASE/repo/bootstrap.sh"
   cat > "$CASE/repo/whosaid" <<'EOF'
 #!/bin/bash

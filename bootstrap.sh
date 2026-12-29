@@ -177,7 +177,8 @@ fi
 # ---- 5. warm the uv environments ---------------------------------------------------
 step 5 "warming uv environments (ephemeral, no global Python install)"
 log "warming mlx-whisper environment (first run may take a minute)..."
-uv run --quiet --with mlx-whisper python -c "import mlx_whisper"
+source "$REPO_DIR/lib/mlx_env.sh"  # MLX_ENV
+uv run --quiet "${MLX_ENV[@]}" python -c "import mlx_whisper"
 log "✓ mlx-whisper environment ready"
 log "warming sherpa-onnx environment..."
 uv run --quiet --with "$SHERPA_SPEC" --with numpy python -c "import sherpa_onnx, numpy"
@@ -188,7 +189,7 @@ step 6 "downloading Whisper model ($MODEL)"
 if ls -d "$hf_home/hub/$model_slug"* >/dev/null 2>&1; then
   log "✓ already cached, skipping download"
 else
-  uv run --quiet --with mlx-whisper python -c "from huggingface_hub import snapshot_download; print(snapshot_download('$MODEL'))"
+  uv run --quiet "${MLX_ENV[@]}" python -c "from huggingface_hub import snapshot_download; print(snapshot_download('$MODEL'))"
   log "✓ Whisper model downloaded"
 fi
 

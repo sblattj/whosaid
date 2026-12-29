@@ -153,7 +153,7 @@ except ImportError:
     check(lv.load(logs.append) is None and "live names off" in logs[0], f"no sherpa-onnx: off, logged: {logs}")
 
 # the launcher brings sherpa-onnx (pinned) into the live run env
-check('--with "$SHERPA_SPEC" --with mlx-whisper' in (ROOT / "whosaid").read_text(),
+check('--with "$SHERPA_SPEC" "${MLX_ENV[@]}"' in (ROOT / "whosaid").read_text(),
       "whosaid live run: sherpa-onnx in its uv env")
 
 # ------------------------------------------------------------ short replies (#218)

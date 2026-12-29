@@ -115,7 +115,7 @@ def reexec_if_needed(argv: list[str], heavy: bool, whisper: bool) -> None:
     if not uv:
         sys.exit("live-eval: needs numpy and sherpa-onnx (or uv to provide them)")
     cmd = [uv, "run", "--quiet"] + ([] if whisper else ["--offline"]) + \
-          ["--with", "numpy", "--with", SHERPA_SPEC] + (["--with", "mlx-whisper"] if whisper else []) + \
+          ["--with", "numpy", "--with", SHERPA_SPEC] + (["--with-requirements", str(ROOT / "lib" / "transcribe_mlx.py")] if whisper else []) + \
           ["python", str(Path(__file__).resolve())] + argv
     os.environ["WHOSAID_LIVE_EVAL_CHILD"] = "1"
     os.execv(uv, cmd)

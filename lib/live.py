@@ -590,6 +590,9 @@ def whisper_transcriber(model: str, words: bool = False):
     except ImportError as err:
         raise AsrUnavailable(f"live transcription needs mlx-whisper ({err}): pip install whosaid, or "
                              "run the whosaid launcher, which adds it with uv") from err
+    if words:
+        import encoder_reuse
+        encoder_reuse.install()
     path = resolve_model(model)
 
     def run(samples) -> list[dict]:

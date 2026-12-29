@@ -8,10 +8,10 @@ goes to <name>.timing.json. Nothing here knows about any particular meeting: the
 list and file paths come from the command line.
 
 Run each subcommand in its own ephemeral env, e.g.
-  uv run --with mlx-whisper python test/asr_bench/bench_asr.py whisper AUDIO -o DIR
+  uv run --with-requirements lib/transcribe_mlx.py python test/asr_bench/bench_asr.py whisper AUDIO -o DIR
   uv run --with parakeet-mlx python test/asr_bench/bench_asr.py parakeet AUDIO -o DIR
   python3 test/asr_bench/bench_asr.py score --arm A=DIR ... --terms terms.tsv --rttm R
-  uv run --with mlx-whisper --with parakeet-mlx python test/asr_bench/bench_asr.py live AUDIO
+  uv run --with-requirements lib/transcribe_mlx.py --with parakeet-mlx python test/asr_bench/bench_asr.py live AUDIO
 
 Subcommands
   whisper   mlx-whisper with the exact batch settings of lib/transcribe_mlx.py.
@@ -51,9 +51,11 @@ def _duration(audio: str) -> float:
 def cmd_whisper(a) -> int:
     sys.path.insert(0, str(REPO / "lib"))
     from transcribe_mlx import vocabulary_prompt  # same prompt shape as production
+    import encoder_reuse
     import mlx_whisper
     import mlx.core as mx
 
+    encoder_reuse.install()  # as production does
     t0 = time.perf_counter()
     from mlx_whisper.transcribe import ModelHolder
     ModelHolder.get_model(a.model, mx.float16)  # warm the holder transcribe() uses
@@ -269,6 +271,9 @@ def cmd_live(a) -> int:
     for eng in a.engines.split(","):
         if eng.startswith("whisper:"):
             import mlx_whisper
+            if a.words:
+                import encoder_reuse
+                encoder_reuse.install()  # as lib/live.py does
             model = eng.split(":", 1)[1]
 
             def run(x, words=a.words):
