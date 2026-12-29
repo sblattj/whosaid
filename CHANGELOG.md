@@ -6,6 +6,10 @@ All notable changes to whosaid are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Changed
+- The speech-to-text environment no longer installs `torch`, about 500 MB that `mlx-whisper` asks for and whosaid never used. Its packages now come from the header of `lib/transcribe_mlx.py`, with `mlx-whisper` pinned to 0.4.3. This needs uv 0.9 or newer; an older uv still works, installs torch as before and says so. The PyPI package on a Mac still brings torch until `mlx-whisper` drops it. A torch that is already in uv's cache stays there until you run `uv cache clean torch`.
+- Word times reuse the audio encoder's output from the text pass instead of running the encoder a second time on the same 30 seconds. The transcript is the same. With an `mlx-whisper` other than the checked one, whosaid warns and runs it the old way.
+
 ## [1.80.1] - 2026-12-23
 
 ### Fixed

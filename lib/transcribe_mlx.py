@@ -1,7 +1,16 @@
 #!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["mlx-whisper==0.4.3"]
+#
+# [tool.uv]
+# # Leaves torch out: only mlx-whisper's model converter imports it, and nothing here runs that.
+# override-dependencies = ["torch ; sys_platform == 'never'"]
+# ///
 """Robust MLX-Whisper transcription on Apple Silicon (GPU via Metal).
 
-Invoked by the `whosaid` CLI through `uv run --with mlx-whisper`. We call the
+Invoked by the `whosaid` CLI through `uv run --with-requirements` on this very file
+(the header above is the environment, for `whosaid live` too; lib/mlx_env.sh). We call the
 library directly rather than its CLI for one reason: the bare `mlx_whisper`
 CLI defaults `--temperature` to a single 0, which DISABLES the temperature
 fallback. Whisper's anti-hallucination design relies on that fallback
@@ -17,6 +26,8 @@ So here we keep the library default temperature tuple AND add:
                                        condition_on_previous_text=False only the first
                                        ~30 s window sees it, lib/vocabulary.py fixes the rest
   - word_timestamps=True             : required for the hallucination threshold
+
+Word times reuse the encoder output of the text pass (lib/encoder_reuse.py).
 
 Everything runs locally on the GPU; no audio or text leaves the machine.
 """
@@ -59,6 +70,9 @@ def main() -> int:
         return 2
     import mlx_whisper
     from mlx_whisper.writers import get_writer
+
+    import encoder_reuse
+    encoder_reuse.install()
 
     result = mlx_whisper.transcribe(
         a.audio,

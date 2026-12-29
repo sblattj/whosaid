@@ -122,6 +122,9 @@ pure-Python subcommands `decisions`, `topics` and `drafts`; `whosaid --version` 
 package version. Any other subcommand exits 2 and points here, so
 `uvx --from whosaid==X whosaid ...` runs version X or fails, never another install on `PATH`
 (#256). Transcribing, recording and the rest need the `git clone` + `./bootstrap.sh` install.
+The git install leaves out `torch` (about 500 MB), which `mlx-whisper` asks for but whosaid never
+uses. On a Mac the PyPI package still installs it: a package can't drop a dependency of its
+dependency.
 
 **On Linux** (x86_64 or aarch64, WSL 2 Ubuntu included) the PyPI package installs without the
 MLX stack: `mlx-whisper` and the `parakeet` extra carry a `sys_platform == 'darwin'` marker, since
@@ -2782,6 +2785,8 @@ group (numpy, `mcp[cli]`, websockets), `bun:test` files run under `bun test`, th
 Each suite can also be run directly; the runner depends on what it imports:
 
 - `*.sh` suites: `./test/<name>.sh`.
+- `encoder_reuse_test.py` checks the encoder count with stand-ins; its checks against the real
+  package also need `--with-requirements lib/transcribe_mlx.py`, and are skipped without it.
 - Stdlib-only Python suites (`graph_test.py`, `teams_chat_test.py`, ...):
   `python3 test/<name>.py`.
 - numpy suites (`anchor`, `count_eval`, `diarize_absorb`, `diarize_recovery`, `estimate_k`,

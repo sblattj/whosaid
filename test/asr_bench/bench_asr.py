@@ -8,10 +8,10 @@ goes to <name>.timing.json. Nothing here knows about any particular meeting: the
 list and file paths come from the command line.
 
 Run each subcommand in its own ephemeral env, e.g.
-  uv run --with mlx-whisper python test/asr_bench/bench_asr.py whisper AUDIO -o DIR
+  uv run --with-requirements lib/transcribe_mlx.py python test/asr_bench/bench_asr.py whisper AUDIO -o DIR
   uv run --with parakeet-mlx python test/asr_bench/bench_asr.py parakeet AUDIO -o DIR
   python3 test/asr_bench/bench_asr.py score --arm A=DIR ... --terms terms.tsv --rttm R
-  uv run --with mlx-whisper --with parakeet-mlx python test/asr_bench/bench_asr.py live AUDIO
+  uv run --with-requirements lib/transcribe_mlx.py --with parakeet-mlx python test/asr_bench/bench_asr.py live AUDIO
 
 Subcommands
   whisper   mlx-whisper with the exact batch settings of lib/transcribe_mlx.py.

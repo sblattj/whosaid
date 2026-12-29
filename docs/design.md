@@ -72,11 +72,13 @@ wrote. See [Workspace search and hands-free ingest](#workspace-search-and-hands-
 
 The pipeline, per file:
 
-1. **Transcribe** — `uv run --with mlx-whisper` invokes `lib/transcribe_mlx.py` (never the bare
+1. **Transcribe**: `uv run --with-requirements lib/transcribe_mlx.py` (its header lists mlx-whisper
+   and leaves out torch, which only mlx-whisper's model converter uses) invokes that file (never the bare
    `mlx_whisper` CLI: the CLI's single-temperature default disables Whisper's temperature-fallback
    ladder and lets long recordings collapse into one repeated token). The helper keeps the fallback
    tuple, sets `condition_on_previous_text=False`, and uses `hallucination_silence_threshold` so
-   dead air doesn't spawn repeated-token filler. Writes `.txt/.srt/.vtt/.tsv/.json` per `--format`.
+   dead air doesn't spawn repeated-token filler. Word times reuse the encoder output of the text pass
+   (`lib/encoder_reuse.py`), so a window goes through the encoder once, not twice. Writes `.txt/.srt/.vtt/.tsv/.json` per `--format`.
 2. **Diarize** — `uv run --with sherpa-onnx==1.13.8 --with numpy` invokes `lib/diarize_sherpa.py`:
    pyannote segmentation-3.0 finds speech turns, a NeMo TitaNet-small embedding (the default —
    configurable via `DIARIZE_EMB_NAME`, with 3D-Speaker ERes2Net (English) or a zh-cn model as

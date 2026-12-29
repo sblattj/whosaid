@@ -270,10 +270,13 @@ with tempfile.TemporaryDirectory() as d:
         return r.stdout.splitlines()
 
     out = launched("--once")
-    check("mlx-whisper" in out and not any(x.startswith("parakeet-mlx") for x in out),
+    mlx = ["--with-requirements", str(ROOT / "lib" / "transcribe_mlx.py")]
+    check(mlx[1] in out and out[out.index(mlx[1]) - 1] == mlx[0] and "mlx-whisper" not in out,
+          "mlx-whisper comes from the script header only: a plain --with brings torch back")
+    check(not any(x.startswith("parakeet-mlx") for x in out),
           "whisper run: no parakeet-mlx in the env")
     out = launched("run", "--asr", "parakeet")
-    check("parakeet-mlx==0.7.0" in out and "mlx-whisper" in out and out[-3:] == ["run", "--asr", "parakeet"],
+    check("parakeet-mlx==0.7.0" in out and mlx[1] in out and out[-3:] == ["run", "--asr", "parakeet"],
           "--asr parakeet adds parakeet-mlx and passes the args through")
     check("parakeet-mlx==0.7.0" in launched("--asr=parakeet"), "--asr=parakeet adds parakeet-mlx")
     check("parakeet-mlx==0.7.0" in launched(WHOSAID_LIVE_ASR="parakeet"), "WHOSAID_LIVE_ASR adds parakeet-mlx")
