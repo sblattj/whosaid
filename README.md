@@ -123,7 +123,8 @@ package version. Any other subcommand exits 2 and points here, so
 `uvx --from whosaid==X whosaid ...` runs version X or fails, never another install on `PATH`
 (#256). Transcribing, recording and the rest need the `git clone` + `./bootstrap.sh` install.
 The git install leaves out `torch` (about 500 MB), which `mlx-whisper` asks for but whosaid never
-uses. On a Mac the PyPI package still installs it: a package can't drop a dependency of its
+uses. With uv older than 0.9, or a comma in the checkout's path, it still installs it and says so.
+On a Mac the PyPI package still installs it: a package can't drop a dependency of its
 dependency.
 
 **On Linux** (x86_64 or aarch64, WSL 2 Ubuntu included) the PyPI package installs without the

@@ -51,9 +51,11 @@ def _duration(audio: str) -> float:
 def cmd_whisper(a) -> int:
     sys.path.insert(0, str(REPO / "lib"))
     from transcribe_mlx import vocabulary_prompt  # same prompt shape as production
+    import encoder_reuse
     import mlx_whisper
     import mlx.core as mx
 
+    encoder_reuse.install()  # as production does
     t0 = time.perf_counter()
     from mlx_whisper.transcribe import ModelHolder
     ModelHolder.get_model(a.model, mx.float16)  # warm the holder transcribe() uses
@@ -269,6 +271,9 @@ def cmd_live(a) -> int:
     for eng in a.engines.split(","):
         if eng.startswith("whisper:"):
             import mlx_whisper
+            if a.words:
+                import encoder_reuse
+                encoder_reuse.install()  # as lib/live.py does
             model = eng.split(":", 1)[1]
 
             def run(x, words=a.words):

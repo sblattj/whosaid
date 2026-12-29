@@ -154,8 +154,9 @@ class RealPackage(unittest.TestCase):
         folder = Path(importlib.util.find_spec("mlx_whisper").origin).parent
         self.assertIn(encoder_reuse.fingerprint(folder), encoder_reuse.CHECKED)
 
-    def test_no_torch_here(self):
-        self.assertIsNone(importlib.util.find_spec("torch"))
+    def test_runs_without_loading_torch(self):  # true with torch installed too (PyPI on a Mac)
+        code = "import sys, mlx_whisper, mlx_whisper.timing; sys.exit('torch' in sys.modules)"
+        self.assertEqual(subprocess.run([sys.executable, "-c", code]).returncode, 0)
 
 
 class Environment(unittest.TestCase):
@@ -169,6 +170,7 @@ class Environment(unittest.TestCase):
             text = (ROOT / f).read_text()
             self.assertNotRegex(text, r"--with[ =][\"']?mlx-whisper", f"{f}: a plain --with brings torch back")
             self.assertIn('"${MLX_ENV[@]}"', text)
+        self.assertIn("\nMLX_ENV=()", (ROOT / "whosaid").read_text(), "a caller's MLX_ENV must not reach uv")
 
     def flags(self, version, repo="/r"):
         with tempfile.TemporaryDirectory() as d:
