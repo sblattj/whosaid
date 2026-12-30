@@ -1116,13 +1116,13 @@ def _app_ids(sidecar: Path) -> dict[tuple, set[str]]:
     """(second, text) -> the ids the chat app gave the messages there, from a chat's saved segments."""
     out: dict[tuple, set[str]] = {}
     try:
-        segments = json.loads(sidecar.read_text()).get("segments") or []
-    except (OSError, ValueError, AttributeError):
-        return out
-    for seg in segments:
-        own = app_message_id(seg) if isinstance(seg, dict) else None
-        if own and isinstance(seg.get("start"), (int, float)):
-            out.setdefault((int(seg["start"]), " ".join(str(seg.get("text", "")).split())), set()).add(own)
+        for seg in json.loads(sidecar.read_text()).get("segments") or []:
+            own = app_message_id(seg) if isinstance(seg, dict) else None
+            start = seg.get("start") if own else None
+            if isinstance(start, (int, float)) and math.isfinite(start):
+                out.setdefault((int(start), " ".join(str(seg.get("text", "")).split())), set()).add(own)
+    except (OSError, ValueError, AttributeError, TypeError, OverflowError, RecursionError):
+        pass    # a damaged file: what was read before the damage still counts
     return out
 
 

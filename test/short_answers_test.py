@@ -393,6 +393,21 @@ class Statements(unittest.TestCase):
             self.index(ws)
             self.assertEqual(len(self.find(ws, "harbour crane")["hits"]), hits, ids)
 
+    def test_a_damaged_chat_file_never_fails_a_search(self):
+        said = [(5, "Bob", "please move the harbour crane before noon")]
+        ws = self.build(*[(f, said, "teams-chat", "teams") for f in ("2026-02-01-0900", "2026-02-01-1000")])
+        good = '{"start": 5, "mid": "%s", "text": "please move the harbour crane before noon"}'
+        side = [ws / f / "teams.diarization.json" for f in ("2026-02-01-0900", "2026-02-01-1000")]
+        side[0].write_text('{"segments": [' + good % "a" + "]}")
+        for start in ("NaN", "Infinity", "1e999"):
+            side[1].write_text('{"segments": [{"start": %s, "mid": "x", "text": "t"}, %s]}' % (start, good % "b"))
+            self.assertEqual(len(self.find(ws, "harbour crane")["hits"]), 2, start)
+        for text in ('{"segments": 5}', '{"segments": true}', "[" * 200000, "[]", "null", "", "{"):
+            side[1].write_text(text)
+            self.assertEqual(self.find(ws, "harbour crane")["hits"][0]["also_in"], ["2026-02-01-1000"], text[:20])
+        side[1].unlink()
+        self.assertEqual(len(self.find(ws, "harbour crane", full=True)["hits"]), 2)
+
     def test_kind_comes_before_undated(self):
         said = [(5, "Bob", "please move the harbour crane before noon")]
         ws = self.build(("2026-02-01-0900", said, "teams-chat", "teams"), ("dock", said, "teams-chat", "teams"),
