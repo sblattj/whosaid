@@ -1161,6 +1161,7 @@ export stays the backfill path.
 ```sh
 whosaid teams live                         # newest messages from every chat, last 2 hours
 whosaid teams live --chat "release" --since 3d --limit 20
+whosaid teams live --since 1w --text "crane order" --from bob   # every message looked at, then the newest 50
 whosaid teams chats --since 7d             # conversations, newest first, with the last message
 whosaid teams find --members-file m.json --json   # chats you share with these people, with their members
 whosaid teams channel-newest --channel 19:...@thread.tacv2 --json   # newest message id and time of one channel
@@ -1169,6 +1170,11 @@ whosaid teams sync ~/meetings --dry-run    # what would land in the workspace
 whosaid teams sync ~/meetings              # write cache messages the workspace lacks
 whosaid teams cache-status                 # where the cache is, when Teams last wrote it, whether it holds chats
 ```
+
+`--text` keeps messages that hold all of its words and `--from` those by one person (`me` is you). Both look at every
+message in the time window before `--limit` (default 50, `0` for all) picks the newest. When messages are left out, a
+line such as `SHOWN 50 of 81 messages; 31 OLDER LEFT OUT` stands above and below them (with `--json` it goes to stderr,
+and `total` beside `count` says the same).
 
 `--json` on each gives machine output (`teams live` messages carry `account`, the signed-in account
 they were read for, as `teams:<tenant>/<user>`; left out when the store doesn't say); `--since` takes `90m`, `2h`, `3d`, `1w` or an ISO time.
@@ -2140,7 +2146,7 @@ claude mcp add --scope user whosaid -e WHOSAID_TOOL_PROFILE=full -- whosaid mcp
 | `whosaid_draft_sweep` | Outbox hygiene: orphaned drafts (owner session gone), fact-stale ones (a claim presumes a PR or ticket is pending when it merged or closed; PRs via your `gh`, `offline=true` skips it), drafts open past `open_ttl_days`, and rival drafts to one person with why they weren't joined and the `whosaid_draft_merge` call. Read-only. |
 | `whosaid_live_explain_add`, `whosaid_live_explain_correct`, `whosaid_live_explain_recap` | Write a section, a correction or the final recap of the [live explainer page](#a-live-explainer-page-whosaid-live-explain) for the newest live call (or `session`). Local files only; not read-only. |
 | `whosaid_live_export_items` | An ended call's explainer as rows (asks, questions, suggestions, decisions, next steps) with stable ids, owner, the verbatim transcript line and every source; `since` for every ended call after a stem; `format="csv"`. See [`export-items`](#a-live-explainer-page-whosaid-live-explain). Read-only. |
-| `whosaid_teams_live` | The newest Teams chat messages (or chats, `action="chats"`) read from the Teams desktop app's local cache: offline, nothing to rate-limit, only what the app has synced. Read-only. See [`whosaid teams live`](#whosaid-teams-live-teams-chats-live-from-the-desktop-apps-cache). |
+| `whosaid_teams_live` | The newest Teams chat messages (or chats, `action="chats"`) read from the Teams desktop app's local cache: offline, nothing to rate-limit, only what the app has synced. `text`, `person` and `chat` look at every message in the window; a `cut_off` line leads the answer when some are missing. Read-only. See [`whosaid teams live`](#whosaid-teams-live-teams-chats-live-from-the-desktop-apps-cache). |
 | `whosaid_teams_calendar` | Your Teams meetings in a window (default today plus 7 days) read from the same local cache: subject, times (UTC and local), organizer, attendees, response, join URL, and with a workspace the recordings made during each. Says which weeks the cache covers. Read-only. See [`whosaid teams calendar`](#whosaid-teams-calendar-your-teams-calendar-from-the-same-cache). |
 
 `enroll` and mic/app `record` stay CLI-only. They need an interactive terminal and
@@ -2157,9 +2163,26 @@ error lists them as `candidates`); successful responses carry `workspace_source`
 `WHOSAID_WORKSPACE`, or `watch agent <label>`). There is no current-directory fallback. None of them rebuilds the index: `whosaid
 index` (or the watcher) owns writes, and the tools read the index, corpora, and optional tracking ledger.
 
+Search, the worklist and the chat reader answer short, so an agent spends few tokens on them:
+
+- **Short is the default.** A search hit is its words, who, when, where and a score from 0 to 1 (`weak: true` under
+  0.5). Empty fields are left out and a long turn is cut to the part that matches. `full=true` gives every field.
+- **One size limit for the whole answer:** `max_tokens` (characters / 4; `0` means 2000 when short, no limit when full).
+  It cuts at a whole hit, never inside one.
+- **Nothing is dropped in silence.** `left_out` (`cut_off` for chats) counts what is missing and names the `offset` or
+  the switch that shows it.
+- **Narrow a search** with `speaker`, `meeting`, `since` / `until` (`YYYY-MM-DD`), `kind` (`chat` or `call`).
+  `newest=true` favors recent meetings. `context=N` adds N turns around each hit. `query` also takes a list of up to 10
+  searches, answered together with no line twice (`q` says which search found a hit).
+- When no line has all the words of an `exact` search, the lines with the most of them come back and `note` says so.
+  Quotes, `OR`, `NOT`, `prefix*` and column filters are never loosened.
+- Lines the meeting software posts in a chat by itself ("Recording has started") are counted, and shown with `posts=true`.
+
+`whosaid search` in the terminal, and its `--json`, are unchanged.
+
 | Tool | What it does |
 |---|---|
-| `whosaid_search` | Turn-level hits (meeting folder, timestamp, speaker, snippet) for a query in `exact`, `meaning`, or `hybrid` mode, with speaker/meeting filters. |
+| `whosaid_search` | Turn-level hits (meeting folder, timestamp, speaker, text, score) for one or several queries in `exact`, `meaning`, or `hybrid` mode, narrowed by speaker, meeting, dates and kind. |
 | `whosaid_context` | The verbatim turns around one hit, so an agent reads a minute instead of a transcript. |
 | `whosaid_decisions` | One meeting's decisions (or, with no `meeting`, the call being recorded), each with every supporting turn across all visits of its topic, a status, and the topic's "split across visits" / refined / reversed flags. Local engine only. |
 | `whosaid_items` | Filter by owner, requester, status, type, kind, accepted ownership, or historical date. Numeric ID order, 50 per page by default, with counts, continuation offset, and a snapshot token. Compact rows preserve status and evidence availability. |
@@ -2169,7 +2192,7 @@ index` (or the watcher) owns writes, and the tools read the index, corpora, and 
 | `whosaid_prs` | Pull-request numbers mentioned in speech or in the notes. |
 | `whosaid_speakers` | Talk share per speaker across the workspace. |
 | `whosaid_workspace_status` | Whether the index exists, how many turns it holds, and whether Ollama is reachable. |
-| `whosaid_worklist` | Ranked and reconciled commitments, filterable by tier, kind, status, acceptance and historical date. Pages default to 50. Timeouts include elapsed time and phase; current caches report generation time and freshness. `use_cache=true` reads the cache directly. Historical queries require live reconciliation. |
+| `whosaid_worklist` | Ranked and reconciled commitments, filterable by tier, kind, status, acceptance and historical date. Short by default: 10 rows, real work before small promises ("I'll let you know"), open items nobody has mentioned for `[tracking] stale_after_days` left out and counted (`old=true` shows them), `since` for items last seen from a day on. `full=true` or `compact=true` gives pages of 50 with nothing left out. No saved item is ever changed. Timeouts include elapsed time and phase; current caches report generation time and freshness. `use_cache=true` reads the cache directly. Historical queries require live reconciliation. |
 | `whosaid_priorities` | Current or historical priority assertions, optionally filtered to a configured leadership group, retaining evidence and conflicts. |
 | `whosaid_tracking_suggestions` | Bounded local search for later completion evidence. Returns review-required candidates and limitations; never changes status. |
 
@@ -2247,7 +2270,7 @@ the absolute path to the `whosaid` script for `command` if it is not on the clie
 | `WHOSAID_WORKSPACE` | Default meeting workspace for `index`, `search`, `context`, `graph`, `wiki`, `watch`, for the index-status line in `whosaid doctor`, and for the read-only workspace tools and resources of `whosaid mcp` (which, when it is unset, use the only installed watch agent's workspace). |
 | `WHOSAID_TOOL_PROFILE` | Which tools `whosaid mcp` lists, read once at startup: unset or `gateway` (default: `whosaid_search_tools`, `whosaid_call_tool` and five everyday tools), `full`, or a group list such as `gateway,drafts,live`. Unlisted tools stay callable by name. See [Tool listing](#tool-listing-whosaid_tool_profile). |
 | `WHOSAID_OWNER` | Whose action items a workspace tracks; overrides `[workspace] owner` in `whosaid.toml`. |
-| `WHOSAID_TODAY` | `YYYY-MM-DD` the worklist treats as today when deciding whether a relative deadline (`today`, `tomorrow`, `by Friday`, …) is overdue (default: the clock). |
+| `WHOSAID_TODAY` | `YYYY-MM-DD` the worklist treats as today when deciding whether a relative deadline (`today`, `tomorrow`, `by Friday`, …) is overdue, and the MCP item lists when they mark an item stale (default: the clock). |
 | `WHOSAID_OLLAMA` | Ollama base URL for embeddings and the built-in summarizer (default: `http://127.0.0.1:11434`). Localhost is the only supported destination. |
 | `WHOSAID_SUMMARIZER_MODEL` | Ollama model for `--engine ollama` (default: `qwen2.5:14b`); overrides `[summarizer] model`. |
 | `WHOSAID_CLAUDE_BIN` | The `claude` binary for `--engine claude` when `[summarizer] claude_bin` is unset (default: `claude` on `PATH`, else `~/.local/bin/claude`). |

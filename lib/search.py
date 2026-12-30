@@ -60,19 +60,21 @@ from __future__ import annotations
 import argparse
 import hashlib
 import heapq
+import itertools
 import json
 import math
 import operator
 import os
 import re
 import sqlite3
+import statistics
 import sys
 import time
 import urllib.error
 import urllib.request
 from array import array
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -518,10 +520,9 @@ def _top_indices(sims, n: int) -> list[int]:
     return heapq.nlargest(n, range(len(sims)), key=sims.__getitem__)
 
 
-def meaning_hits(conn: sqlite3.Connection, db: Path, cfg: dict, q: str, k: int,
-                 speaker: str | None = None, meeting: str | None = None) -> list[Hit]:
-    """Cosine top-k over the stored vectors. SearchError (callers fall back to exact) when
-    there are no vectors or Ollama cannot embed the query."""
+def cosines(conn: sqlite3.Connection, db: Path, cfg: dict, queries: list[str]) -> tuple[list[tuple], list]:
+    """(segments that have a vector, one list of cosines per query). SearchError (callers fall
+    back to exact) when there are no vectors or Ollama cannot embed the query."""
     model = str(cfg["search"].get("embed_model") or "nomic-embed-text")
     url = ollama_url(cfg)
     if not has_table(conn, "emb") or \
@@ -532,13 +533,18 @@ def meaning_hits(conn: sqlite3.Connection, db: Path, cfg: dict, q: str, k: int,
     segs, matrix = load_vectors(conn, db, model)
     if not segs:
         raise SearchError("no embeddings match the current segments; run: whosaid index")
-    qv = embed_texts(url, model, [q], QUERY_EMBED_TIMEOUT_S)[0]
+    vecs = embed_texts(url, model, queries, QUERY_EMBED_TIMEOUT_S)
+    if np is not None and not isinstance(matrix, list):
+        return segs, [matrix @ np.asarray(v, dtype=np.float32) for v in vecs]
+    return segs, [[_dot(v, row) for row in matrix] for v in vecs]
+
+
+def meaning_hits(conn: sqlite3.Connection, db: Path, cfg: dict, q: str, k: int,
+                 speaker: str | None = None, meeting: str | None = None) -> list[Hit]:
+    """Cosine top-k over the stored vectors. SearchError when cosines() has none to give."""
+    segs, (sims,) = cosines(conn, db, cfg, [q])
     spk_f = speaker_key(speaker) or None
     mtg_f = meeting.lower() if meeting else None
-    if np is not None and not isinstance(matrix, list):
-        sims = matrix @ np.asarray(qv, dtype=np.float32)
-    else:
-        sims = [_dot(qv, row) for row in matrix]
     out: list[Hit] = []
     # over-fetch when filtering, then keep the first k that pass
     want = len(segs) if has_table(conn, "seg_message") else (k if not (spk_f or mtg_f) else min(len(segs), max(k * 20, CANDIDATES)))
@@ -611,6 +617,462 @@ def query(ws: Path, q: str, mode: str = "exact", speaker: str | None = None, mee
             return "exact", exact_hits(conn, q, k, speaker, meeting), str(e)
     finally:
         conn.close()
+
+
+# ---- find: short, narrowed answers for agents -----------------------------------------
+# query() above is what `whosaid search` and the library callers use, and stays as it is.
+# find() is what the MCP tool calls: the same engines, plus filters, a score that means
+# something, no line twice, and a size limit for the whole answer.
+
+STOPWORDS = frozenset(
+    "a about after all am an and any are as at be been before being but by can could did do does doing for from "
+    "get getting go going had has have having he her him his how i if in into is it its just like make making me most "
+    "much my need needs no not now of on or our out over really right said say says she should so some still than "
+    "that the their them then there these they thing things think this those to too up us very want was we well "
+    "were what when where whether which while who whom why will with would you your".split())
+OPERATORS = re.compile(r'["*:(){}^+]|\b(?:AND|OR|NOT|NEAR)\b')
+WORD = re.compile(r"\w+")
+WEAK_UNDER = 0.5            # score below this: under half of the words and no close meaning
+NOISE_UNDER = 0.3           # below this a hit is left for the next page when a strong one was found
+TINY_WORDS = 4              # a turn this short says little alone: it is shown with a turn beside it
+CLIP_CHARS = 360            # a longer turn is cut to the part that matches (full shows it whole)
+CLIP_CONTEXT = 240
+NEWEST_HALF_LIFE_DAYS = 30
+MAX_CONTEXT = 10
+CHAT_KINDS = ("teams-chat",)
+NOT_CALLS = ("teams-chat", "outlook-mail")
+FOLDER_DATE = re.compile(r"\d{4}-\d{2}-\d{2}(?!\d)")
+# Lines the meeting software posts into a chat by itself. Whole line only, chats only.
+_DONE = r"(?:has |have |was |is |are )?(?:now )?(?:started|ended|stopped|ready|available|saved)"
+_SUBJECT = r"(?:the )?(?:meeting|call|recording|transcription|transcript|(?:meeting )?recap)"
+AUTO_POST = re.compile(
+    rf"(?:{_SUBJECT}(?: (?:for|of) .{{1,200}}?)? {_DONE}(?:[ :,]*(?:\d+ ?(?:h|m|s|hours?|minutes?|mins?|seconds?|secs?)\b[ ,]*)+)?"
+    r"|\w[\w'.-]*(?: \w[\w'.-]*){0,4} (?:joined|left) the (?:meeting|call)"
+    r"|\w[\w'.-]*(?: \w[\w'.-]*){0,4} (?:scheduled|cancell?ed) (?:a|the) meeting(?:: .{1,200})?)[.!]?", re.I)
+
+
+@dataclass
+class Row:
+    rowid: int
+    meeting: str
+    source: str
+    speaker: str
+    t_sec: int
+    t_str: str
+    line: int
+    text: str
+
+
+def parse_day(value: str | None, name: str) -> str | None:
+    if not value:
+        return None
+    try:
+        return datetime.strptime(value.strip(), "%Y-%m-%d").date().isoformat()
+    except ValueError:
+        raise SearchError(f"{name} must be a date like 2026-05-31, got {value!r}") from None
+
+
+def folder_facts(ws: Path, conn: sqlite3.Connection) -> dict[str, tuple[str | None, str | None]]:
+    """folder -> (day or None, source kind or None). The day is the folder name's own date, else the
+    recording's; the kind comes from the graph's meeting table, else from the folder's sidecar."""
+    known = {}
+    if has_table(conn, "meeting"):
+        known = {f: (c, k) for f, c, k in conn.execute("SELECT folder, created, kind FROM meeting")}
+    out = {}
+    for folder in known_meetings(conn):
+        if folder in known:
+            created, kind = known[folder]
+        else:
+            created = kind = None
+            for side in sorted((ws / folder).glob("*.diarization.json")):
+                try:
+                    src = json.loads(side.read_text(encoding="utf-8")).get("source") or {}
+                    created, kind = src.get("creation_time"), src.get("kind")
+                    break
+                except (OSError, ValueError, AttributeError):
+                    continue
+        m = FOLDER_DATE.match(folder) or FOLDER_DATE.match(str(created or ""))
+        out[folder] = (m.group(0) if m else None, kind if isinstance(kind, str) else None)
+    return out
+
+
+def content_words(q: str) -> list[str]:
+    """The words of a plain question that carry its meaning, each once."""
+    words = [w.strip("'’\".,;?!-") for w in q.split()]
+    words = list(dict.fromkeys(w.lower() for w in words if WORD.search(w)))
+    return [w for w in words if w not in STOPWORDS] or words
+
+
+def _match(conn: sqlite3.Connection, attempts: list[str], where: str, params: list) -> dict[int, tuple[Row, float]]:
+    for n, match in enumerate(attempts):
+        try:
+            rows = conn.execute(f"SELECT {SEG_COLS}, bm25(seg) FROM seg WHERE seg MATCH ?{where} ORDER BY rank",
+                                [match, *params]).fetchall()
+        except sqlite3.OperationalError as e:
+            if "locked" in str(e).lower() or "busy" in str(e).lower():
+                raise SearchError(f"search failed: {e}; a build may be running, retry") from None
+            if n == len(attempts) - 1:
+                raise SearchError(f"FTS5 could not parse the query ({e}); quote the phrase") from None
+            continue
+        return {r[0]: (_row(r), -float(r[-1])) for r in rows}
+    return {}
+
+
+def _row(r) -> Row:
+    rid, m, src, spk, sec, ts, ln, txt = r[:8]
+    return Row(rid, m, src, spk, int(sec), ts, int(ln), txt)
+
+
+def _rows_by_id(conn: sqlite3.Connection, ids) -> dict[int, Row]:
+    ids, out = sorted(ids), {}
+    for i in range(0, len(ids), 500):
+        part = ids[i:i + 500]
+        for r in conn.execute(f"SELECT {SEG_COLS} FROM seg WHERE rowid IN ({','.join('?' * len(part))})", part):
+            out[r[0]] = _row(r)
+    return out
+
+
+def _clip(text: str, words: list[str], limit: int) -> str:
+    """The part of a long turn that holds the most query words; says how much was left out."""
+    if len(text) <= limit:
+        return text
+    stems = {w[:max(4, len(w) - 3)] for w in words}
+    marks = [(m.start(), next((s for s in stems if m.group(0).lower().startswith(s)), None)) for m in WORD.finditer(text)]
+    marks = [(at, s) for at, s in marks if s]
+    start, best = 0, 0
+    for at, _s in marks:
+        n = len({s for a, s in marks if at <= a < at + limit - 80})
+        if n > best:
+            start, best = at, n
+    start = min(max(0, start - 60), len(text) - limit)
+    if start:
+        start = text.find(" ", start) + 1 or start
+    end = start + limit
+    if end < len(text):
+        end = max(text.rfind(" ", start, end), start + 1)
+    cut = len(text) - (end - start)
+    return f"{'… ' if start else ''}{text[start:end]}{' …' if end < len(text) else ''} [{cut} more characters]"
+
+
+@dataclass
+class _Found:
+    row: Row
+    score: float
+    bm: float
+    exact: bool
+    meaning: bool
+
+
+def _score_one(conn, q: str, mode: str, sims, segs, middle: float, allowed, where: str, params: list) -> tuple[dict, str | None]:
+    """rowid -> _Found for one query, and a note when the words had to be loosened."""
+    note, word_share, hits = None, {}, {}
+    words = content_words(q)
+    if mode != "meaning":
+        attempts = [f"text : ({q})", q, f"text : ({_quote_tokens(q)})"]
+        if "{" in q or re.search(r"\w\s*:", q):
+            attempts[0], attempts[1] = attempts[1], attempts[0]
+        plain = not OPERATORS.search(q)
+        hits = {i: v for i, v in _match(conn, attempts, where, params).items() if allowed(v[0])}
+        word_share = dict.fromkeys(hits, 1.0)
+        if plain and words and (mode == "hybrid" or not hits):
+            quoted = [_quote_tokens(w) for w in words]
+            loose = {i: v for i, v in _match(conn, ["text : (" + " OR ".join(quoted) + ")"], where, params).items()
+                     if allowed(v[0])}
+            # how many of the words a line has; hybrid counts a rare word for more than a common one
+            total = conn.execute("SELECT COUNT(*) FROM seg").fetchone()[0]
+            share: dict[int, float] = {}
+            whole = 0.0
+            for w in quoted:
+                ids = [i for (i,) in conn.execute("SELECT rowid FROM seg WHERE seg MATCH ?", [f"text : ({w})"])]
+                weight = math.log(1 + total / (len(ids) + 1)) if mode == "hybrid" else 1.0
+                whole += weight
+                for i in ids:
+                    share[i] = share.get(i, 0.0) + weight
+            full_match = any(share.get(i, 0.0) > whole - 1e-6 for i in loose)
+            if loose and not hits and not full_match and sims is None:
+                note = "no line has all the words; showing lines with some of them, most words first"
+            for i, v in loose.items():
+                if i not in hits:
+                    hits[i] = v
+                    word_share[i] = min(1.0, share.get(i, 0.0) / whole)
+    found = {i: _Found(r, word_share[i], bm, True, False) for i, (r, bm) in hits.items()}
+    if sims is not None:
+        near = 0
+        order = _top_indices(sims, len(segs))
+        for i in order:
+            if near >= CANDIDATES or sims[i] <= 0:
+                break
+            row = _row(segs[i])
+            if not allowed(row, True):
+                continue
+            near += 1
+            hit = found.setdefault(row.rowid, _Found(row, 0.0, 0.0, False, False))
+            hit.meaning = True
+            close = max(0.0, (float(sims[i]) - middle) / (1 - middle)) if middle < 1 else 0.0
+            hit.score = 1 - (1 - hit.score) * (1 - min(1.0, close))
+    return found, note
+
+
+def find(ws: Path, queries: list[str], mode: str = "hybrid", speaker: str | None = None, meeting: str | None = None,
+         k: int = 10, offset: int = 0, since: str | None = None, until: str | None = None, kind: str | None = None,
+         newest: bool = False, context: int = 0, posts: bool = False, full: bool = False,
+         max_chars: int | None = None, cfg: dict | None = None) -> dict:
+    """One answer for one or several queries: {"engine", "hits", "left_out"?, "note"?}.
+
+    left_out always says what is not shown: "hits" (and how many of them are weak) with "next", "posts"
+    (automatic meeting posts) and "undated_meetings" (skipped because since/until cannot place them)."""
+    if mode not in MODES:
+        raise SearchError(f"unknown mode {mode!r}; use one of {', '.join(MODES)}")
+    queries = list(dict.fromkeys(q.strip() for q in queries if q.strip()))
+    if not queries:
+        raise SearchError("the query is empty")
+    since, until = parse_day(since, "since"), parse_day(until, "until")
+    if kind not in (None, "chat", "call"):
+        raise SearchError(f"kind must be chat or call, got {kind!r}")
+    cfg = cfg or load_config(ws)
+    conn = open_index(ws)
+    try:
+        return _find(ws, conn, cfg, queries, mode, speaker, meeting, k, offset, since, until, kind, newest,
+                     min(max(0, context), MAX_CONTEXT), posts, full, max_chars)
+    finally:
+        conn.close()
+
+
+def _find(ws, conn, cfg, queries, mode, speaker, meeting, k, offset, since, until, kind, newest, around, posts, full,
+          max_chars) -> dict:
+    facts = folder_facts(ws, conn)
+    notes: list[str] = []
+    undated = set()
+    folders = set()
+    for folder, (day, src_kind) in facts.items():
+        if meeting and meeting.lower() not in folder.lower():
+            continue
+        if kind == "chat" and src_kind not in CHAT_KINDS or kind == "call" and src_kind in NOT_CALLS:
+            continue
+        if since or until:
+            if day is None:
+                undated.add(folder)
+                continue
+            if since and day < since or until and day > until:
+                continue
+        folders.add(folder)
+    want_speaker = speaker_key(speaker)
+    post_ids: set[int] = set()
+
+    def is_post(row: Row) -> bool:
+        return facts[row.meeting][1] in CHAT_KINDS and bool(AUTO_POST.fullmatch(row.text.strip()))
+
+    def allowed(row: Row, check_speaker: bool = False) -> bool:
+        if row.meeting not in folders or check_speaker and want_speaker and want_speaker not in speaker_key(row.speaker):
+            return False
+        if not posts and is_post(row):
+            post_ids.add(row.rowid)
+            return False
+        return True
+
+    engine, segs, sims_all, middles = mode, [], [None] * len(queries), [1.0] * len(queries)
+    if mode != "exact":
+        try:
+            segs, sims_all = cosines(conn, search_db(ws), cfg, queries)
+            middles = [float(np.median(s)) if np is not None and not isinstance(s, list) else statistics.median(s)
+                       for s in sims_all]
+        except SearchError as e:
+            engine = "exact"
+            notes.append(f"searched by words only: {e}")
+    where, params = _filters(conn, speaker, None)
+    message_ids = dict(conn.execute("SELECT rowid, message_id FROM seg_message")) if has_table(conn, "seg_message") else {}
+    last_day = max((d for d, _k in facts.values() if d), default=None)
+
+    def rank_of(f: _Found) -> float:
+        if not newest:
+            return f.score
+        day = facts[f.row.meeting][0]
+        age = (date.fromisoformat(last_day) - date.fromisoformat(day)).days if day else None
+        return f.score * (0.5 + (0.5 * 0.5 ** (age / NEWEST_HALF_LIFE_DAYS) if age is not None else 0))
+
+    # one ranked list per query, each line once
+    lists, by_id, asked = [], {}, {}
+    for n, q in enumerate(queries):
+        # when the vectors are missing, both other modes search by words, any of them
+        how = mode if sims_all[n] is not None or mode == "exact" else "hybrid"
+        found, note = _score_one(conn, q, how, sims_all[n], segs, middles[n], allowed, where, params)
+        if note:
+            notes.append(note if len(queries) == 1 else f"query {n + 1}: {note}")
+        ranked = sorted(found.values(), key=lambda f: (-round(rank_of(f), 4), len(f.row.text.split()) <= TINY_WORDS,
+                                                       -f.bm, -f.score, f.row.rowid))
+        lists.append([f.row.rowid for f in ranked])
+        for f in ranked:
+            asked.setdefault(f.row.rowid, []).append(n + 1)
+            old = by_id.get(f.row.rowid)
+            if old is None or f.score > old.score:
+                by_id[f.row.rowid] = f
+    order = list(dict.fromkeys(i for tier in itertools.zip_longest(*lists) for i in tier if i is not None))
+
+    # the same message in two folders, or under one id, is one hit
+    first_of: dict = {}
+    same: dict[int, int] = {}
+    kept = []
+    for i in order:
+        row = by_id[i].row
+        said = " ".join(WORD.findall(row.text.lower()))
+        keys = [("said", speaker_key(row.speaker), said, facts[row.meeting][0],
+                 row.t_sec if len(row.text.split()) <= TINY_WORDS else None)]
+        if message_ids.get(i):
+            keys.append(("id", message_ids[i]))
+        twin = next((first_of[key] for key in keys if key in first_of
+                     and (key[0] == "id" or by_id[first_of[key]].row.meeting != row.meeting)), None)
+        for key in keys:
+            first_of.setdefault(key, i if twin is None else twin)
+        if twin is None:
+            kept.append(i)
+        else:
+            same[i] = twin
+            asked[twin] = sorted({*asked[twin], *asked[i]})
+
+    # a tiny turn goes with the same person's turn right beside it
+    boss = {i: i for i in kept}
+
+    def root(i: int) -> int:
+        while boss[i] != i:
+            i = boss[i]
+        return i
+
+    beside: dict[int, Row] = {}
+    tiny = [i for i in kept if len(by_id[i].row.text.split()) <= TINY_WORDS]
+    if tiny:
+        beside = _rows_by_id(conn, {j for i in tiny for j in (i - 1, i + 1)})
+    if not full:
+        for i in tiny:
+            row = by_id[i].row
+            for j in (i - 1, i + 1):
+                other = beside.get(j)
+                if other and (other.meeting, other.source, other.speaker) == (row.meeting, row.source, row.speaker) \
+                        and j not in same and (posts or not is_post(other)):
+                    boss.setdefault(j, j)
+                    boss[root(i)] = root(j)
+                    break
+    groups: dict[int, list[int]] = {}
+    for i in boss:
+        groups.setdefault(root(i), []).append(i)
+    place = {i: n for n, i in enumerate(kept)}
+    merged = sorted((sorted(g) for g in groups.values()), key=lambda g: min(place.get(i, len(kept)) for i in g))
+
+    def best_score(group: list[int]) -> float:
+        return max(by_id[i].score for i in group if i in by_id)
+
+    page = merged[offset:offset + k]
+    if page and offset == 0 and any(best_score(g) >= WEAK_UNDER for g in page):
+        while best_score(page[-1]) < NOISE_UNDER:
+            page.pop()
+    near_ids = {j for g in page for j in range(g[0] - max(around, 1), g[-1] + max(around, 1) + 1)}
+    rows = _rows_by_id(conn, near_ids)
+    words = list(dict.fromkeys(w for q in queries for w in content_words(OPERATORS.sub(" ", q))))
+    snippets = {}
+    if full and mode != "meaning":
+        for g in page:
+            snippets[g[0]] = _snippet(conn, queries, g[0])
+
+    def line(row: Row) -> str:
+        return f"[{row.t_str}] {row.speaker}: {row.text if full else _clip(row.text, words, CLIP_CONTEXT)}"
+
+    def show(group: list[int], shown: set[int], with_context: bool) -> dict:
+        best = max((by_id[i] for i in group if i in by_id), key=lambda f: f.score)
+        first = rows[group[0]]
+        score = round(best.score, 2)
+        note_hit = annotate_hit(conn, Hit(first.meeting, first.t_sec, first.t_str, first.speaker, first.text,
+                                          round(best.score, 4), "both" if best.exact and best.meaning else
+                                          "exact" if best.exact else "meaning", first.source, first.line,
+                                          snippets.get(first.rowid), first.rowid))
+        if full:
+            out = note_hit.as_json()
+        else:
+            out = {"meeting": first.meeting, "t_str": first.t_str, "speaker": first.speaker,
+                   "text": _clip(" ".join(rows[i].text for i in group), words, CLIP_CHARS), "score": score}
+            for flag in ("quoted", "attribution_uncertain"):
+                if getattr(note_hit, flag):
+                    out[flag] = True
+            day = facts[first.meeting][0]
+            if day and not first.meeting.startswith(day):
+                out["date"] = day
+        if best.score < WEAK_UNDER:
+            out["weak"] = True
+        if len(queries) > 1:
+            out["q"] = sorted({n for i in group for n in asked.get(i, [])})
+
+        def beside_rows(ids):
+            return [rows[j] for j in ids if j in rows and rows[j].meeting == first.meeting
+                    and rows[j].source == first.source and j not in shown]
+        if around and with_context:
+            for name, ids in (("before", range(group[0] - around, group[0])), ("after", range(group[-1] + 1, group[-1] + around + 1))):
+                turns = beside_rows(ids)
+                if turns:
+                    out[name] = [line(r) for r in turns]
+                    shown.update(r.rowid for r in turns)
+        elif not around and not full and sum(len(rows[i].text.split()) for i in group) <= TINY_WORDS:
+            turns = [r for r in beside_rows([group[0] - 1]) if posts or not is_post(r)]
+            if turns:
+                out["before"] = [line(turns[0])]
+                shown.add(turns[0].rowid)
+        return out
+
+    def answer(count: int, with_context: bool = True, extra: str | None = None) -> dict:
+        shown = {i for g in page[:count] for i in g}
+        out: dict = {"engine": engine, "hits": [show(g, shown, with_context) for g in page[:count]]}
+        left: dict = {}
+        rest = merged[offset + count:]
+        if rest:
+            left["hits"] = len(rest)
+            weak = sum(best_score(g) < WEAK_UNDER for g in rest)
+            if weak:
+                left["weak"] = weak
+            left["next"] = f"offset={offset + count}"
+        if post_ids:
+            left["posts"] = len(post_ids)
+        if undated:
+            left["undated_meetings"] = len(undated)
+        if left:
+            out["left_out"] = left
+        say = [*notes, *([extra] if extra else [])]
+        if offset and offset >= len(merged):
+            say.append(f"offset is past the last of {len(merged)} hits")
+        if say:
+            out["note"] = "; ".join(say)
+        return out
+
+    def size(out: dict) -> int:
+        return len(json.dumps(out, ensure_ascii=False, separators=(",", ":")))
+
+    count = len(page)
+    out = answer(count)
+    if max_chars is None:
+        return out
+    while count > 1 and size(out) > max_chars:
+        count -= 1
+        out = answer(count)
+    if count and size(out) > max_chars and around:
+        out = answer(count, False, "the turns around this hit did not fit: raise max_tokens or ask for less context")
+    if count and size(out) > max_chars:
+        need = size(out) // 4 + 1
+        out = answer(0, extra=f"the next hit alone needs about {need} more tokens than none: raise max_tokens"
+                     + (" or drop full" if full else ""))
+    return out
+
+
+def _snippet(conn: sqlite3.Connection, queries: list[str], rowid: int) -> str | None:
+    """The »marked« part of a turn for the first query that matches it, as query() shows it."""
+    for q in queries:
+        tries = [f"text : ({q})", q]
+        if not OPERATORS.search(q):
+            tries.append("text : (" + " OR ".join(_quote_tokens(w) for w in content_words(q)) + ")")
+        for match in tries:
+            try:
+                row = conn.execute(f"SELECT snippet(seg, 6, '»', '«', '…', {SNIPPET_TOKENS}) FROM seg "
+                                   "WHERE seg MATCH ? AND rowid = ?", (match, rowid)).fetchone()
+            except sqlite3.OperationalError:
+                continue
+            if row:
+                return row[0]
+    return None
 
 
 # ---- context / speakers / status ----------------------------------------------------
@@ -752,6 +1214,16 @@ def cmd_query(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_find(args: argparse.Namespace) -> int:
+    if args.k < 1 or args.offset < 0 or args.context < 0:
+        log("find: -k must be at least 1; --offset and --context at least 0")
+        return 2
+    _dump(find(_ws(args), args.q, mode=args.mode, speaker=args.speaker, meeting=args.meeting, k=args.k,
+               offset=args.offset, since=args.since, until=args.until, kind=args.kind, newest=args.newest,
+               context=args.context, posts=args.posts, full=args.full, max_chars=args.max_chars))
+    return 0
+
+
 def cmd_context(args: argparse.Namespace) -> int:
     ws = _ws(args)
     try:
@@ -831,6 +1303,25 @@ def build_parser() -> argparse.ArgumentParser:
     pq.add_argument("-k", type=int, default=10, help="max hits (default 10)")
     pq.add_argument("--json", action="store_true", help="JSON array of hits on stdout")
     pq.set_defaults(func=cmd_query)
+
+    pf = sub.add_parser("find", help="the short, narrowed answer the MCP server gives (always JSON)")
+    pf.add_argument("ws", nargs="?", help=ws_help)
+    pf.add_argument("--q", action="append", required=True, metavar="QUERY", help="search text; repeat for several")
+    pf.add_argument("--mode", choices=MODES, default="hybrid")
+    pf.add_argument("--speaker", default=None)
+    pf.add_argument("--meeting", default=None)
+    pf.add_argument("-k", type=int, default=10, help="max hits in the whole answer (default 10)")
+    pf.add_argument("--offset", type=int, default=0, help="skip this many hits")
+    pf.add_argument("--since", default=None, metavar="DAY", help="only meetings on or after this YYYY-MM-DD")
+    pf.add_argument("--until", default=None, metavar="DAY", help="only meetings on or before this YYYY-MM-DD")
+    pf.add_argument("--kind", choices=("chat", "call"), default=None)
+    pf.add_argument("--newest", action="store_true", help="weigh newer meetings higher")
+    pf.add_argument("--context", type=int, default=0, metavar="N", help=f"N turns around each hit (max {MAX_CONTEXT})")
+    pf.add_argument("--posts", action="store_true", help="keep automatic meeting posts")
+    pf.add_argument("--full", action="store_true", help="every field, whole turns")
+    pf.add_argument("--max-chars", type=int, default=None, help="size limit of the whole answer")
+    pf.add_argument("--json", action="store_true", help="accepted; the answer is always JSON")
+    pf.set_defaults(func=cmd_find)
 
     pc = sub.add_parser("context", help="verbatim turns around a moment in one meeting")
     pc.add_argument("ws", nargs="?", help=ws_help)

@@ -32,7 +32,7 @@ import tempfile
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Annotated, Literal, Optional
+from typing import Annotated, Literal, Optional, Union
 
 from pydantic import Field
 
@@ -1396,15 +1396,16 @@ def _as_list(payload, key: str) -> list:
 
 
 _DESC_WS_SEARCH = (
-    "Search every speaker-labeled transcript in a meeting workspace and get back the matching "
-    "TURNS (meeting folder, timestamp, speaker, text, score), not whole files. mode: exact "
-    "(SQLite FTS5 full text; quoted phrases and prefix* work), meaning (local Ollama "
-    "embeddings; falls back to exact when the index has none), hybrid (both, the default). "
-    "Filter by `speaker` label or `meeting` folder; `k` caps the hits (1-100). Then call "
-    "whosaid_context on a hit to read the verbatim minute around it. Read-only: the index is "
-    "built by `whosaid index <ws>` from the CLI, never here. Workspace = the `workspace` "
-    "argument or WHOSAID_WORKSPACE. Keywords: search transcripts, who said, find a quote, "
-    "when did we discuss, meeting search, full text, semantic search."
+    "Search every speaker-labeled transcript and chat in a meeting workspace; returns matching TURNS "
+    "(meeting, timestamp, speaker, text, score 0-1, weak=true under 0.5). `query`: text, or a list of "
+    "searches answered together. mode: exact (FTS5: \"a phrase\", OR, NOT, prefix*), meaning (local "
+    "Ollama embeddings), hybrid (both). Narrow with `speaker`, `meeting`, `since`/`until` (YYYY-MM-DD), "
+    "`kind`; newest=true favors recent. Short by default: `k` hits (1-100) within `max_tokens` (0 = 2000), "
+    "and left_out says what is missing and how to get it (`offset`). context=N adds N turns around each hit, "
+    "posts=true keeps automatic meeting posts, full=true gives every field. For more around one "
+    "hit call whosaid_context. Read-only; `whosaid index <ws>` builds the index. Workspace = `workspace` "
+    "or WHOSAID_WORKSPACE. Keywords: search "
+    "transcripts, who said, find a quote, when did we discuss, semantic search."
 )
 
 _DESC_WS_CONTEXT = (
@@ -1487,8 +1488,10 @@ _DESC_WS_WORKLIST = (
     "(explicit_commitment, request, standing_directive, suggestion, inferred_next_step) "
     "and accepted_only. Filter by status and tier (P1/P2/P3) before paging; kind/status "
     "counts describe that filtered set. as_of accepts an ISO date/time. Offset skips rows; "
-    "omitted limit always caps at 50. compact=true keeps id, source, text, status, kind, "
-    "accepted_owner, evidence_available, remaining_milestones, tier, score and why. "
+    "short by default: 10 rows (limit) within max_tokens (0 = 2000), small promises (\"I'll let you know\") after real "
+    "work, and open items nobody has mentioned lately left out and counted in left_out (old=true shows them, "
+    "since=YYYY-MM-DD keeps items last seen from that day on). full=true gives every field, 50 rows, nothing "
+    "left out; so does compact=true, with fewer fields (kind, accepted_owner, evidence_available, why). "
     "Deterministic, no LLM. Ranking is a heuristic; leadership assertions are available "
     "through whosaid_priorities. Errors have categories: missing_corpora, timeout "
     "(elapsed_s and phase), exit_<code>, bad_json, no_cache, incompatible_cache. "
@@ -1524,55 +1527,134 @@ _DESC_WS_STATUS = (
 
 
 # ---------------------------------------------------------------------------
+# Size limits of an answer
+# ---------------------------------------------------------------------------
+_MAX_QUERIES = 10
+_MAX_CONTEXT = 10
+_SHORT_TOKENS = 2000     # what a short answer may cost when the caller sets no limit
+_MIN_TOKENS = 400        # one hit with its frame always fits in this
+_DAY_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def _answer_chars(out: dict) -> int:
+    """Characters an answer takes on the wire (one JSON text), workspace_source included."""
+    return len(json.dumps({"workspace_source": _WS_SOURCE, **out}, ensure_ascii=False, separators=(",", ":")))
+
+
+def _whole_number(value, name: str, low: int, high: Optional[int] = None) -> tuple:
+    try:
+        n = int(value or 0)
+    except (TypeError, ValueError):
+        n = low - 1
+    if n < low or (high is not None and n > high):
+        span = f"{low} or more" if high is None else f"between {low} and {high}"
+        return None, _ws_error(f"invalid {name} '{value}'", f"pass a whole number, {span}")
+    return n, None
+
+
+def _token_limit(max_tokens, full: bool) -> tuple:
+    """(characters the whole answer may take, or None for no limit; error). 4 characters count as a token."""
+    n, err = _whole_number(max_tokens, "max_tokens", 0)
+    if err:
+        return None, err
+    if not n:
+        return (None if full else _SHORT_TOKENS * 4), None
+    if n < _MIN_TOKENS:
+        return None, _ws_error(f"max_tokens is too small: {n}", f"pass {_MIN_TOKENS} or more")
+    return n * 4, None
+
+
+# ---------------------------------------------------------------------------
 # 7) whosaid_search
 # ---------------------------------------------------------------------------
 @mcp.tool(name="whosaid_search", description=_DESC_WS_SEARCH, annotations=_read_only())
 def whosaid_search(
-    query: str,
+    query: Union[str, list[str]],
     mode: Literal["exact", "meaning", "hybrid"] = "hybrid",
     speaker: Optional[str] = None,
     meeting: Optional[str] = None,
     k: int = 10,
     workspace: Optional[str] = None,
+    since: str = "",
+    until: str = "",
+    kind: Literal["", "chat", "call"] = "",
+    newest: bool = False,
+    context: int = 0,
+    max_tokens: int = 0,
+    offset: int = 0,
+    posts: bool = False,
+    full: bool = False,
 ) -> dict:
-    """Shell `search.py query <ws> <query> --mode M -k N [--speaker S] [--meeting M] --json`.
+    """Shell `search.py find <ws> --q=QUERY [--q=...] --mode M -k N [filters] --json`.
 
-    Returns {"ok", "workspace", "mode", "hits": [{meeting, t_sec, t_str, speaker,
-    text, score, source}], "count"} plus "engine" when the CLI reports one.
+    Short (default): {"ok", "workspace", "mode", "hits": [{meeting, t_str, speaker, text, score,
+    weak?, date?, before?, after?, q?}], "count", "left_out"?, "note"?}. full=true gives each hit
+    every field it has always had (t_sec, source, file, line, snippet, message_id, ...).
     """
     ws, err = _resolve_ws(workspace)
     if err:
         return err
-    if not (query or "").strip():
+    queries = [str(q).strip() for q in ([query] if isinstance(query, str) else query or []) if str(q or "").strip()]
+    if not queries:
         return _ws_error("query is empty", "pass a word, phrase, or question to search for")
+    if len(queries) > _MAX_QUERIES:
+        return _ws_error(f"too many searches: {len(queries)}", f"pass at most {_MAX_QUERIES} in one call")
     if mode not in _SEARCH_MODES:
         return _ws_error(f"invalid mode '{mode}'", "use one of: " + ", ".join(_SEARCH_MODES))
+    if kind not in ("", "chat", "call", None):
+        return _ws_error(f"invalid kind '{kind}'", "use chat (Teams chats) or call (recorded calls)")
     try:
         k = int(k)
     except (TypeError, ValueError):
         return _ws_error(f"invalid k '{k}'", f"pass an integer between 1 and {_MAX_K}")
     if not 1 <= k <= _MAX_K:
-        return _ws_error(f"k must be between 1 and {_MAX_K}, got {k}", "lower k, then page by narrowing the query")
+        return _ws_error(f"k must be between 1 and {_MAX_K}, got {k}", "lower k, then page with offset")
+    context, err = _whole_number(context, "context", 0, _MAX_CONTEXT)
+    if err:
+        return err
+    offset, err = _whole_number(offset, "offset", 0)
+    if err:
+        return err
+    limit, err = _token_limit(max_tokens, full)
+    if err:
+        return err
     if meeting is not None and not _safe_folder(meeting):
         return _ws_error(f"invalid meeting folder '{meeting}'", "pass a folder name from whosaid_meetings (no path separators)")
 
-    args = ["query", ws, query.strip(), "--mode", mode, "-k", k]
+    args = ["find", ws, *[f"--q={q}" for q in queries], "--mode", mode, "-k", k]
     if speaker and speaker.strip():
-        args += ["--speaker", speaker.strip()]
+        args.append(f"--speaker={speaker.strip()}")
     if meeting:
-        args += ["--meeting", meeting.strip()]
+        args.append(f"--meeting={meeting.strip()}")
+    for name, value in (("since", since), ("until", until)):
+        if value:
+            if not _DAY_RE.fullmatch(str(value).strip()):
+                return _ws_error(f"invalid {name} '{value}'", "pass a day as YYYY-MM-DD")
+            args.append(f"--{name}={str(value).strip()}")
+    if kind:
+        args += ["--kind", kind]
+    if offset:
+        args += ["--offset", offset]
+    if context:
+        args += ["--context", context]
+    args += [f"--{name}" for name, on in (("newest", newest), ("posts", posts), ("full", full)) if on]
+    out = {"ok": True, "workspace": str(ws), "mode": mode, "hits": [], "count": k}
+    if limit:
+        args += ["--max-chars", limit - _answer_chars(out)]
 
     payload, err = _run_ws(SEARCH_PY, args, ws)
     if err:
         return err
     hits = _as_list(payload, "hits")
-    out = {"ok": True, "workspace": str(ws), "mode": mode, "hits": hits, "count": len(hits)}
-    if isinstance(payload, dict) and payload.get("engine"):
-        out["engine"] = payload["engine"]
-    if hits:
+    out.update(hits=hits, count=len(hits))
+    for key in ("engine", "left_out", "note"):
+        if isinstance(payload, dict) and payload.get(key) and payload[key] != mode:
+            out[key] = payload[key]
+    if hits and full:
         out["next_step"] = "call whosaid_context(meeting, t_str) on a hit for the verbatim turns around it"
-    else:
-        out["next_step"] = "no hits: loosen the query, or run whosaid_workspace_status to confirm the index exists"
+    elif not hits and not (out.get("left_out") or {}).get("hits"):
+        out["next_step"] = ("no hits: loosen the query or the filters, or run whosaid_workspace_status to confirm "
+                            "the index exists")
     return out
 
 
@@ -1675,6 +1757,9 @@ def _stale_cutoff(ws, as_of: Optional[str]) -> Optional[str]:
     if as_of:
         m = _MEETING_DATE_RE.match(str(as_of).strip())
         ref = datetime.strptime(m.group(1), "%Y-%m-%d").date() if m else None
+    if ref is None and os.environ.get("WHOSAID_TODAY", "").strip():
+        import workspace as wsmod
+        ref = wsmod.worklist_today()
     if ref is None:
         tz = None
         try:
@@ -2491,6 +2576,102 @@ def _worklist_view(ws: Path, who: str, data: dict, tier: Optional[str], limit: O
     return out
 
 
+_SHORT_ROWS = 10
+# "I'll let you know", "I'll post it by Friday": a promise with nothing in it to work on. An item is
+# small when no word is left after these are taken away.
+_SMALL_WORDS = frozenset(
+    "a about after afternoon again all am and any anyone anything are as asap at back be before bit by can come "
+    "definitely do eod evening everyone follow for friday from get give go going gonna guys have he her him "
+    "i if in into it just keep know later let ll look m make me message minute minutes monday month morning my next "
+    "note now of off ok okay on once one or our out over ping post posted probably re reach right saturday see "
+    "send she shortly so something soon sort sounds stuff sunday sure take tell that the them then there these they "
+    "thing things this those thursday to today tomorrow tonight touch try tuesday up update updated us we wednesday "
+    "week when will with yeah yep yes you your check checking let s share".split())
+
+
+def _is_small(item: dict) -> bool:
+    words = re.findall(r"\w+", str(item.get("text") or "").lower())
+    return bool(words) and all(w in _SMALL_WORDS for w in words)
+
+
+def _last_seen_day(item: dict) -> str:
+    m = _MEETING_DATE_RE.match(str(item.get("last_seen") or ""))
+    return m.group(1) if m else ""
+
+
+def _fit_rows(out: dict, key: str, room: Optional[int], offset: int) -> dict:
+    """Drop whole rows from the end until the answer fits, and say so the way _paged does."""
+    rows = out[key]
+    while room and out[key] and _answer_chars(out) > room:
+        out[key] = out[key][:-1]
+        n = len(out[key])
+        out.update(count=n, omitted=out["total"] - offset - n, next_offset=offset + n,
+                   hint=f"more remain: pass offset={offset + n}, or raise max_tokens")
+    if rows and not out[key]:
+        out["hint"] = "the next item alone is over max_tokens: raise it or drop full"
+    return out
+
+
+def _worklist_short(ws: Path, who: str, data: dict, tier: Optional[str], limit: Optional[int], offset: int,
+                    kind: Optional[str], status: Optional[str], accepted_only: bool, as_of: Optional[str],
+                    since: str, old: bool, room: Optional[int], extra: dict) -> dict:
+    """The default worklist answer: few rows, no empty fields, real work first, old items counted
+    instead of listed. It only chooses what to show; no saved item changes."""
+    import commitment_views
+    items = [i for i in data.get("items") or [] if isinstance(i, dict)]
+    if tier is not None:
+        items = [i for i in items if str(i.get("tier", "")).upper() == tier]
+    items = commitment_views.filter_rows(items, kind=kind, status=status, accepted_only=accepted_only)
+    left: dict = {}
+    if since:
+        undated = sum(not _last_seen_day(i) for i in items)
+        if undated:
+            left["undated"] = undated
+        items = [i for i in items if _last_seen_day(i) >= since]
+    cutoff = _stale_cutoff(ws, as_of)
+    is_old = {id(i): _is_stale(i, cutoff) for i in items}
+    if not old and not since:
+        hidden = sum(is_old.values())
+        if hidden:
+            left["old"] = f"{hidden} open, not mentioned since {cutoff}: old=true shows them"
+        items = [i for i in items if not is_old[id(i)]]
+    items.sort(key=lambda i: (str(i.get("status") or "open") not in _STALE_STATUSES, _is_small(i)))
+    rows = []
+    for i in items[offset:offset + (limit or _SHORT_ROWS)]:
+        row = {k: i.get(k) for k in ("id", "tier", "text", "last_seen", "kind", "status", "requested_by",
+                                     "remaining_milestones") if i.get(k)}
+        if row.get("status") == "open":
+            del row["status"]
+        if i.get("why"):
+            row["why"] = ", ".join(map(str, i["why"])) if isinstance(i["why"], list) else str(i["why"])
+        if is_old[id(i)]:
+            row["old"] = True
+        if _is_small(i):
+            row["small"] = True
+        rows.append(row)
+    if offset or len(items) > len(rows):    # a list that changed between two pages shows here
+        extra = {"snapshot_token": _snapshot_token(ws), **extra}
+    extra = {k: v[:12] if k == "snapshot_token" else v for k, v in extra.items()
+             if k in ("source", "generated_at", "stale", "snapshot_token")}
+
+    def answer(n: int) -> dict:
+        rest = len(items) - offset - n
+        more = {"items": rest, "next": f"offset={offset + n}"} if rest > 0 else {}
+        return {"ok": True, "workspace": str(ws), "owner": data.get("owner") or who,
+                "generated_from": f"{len(data.get('generated_from') or [])} meetings",
+                **({"as_of": as_of} if as_of else {}), "items": rows[:n], "count": n, "total": len(items),
+                **({"left_out": {**more, **left}} if more or left else {}), **extra}
+
+    n = len(rows)
+    out = answer(n)
+    while room and n and _answer_chars(out) > room:
+        n -= 1
+        out = answer(n)
+    if rows and not n:
+        out["note"] = "the next item alone is over max_tokens: raise it"
+    return out
+
+
 def _cache_compatibility(data: dict, kind: Optional[str], status: Optional[str],
                          accepted_only: bool, as_of: Optional[str]) -> Optional[dict]:
     """Old caches cannot silently answer new acceptance or historical filters."""
@@ -2585,15 +2766,22 @@ def whosaid_worklist(
     tier: Optional[str] = None,
     limit: Optional[int] = None,
     offset: int = 0,
-    compact: bool = False,
+    compact: Optional[bool] = None,
     use_cache: bool = False,
     workspace: Optional[str] = None,
     kind: Optional[str] = None,
     status: Optional[str] = None,
     accepted_only: bool = False,
     as_of: Optional[str] = None,
+    since: str = "",
+    old: bool = False,
+    max_tokens: int = 0,
+    full: bool = False,
 ) -> dict:
     """Read the shared ranked/reconciled worklist, filter and page with counts.
+
+    Short unless full or compact is given; an explicit compact (true or false) answers
+    exactly as it did before the short form existed. Nothing here changes a saved item.
 
     Current caches report freshness across corpora, ledger and config. Historical
     queries require live reconciliation; a timeout never substitutes current state.
@@ -2614,6 +2802,27 @@ def whosaid_worklist(
     if err:
         return err
     status = (str(status).strip() or None) if status is not None else None
+    since = str(since or "").strip()
+    if since and not _DAY_RE.fullmatch(since):
+        return _ws_error(f"invalid since '{since}'", "pass a day as YYYY-MM-DD")
+    short = compact is None and not full
+    room, err = _token_limit(max_tokens, not short)
+    if err:
+        return err
+
+    def view_of(data: dict, extra: dict) -> dict:
+        if short:
+            return _worklist_short(ws, who, data, tier, limit, offset, kind, status, accepted_only, as_of,
+                                   since, old, room, extra)
+        if since:
+            data = {**data, "items": [i for i in data.get("items") or [] if _last_seen_day(i) >= since]}
+        out = _worklist_view(ws, who, data, tier, limit, offset, bool(compact) and not full, kind, status,
+                             accepted_only, as_of)
+        if since:
+            out["since"] = since
+        out.update(extra)
+        return _fit_rows(out, "items", room, offset)
+
     who = (owner or "").strip() or "me"
     if not any((ws / n).is_file() for n in _WORKLIST_CORPORA):
         return _ws_error(
@@ -2633,9 +2842,7 @@ def whosaid_worklist(
         err = _cache_compatibility(data, kind, status, accepted_only, as_of)
         if err:
             return err
-        out = _worklist_view(ws, who, data, tier, limit, offset, compact, kind, status, accepted_only, as_of)
-        out.update(source="cache", **meta)
-        return out
+        return view_of(data, {"source": "cache", **meta})
     args = ["worklist", ws, "--owner", who]
     for flag, value in (("--kind", kind), ("--status", status), ("--as-of", as_of)):
         if value is not None and str(value).strip():
@@ -2652,10 +2859,9 @@ def whosaid_worklist(
                 cached = None
             if cached:
                 data, meta = cached
-                view = _worklist_view(ws, who, data, tier, limit, offset, compact, kind, status, accepted_only, as_of)
+                view = view_of(data, meta)
                 view.pop("ok", None)
                 view.pop("workspace", None)
-                view.update(meta)
                 err["cached"] = view
                 hint += (f". A cached worklist generated {meta['generated_at']} is attached as "
                          f"'cached' (stale={str(meta['stale']).lower()}); use_cache=true returns it "
@@ -2675,9 +2881,7 @@ def whosaid_worklist(
                            "[workspace] owner is set, else see the error (whosaid_doctor)")
         return err
     data = payload if isinstance(payload, dict) else {}
-    out = _worklist_view(ws, who, data, tier, limit, offset, compact, kind, status, accepted_only, as_of)
-    out["source"] = "live"
-    return out
+    return view_of(data, {"source": "live"})
 
 
 @mcp.tool(name="whosaid_priorities", description=_DESC_WS_PRIORITIES, annotations=_read_only())
@@ -3152,8 +3356,11 @@ people, meetings, action items, commitments, PR mentions) plus `_WIKI.md`.
 - whosaid_search -> whosaid_context -> whosaid_items / whosaid_item /
   whosaid_person; whosaid_meetings, whosaid_prs, whosaid_speakers list the graph;
   whosaid_workspace_status reports index + rendered files + config owner.
+- whosaid_search, whosaid_worklist and whosaid_teams_live answer short: few rows
+  within max_tokens. What is missing is named (left_out, or cut_off for chats)
+  with the offset that reads on. Narrow before you page; full=true has every field.
 - whosaid_worklist and whosaid_items filter kind/status/accepted_only before
-  paging, with an automatic 50-row limit on every page. Compare snapshot_token
+  paging: 10 rows a page on the short worklist, else 50. Compare snapshot_token
   between pages and restart if the index, corpora, ledger or config changed.
 - whosaid_item accepts AI-NNN and CM-NNN; as_of reconciles dated tracking
   evidence for items, named people and worklists. Current caches cannot answer
@@ -3888,36 +4095,59 @@ def whosaid_draft_sweep(ids: Optional[list[str]] = None, to: Optional[str] = Non
 
 _DESC_TEAMS_LIVE = (
     "Read Microsoft Teams chat messages live from the Teams desktop app's own local cache on this "
-    "Mac (no network call, no Graph permission, no browser, nothing to rate-limit; messages show "
-    "up seconds after they arrive). It holds only what the app has synced: recent chats and the "
+    "Mac (no network call, no Graph permission, no browser; messages show up seconds after they arrive). "
+    "It holds only what the app has synced: recent chats and the "
     "ones opened lately, not full history; search older chats with whosaid_search. "
-    "action='messages' (default): the newest messages, oldest first, optionally of one chat; chat "
-    "is a case-insensitive substring of the chat name (or an exact chat id), since_minutes bounds "
-    "the window (default 240; 20160 = 14 days), limit caps the rows (default 50, newest kept). "
-    "Returns {ok, self, newest_message_at, read_at, cached, total, count, chats, messages: [{chat, "
-    "chat_id, author, self, at, epoch_ms, message_id, text, file_only?, attachments?}]}; a message with inline images "
-    "carries attachments: [{kind: 'image', path, mime, size, source_id, url, alt}], one per image (path is a "
-    "local copy under ~/.cache/whosaid/teams-images when the app has the image cached, else null), then one {kind: "
-    "'file', name, type, path: null, preview} per attached file (never the file itself; preview is an image entry or null); a message that is only a file has the text '[file: name]' and "
-    "file_only: true. fetch_images=true "
-    "(off by default) also fetches each image the cache lacks through the running Teams app's DevTools port "
-    "(`whosaid teams launch`; a read-only GET from Teams image hosts, nothing typed or sent) and adds "
-    "images_fetch: {port, attempted, fetched, failed: [{url, error}], error}. action='chats': conversations with a "
+    "action='messages' (default): the newest messages, oldest first. Narrow with chat (part of the chat "
+    "name, or a chat id), text (all its words), person (part of the author's name; me = you) and "
+    "since_minutes (default 240; 20160 = 14 days): all look at every message in the window, then limit "
+    "(default 50, max 500) and max_tokens (0 = 2000 when short) keep the newest. A cut_off line says how many "
+    "are missing; offset skips that many of the newest to read on. Short by default: at, author, text, chat "
+    "when there are several, attachments. full=true gives every field: {chat, "
+    "chat_id, author, self, at, epoch_ms, message_id, text, file_only?, attachments?}. "
+    "attachments: [{kind: 'image', path, mime, size, source_id, url, alt}] (path is a "
+    "local copy when the app has the image cached, else null) and {kind: 'file', name, type, path: null, "
+    "preview} (never the file itself); a message that is only a file has the text '[file: name]'. "
+    "fetch_images=true also fetches images the cache lacks through the running Teams app's DevTools port "
+    "(`whosaid teams launch`; a read-only GET, nothing typed or sent) and adds "
+    "images_fetch: {port, attempted, fetched, failed, error}. action='chats': conversations with a "
     "message in the window, newest first: {ok, chats: [{chat, chat_id, kind, messages, members, "
-    "last_at, last_from, last_text, last_file_only?}]}. With a workspace (argument or WHOSAID_WORKSPACE), chats keep "
-    "the names their ingested folders use. A first read takes a few seconds; repeats while Teams "
-    "has written nothing new are instant. Read-only: `whosaid teams sync` (or the watcher with "
+    "last_at, last_from, last_text, last_file_only?}]}. With a workspace, chats keep "
+    "the names their ingested folders use. Read-only: `whosaid teams sync` (or the watcher with "
     "[teams] live_cache = true) is what writes these into the workspace."
 )
+
+_MESSAGE_CHARS = 1000    # a longer chat message is cut in a short answer
+
+
+def _short_message(m: dict, several: bool) -> dict:
+    text = m.get("text") or ""
+    if len(text) > _MESSAGE_CHARS:
+        text = f"{text[:_MESSAGE_CHARS]} … [{len(text) - _MESSAGE_CHARS} more characters, full=true]"
+    out = {"at": m.get("at"), "author": m.get("author"), "text": text}
+    if m.get("self"):
+        out["self"] = True
+    if several:
+        out["chat"] = m.get("chat")
+    if m.get("attachments"):
+        out["attachments"] = [{k: v for k, v in a.items() if v not in (None, "", [])} for a in m["attachments"]]
+    return out
 
 
 @mcp.tool(name="whosaid_teams_live", description=_DESC_TEAMS_LIVE,
           annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
 def whosaid_teams_live(action: Literal["messages", "chats"] = "messages", chat: Optional[str] = None,
                        since_minutes: int = 240, limit: int = 50, workspace: Optional[str] = None,
-                       fetch_images: bool = False) -> dict:
+                       fetch_images: bool = False, text: str = "", person: str = "", offset: int = 0,
+                       max_tokens: int = 0, full: bool = False) -> dict:
     """Newest Teams chat messages (or chats) from the local Teams cache."""
     import teams_cache
+    offset, err = _whole_number(offset, "offset", 0)
+    if err:
+        return err
+    room, err = _token_limit(max_tokens, full)
+    if err:
+        return err
     ws = None
     if (workspace or "").strip() or os.environ.get("WHOSAID_WORKSPACE", "").strip():
         ws, err = _resolve_ws(workspace)
@@ -3927,12 +4157,29 @@ def whosaid_teams_live(action: Literal["messages", "chats"] = "messages", chat: 
     try:
         if action == "chats":
             return teams_cache.chats(since_ms, ws)
-        return teams_cache.messages(chat, since_ms, max(1, min(int(limit), 500)), ws, images=True,
-                                    fetch_images=bool(fetch_images))
+        res = teams_cache.messages(chat, since_ms, max(1, min(int(limit), 500)), ws, images=True,
+                                   fetch_images=bool(fetch_images), text=text, person=person, offset=offset)
     except teams_cache.CacheError as exc:
         return _ws_error(str(exc), "install and sign in to the new Teams desktop app on this Mac, or set "
                          "WHOSAID_TEAMS_CACHE to its IndexedDB directory; `whosaid teams cache-status` checks",
                          category="teams_cache")
+    rows = res["messages"]
+    if not full:
+        rows = [_short_message(m, len(res["chats"]) > 1) for m in rows]
+        res = {k: res[k] for k in ("ok", "newest_message_at", "chats", "total", "count", "images_fetch") if k in res}
+
+    def answer(n: int) -> dict:
+        cut = teams_cache.cut_off(res["total"], n, offset, f": pass offset={offset + n} for them, or narrow the search")
+        return {"ok": True, **({"cut_off": cut} if cut else {}), **res, "count": n, "messages": rows[len(rows) - n:]}
+
+    n = len(rows)
+    out = answer(n)
+    while room and n and _answer_chars(out) > room:
+        n -= 1
+        out = answer(n)
+    if rows and not n:
+        out["note"] = "the next message alone is over max_tokens: raise it" + (" or drop full" if full else "")
+    return out
 
 
 _DESC_TEAMS_CALENDAR = (

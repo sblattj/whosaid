@@ -266,17 +266,22 @@ def test_search(ws: Path, fake: FakeRunner) -> None:
     out = mcp_server.whosaid_search("rollout checklist")
     script, args, _ = fake.last()
     check(script == "search.py", f"search must shell search.py: {script}")
-    check(args == ["query", w, "rollout checklist", "--mode", "hybrid", "-k", "10"], f"default argv: {args}")
+    check(args[:7] == ["find", w, "--q=rollout checklist", "--mode", "hybrid", "-k", "10"]
+          and args[7] == "--max-chars" and 7000 < int(args[8]) <= 8000 and len(args) == 9, f"default argv: {args}")
     check(out["count"] == 1 and out["hits"][0]["speaker"] == "Bob_Example", f"hits pass through: {out}")
     check(out["mode"] == "hybrid" and "engine" not in out, f"engine only when reported: {out}")
+    check("next_step" not in out, "a short answer has no advice")
+    fake.queue.append(([{"meeting": "2026-01-05-0900", "text": "x"}], None))
+    out = mcp_server.whosaid_search("rollout checklist", full=True)
+    check(fake.last()[1][7:] == ["--full"], f"full argv, no size limit: {fake.last()[1]}")
     check("whosaid_context" in out["next_step"], "next_step must point at whosaid_context")
 
     fake.queue.append(({"engine": "fts5", "hits": []}, None))
     out = mcp_server.whosaid_search(" rollout ", mode="exact", speaker="Bob_Example",
                                     meeting="2026-01-05-0900", k=3)
     _, args, _ = fake.last()
-    check(args == ["query", w, "rollout", "--mode", "exact", "-k", "3",
-                   "--speaker", "Bob_Example", "--meeting", "2026-01-05-0900"], f"filter argv: {args}")
+    check(args[:7] == ["find", w, "--q=rollout", "--mode", "exact", "-k", "3"]
+          and {"--speaker=Bob_Example", "--meeting=2026-01-05-0900"} <= set(args), f"filter argv: {args}")
     check(out["engine"] == "fts5" and out["count"] == 0 and out["hits"] == [], f"dict payload: {out}")
     check("whosaid_workspace_status" in out["next_step"], "empty result must suggest the status tool")
 
@@ -296,7 +301,7 @@ def test_search(ws: Path, fake: FakeRunner) -> None:
 
     fake.queue.append(([], None))
     out = mcp_server.whosaid_search("x", k="5")
-    check(fake.last()[1][-1] == "5" and out["ok"], "numeric-string k is coerced")
+    check(fake.last()[1][5:7] == ["-k", "5"] and out["ok"], "numeric-string k is coerced")
 
     err = {"ok": False, "error": "whosaid: no index in ws", "hint": f"run: whosaid index {w}"}
     fake.queue.append((None, err))
@@ -458,7 +463,7 @@ def test_worklist(ws: Path, fake: FakeRunner) -> None:
                "items": [{"id": "CM-001", "source": "commitments", "tier": "P1", "score": 5,
                           "why": ["boss"], "text": "send the deck", "status": "open"}]}
     fake.queue.append((payload, None))
-    out = mcp_server.whosaid_worklist()
+    out = mcp_server.whosaid_worklist(full=True)
     script, args, _ = fake.last()
     check(script == "workspace.py" and args == ["worklist", w, "--owner", "me"], f"worklist argv: {script} {args}")
     check(out["ok"] is True and out["owner"] == "Alice_Example", f"worklist owner: {out}")
@@ -466,22 +471,22 @@ def test_worklist(ws: Path, fake: FakeRunner) -> None:
     check(out["generated_from"] == ["2026-01-05-0900"], f"worklist generated_from: {out}")
 
     fake.queue.append(({"owner": "Bob_Example", "generated_from": [], "items": []}, None))
-    out = mcp_server.whosaid_worklist(owner=" Bob_Example ")
+    out = mcp_server.whosaid_worklist(owner=" Bob_Example ", full=True)
     check(fake.last()[1] == ["worklist", w, "--owner", "Bob_Example"], f"worklist owner argv: {fake.last()[1]}")
     check(out["count"] == 0 and out["items"] == [], f"empty worklist: {out}")
 
     fake.queue.append(({"owner": "Alice_Example", "generated_from": [], "items": []}, None))
-    mcp_server.whosaid_worklist(owner="   ")
+    mcp_server.whosaid_worklist(owner="   ", full=True)
     check(fake.last()[1][-1] == "me", "blank owner falls back to me")
 
     fake.queue.append((None, {"ok": False, "error": "worklist: no owner", "hint": "run: whosaid index x"}))
-    out = mcp_server.whosaid_worklist()
+    out = mcp_server.whosaid_worklist(full=True)
     check(out["ok"] is False and out["error"] == "worklist: no owner", f"worklist error passthrough: {out}")
     check("owner=" in out["hint"] and "whosaid index" not in out["hint"], f"worklist hint names owner=, not the index: {out['hint']}")
     check("builds the corpora" not in out["hint"], f"corpora exist: no rebuild advice (#113): {out['hint']}")
 
     before = len(fake.calls)
-    out = mcp_server.whosaid_worklist(workspace=str(ws.parent / "nope"))
+    out = mcp_server.whosaid_worklist(workspace=str(ws.parent / "nope"), full=True)
     check(out["ok"] is False and len(fake.calls) == before, "bad workspace never reaches the runner")
 
 
@@ -642,7 +647,7 @@ def test_worklist_paging(ws: Path, fake: FakeRunner) -> None:
 
     # tier filter: normalized case-insensitively, applied in the tool (CLI argv unchanged)
     fake.queue.append((payload, None))
-    out = mcp_server.whosaid_worklist(tier="p1")
+    out = mcp_server.whosaid_worklist(tier="p1", full=True)
     check(fake.last()[1] == ["worklist", w, "--owner", "me"], f"tier filters in the tool, not the CLI: {fake.last()[1]}")
     check(out["ok"] is True and out["total"] == 2 and out["count"] == 2 and out["tier"] == "P1",
           f"tier filter: {out}")
@@ -651,20 +656,20 @@ def test_worklist_paging(ws: Path, fake: FakeRunner) -> None:
 
     # limit + offset walk the ranked list in order, one page at a time
     fake.queue.append((payload, None))
-    out = mcp_server.whosaid_worklist(limit=2)
+    out = mcp_server.whosaid_worklist(limit=2, full=True)
     check([it["id"] for it in out["items"]] == ["CM-000", "CM-001"] and out["total"] == 6 and out["limit"] == 2,
           f"first page: {out}")
     check(out["omitted"] == 4 and "offset=2" in out["hint"], f"omitted + hint: {out}")
     fake.queue.append((payload, None))
-    out = mcp_server.whosaid_worklist(limit=2, offset=2)
+    out = mcp_server.whosaid_worklist(limit=2, offset=2, full=True)
     check([it["id"] for it in out["items"]] == ["CM-002", "CM-003"] and out["offset"] == 2 and out["omitted"] == 2,
           f"second page: {out}")
     fake.queue.append((payload, None))
-    out = mcp_server.whosaid_worklist(offset=4)
+    out = mcp_server.whosaid_worklist(offset=4, full=True)
     check([it["id"] for it in out["items"]] == ["CM-004", "CM-005"] and "omitted" not in out and out["limit"] == 50,
           f"offset alone uses the default cap: {out}")
     fake.queue.append((payload, None))
-    out = mcp_server.whosaid_worklist(offset=6)
+    out = mcp_server.whosaid_worklist(offset=6, full=True)
     check(out["items"] == [] and out["count"] == 0 and out["total"] == 6 and "omitted" not in out,
           f"offset past the end: {out}")
 
@@ -679,7 +684,7 @@ def test_worklist_paging(ws: Path, fake: FakeRunner) -> None:
     big = {"owner": "Alice_Example", "generated_from": [],
            "items": [dict(items[4], id=f"CM-{i:03d}") for i in range(60)]}
     fake.queue.append((big, None))
-    out = mcp_server.whosaid_worklist()
+    out = mcp_server.whosaid_worklist(full=True)
     check(out["count"] == 50 and out["omitted"] == 10 and out["total"] == 60 and out["limit"] == 50,
           f"default cap: count={out['count']} total={out['total']} omitted={out.get('omitted')}")
     check("offset=50" in out["hint"], f"hint must point at the next page: {out.get('hint')}")
@@ -688,17 +693,17 @@ def test_worklist_paging(ws: Path, fake: FakeRunner) -> None:
 
     big["items"] *= 3
     fake.queue.append((big, None))
-    out = mcp_server.whosaid_worklist(offset=50)
+    out = mcp_server.whosaid_worklist(offset=50, full=True)
     check(out["count"] == 50 and out["next_offset"] == 100 and out["omitted"] == 80,
           f"later worklist pages are also bounded: {out['count']}")
 
     # invalid params: clean error dicts, never reaching the runner
     before = len(fake.calls)
-    out = mcp_server.whosaid_worklist(tier="urgent")
+    out = mcp_server.whosaid_worklist(tier="urgent", full=True)
     check(out["ok"] is False and "tier" in out["error"] and "P1" in out["hint"], f"invalid tier: {out}")
-    out = mcp_server.whosaid_worklist(limit=0)
+    out = mcp_server.whosaid_worklist(limit=0, full=True)
     check(out["ok"] is False and "limit" in out["error"], f"limit=0: {out}")
-    out = mcp_server.whosaid_worklist(offset=-3)
+    out = mcp_server.whosaid_worklist(offset=-3, full=True)
     check(out["ok"] is False and "offset" in out["error"], f"negative offset: {out}")
     check(len(fake.calls) == before, "invalid params never reach the runner")
 
@@ -806,14 +811,14 @@ def test_tracking_reads_and_cache(tmp: Path, fake: FakeRunner) -> None:
                                      "corpora": workspace.corpora_digests(ws)}))
     save_cache(cached_row)
     out = mcp_server.whosaid_worklist(workspace=str(ws), use_cache=True, accepted_only=True,
-                                    kind="explicit_commitment", status="delivered")
+                                    kind="explicit_commitment", status="delivered", full=True)
     check(out["ok"] and not out["stale"] and out["accepted_count"] == 1, f"fresh tracking cache: {out}")
     token = out["snapshot_token"]
     ledger = ws / "_tracking.json"
     old_stat = ledger.stat()
     ledger.write_text(ledger.read_text() + "\n")
     os.utime(ledger, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns))
-    out = mcp_server.whosaid_worklist(workspace=str(ws), use_cache=True)
+    out = mcp_server.whosaid_worklist(workspace=str(ws), use_cache=True, full=True)
     check(out["stale"] and out["snapshot_token"] != token, "ledger content invalidates cache even with unchanged mtime")
     save_cache(cached_row)
     token = mcp_server._snapshot_token(ws)
@@ -821,17 +826,17 @@ def test_tracking_reads_and_cache(tmp: Path, fake: FakeRunner) -> None:
     old_stat = config.stat()
     config.write_text(config.read_text() + "\n# changed\n")
     os.utime(config, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns))
-    out = mcp_server.whosaid_worklist(workspace=str(ws), use_cache=True)
+    out = mcp_server.whosaid_worklist(workspace=str(ws), use_cache=True, full=True)
     check(out["stale"] and mcp_server._snapshot_token(ws) != token, "config content changes freshness and page snapshot")
 
-    out = mcp_server.whosaid_worklist(workspace=str(ws), use_cache=True, as_of="2026-01-03")
+    out = mcp_server.whosaid_worklist(workspace=str(ws), use_cache=True, as_of="2026-01-03", full=True)
     check(out.get("category") == "incompatible_cache", f"current cache cannot answer historical status: {out}")
     fake.queue.append((None, {"ok": False, "category": "timeout", "error": "timed out", "phase": "rank", "hint": ""}))
-    out = mcp_server.whosaid_worklist(workspace=str(ws), as_of="2026-01-03")
+    out = mcp_server.whosaid_worklist(workspace=str(ws), as_of="2026-01-03", full=True)
     check(out.get("category") == "timeout" and "cached" not in out
           and out["cache_error"]["category"] == "incompatible_cache", f"historical timeout never attaches current state: {out}")
     save_cache({"id": "CM-001", "status": "open"})
-    out = mcp_server.whosaid_worklist(workspace=str(ws), use_cache=True, accepted_only=True)
+    out = mcp_server.whosaid_worklist(workspace=str(ws), use_cache=True, accepted_only=True, full=True)
     check(out.get("category") == "incompatible_cache", f"old extraction cache cannot assert accepted ownership: {out}")
 
 
@@ -1018,11 +1023,11 @@ def test_worklist_diagnostics(tmp: Path) -> None:
         # 1) missing corpora: its own category, the only path that says roll-up, no subprocess
         mcp_server._run_ws = never
         bare = new_ws("bare", corpora=False)
-        out = mcp_server.whosaid_worklist(workspace=str(bare))
+        out = mcp_server.whosaid_worklist(workspace=str(bare), full=True)
         print("example missing_corpora:", json.dumps(out))
         check(out["ok"] is False and out.get("category") == "missing_corpora", f"missing corpora category: {out}")
         check("whosaid roll-up" in out["hint"] and "--action-items" in out["hint"], f"missing corpora hint: {out}")
-        out = mcp_server.whosaid_worklist(workspace=str(bare), use_cache=True)
+        out = mcp_server.whosaid_worklist(workspace=str(bare), use_cache=True, full=True)
         check(out.get("category") == "missing_corpora", f"use_cache without corpora is missing_corpora too: {out}")
         mcp_server._run_ws = saved_runner
 
@@ -1040,7 +1045,7 @@ def test_worklist_diagnostics(tmp: Path) -> None:
         mcp_server.WORKSPACE_PY = slow
         mcp_server.WS_TIMEOUT = 0.8
         ws = new_ws("delayed", corpora=True)
-        out = mcp_server.whosaid_worklist(workspace=str(ws), owner="Alice_Example")
+        out = mcp_server.whosaid_worklist(workspace=str(ws), owner="Alice_Example", full=True)
         print("example timeout (no cache):", json.dumps(out))
         check(out["ok"] is False and out.get("category") == "timeout", f"timeout category: {out}")
         check(out.get("phase") == "match Alice_Example", f"timeout names the last phase: {out}")
@@ -1054,7 +1059,7 @@ def test_worklist_diagnostics(tmp: Path) -> None:
             "print('whosaid: phase: prime ' + sys.argv[4], file=sys.stderr, flush=True)\n"
             "time.sleep(6)\n"
         )
-        out = mcp_server.whosaid_worklist(workspace=str(ws), owner="Alice_Example")
+        out = mcp_server.whosaid_worklist(workspace=str(ws), owner="Alice_Example", full=True)
         check(out.get("category") == "timeout" and out.get("phase") == "prime Alice_Example", f"prime phase: {out}")
         check("source identity" in out["hint"] and "do not call an embedding model" in out["hint"], f"prime-phase hint: {out}")
 
@@ -1073,15 +1078,15 @@ def test_worklist_diagnostics(tmp: Path) -> None:
         # recorded digests win over mtimes: same content but an older file is still fresh,
         # a newer file built from other content is stale
         write_cache(ws, -60, digests="match")
-        out = mcp_server.whosaid_worklist(workspace=str(ws), owner="Alice_Example")
+        out = mcp_server.whosaid_worklist(workspace=str(ws), owner="Alice_Example", full=True)
         check((out.get("cached") or {}).get("stale") is False, f"matching digests: fresh despite mtime: {out}")
         write_cache(ws, +60, digests="mismatch")
-        out = mcp_server.whosaid_worklist(workspace=str(ws), owner="Alice_Example")
+        out = mcp_server.whosaid_worklist(workspace=str(ws), owner="Alice_Example", full=True)
         check((out.get("cached") or {}).get("stale") is True, f"other digests: stale despite mtime: {out}")
 
         # 4) timeout + a legacy cache without complete source coverage: stale true
         write_cache(ws, -60)
-        out = mcp_server.whosaid_worklist(workspace=str(ws), owner="Alice_Example", tier="p1")
+        out = mcp_server.whosaid_worklist(workspace=str(ws), owner="Alice_Example", tier="p1", full=True)
         print("example timeout + stale cache:", json.dumps(out))
         cached = out.get("cached") or {}
         check(cached.get("stale") is True, f"stale cache: {out}")
@@ -1089,7 +1094,7 @@ def test_worklist_diagnostics(tmp: Path) -> None:
 
         # 5) use_cache=true: the cached result directly, never the subprocess
         mcp_server._run_ws = never
-        out = mcp_server.whosaid_worklist(workspace=str(ws), use_cache=True, limit=1)
+        out = mcp_server.whosaid_worklist(workspace=str(ws), use_cache=True, limit=1, full=True)
         print("example use_cache:", json.dumps(out))
         check(out["ok"] is True and out.get("source") == "cache" and out.get("stale") is True, f"use_cache: {out}")
         check(out["generated_at"] == "2026-01-06T10:00:00+00:00" and out["owner"] == "Alice_Example", f"use_cache meta: {out}")
@@ -1097,7 +1102,7 @@ def test_worklist_diagnostics(tmp: Path) -> None:
 
         # 6) use_cache=true with no cache file: no_cache, still no subprocess
         (ws / "_WORKLIST-Alice_Example.json").unlink()
-        out = mcp_server.whosaid_worklist(workspace=str(ws), use_cache=True)
+        out = mcp_server.whosaid_worklist(workspace=str(ws), use_cache=True, full=True)
         print("example no_cache:", json.dumps(out))
         check(out["ok"] is False and out.get("category") == "no_cache", f"no_cache: {out}")
         check("_WORKLIST-Alice_Example.json" in out["error"], f"no_cache names the file: {out}")

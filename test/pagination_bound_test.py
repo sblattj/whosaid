@@ -76,10 +76,10 @@ class PaginationBoundTest(unittest.TestCase):
         rows = [{"id": f"CM-{i:03d}", "tier": "P1", "text": f"Review task {i}"}
                 for i in range(1, 251)]
         self.runner.return_value = ({"owner": "Owner_Example", "items": rows}, None)
-        first = mcp_server.whosaid_worklist(workspace=self.workspace.name)
+        first = mcp_server.whosaid_worklist(workspace=self.workspace.name, full=True)
         self.assertTrue(first["ok"], first)
         self.assertEqual(first["count"], 50)
-        second = mcp_server.whosaid_worklist(workspace=self.workspace.name, offset=first["count"])
+        second = mcp_server.whosaid_worklist(workspace=self.workspace.name, full=True, offset=first["count"])
         self.assertTrue(second["ok"], second)
         self.assertEqual(second["count"], 50,
                          "worklist offset without a limit must keep the 50-item bound")
@@ -87,7 +87,7 @@ class PaginationBoundTest(unittest.TestCase):
         self.assertEqual(second["next_offset"], 100)
         self.assertEqual(second["omitted"], 150)
         self.assertEqual([row["id"] for row in second["items"]], [row["id"] for row in rows[50:100]])
-        explicit = mcp_server.whosaid_worklist(workspace=self.workspace.name, limit=75, offset=50)
+        explicit = mcp_server.whosaid_worklist(workspace=self.workspace.name, full=True, limit=75, offset=50)
         self.assertEqual(explicit["count"], 75)
         self.assertEqual(explicit["limit"], 75)
         self.assertEqual(explicit["next_offset"], 125)

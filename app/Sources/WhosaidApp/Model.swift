@@ -313,7 +313,7 @@ final class AppModel {
     defer { searching = false }
     searchError = nil
     do {
-      let r = try await mcp.call("whosaid_search", ["workspace": .string(ws), "query": .string(q), "k": .number(25)], timeout: 60)
+      let r = try await mcp.call("whosaid_search", ["workspace": .string(ws), "query": .string(q), "k": .number(25), "posts": .bool(true), "full": .bool(true)], timeout: 60)
       searchHits = r["hits"]?.array ?? []
       if r["ok"]?.bool == false { searchError = r["error"]?.string ?? "search failed" }
       searchPick = searchHits.isEmpty ? nil : 0
@@ -377,7 +377,7 @@ final class AppModel {
     guard let ws = paths.workspace, let mcp else { return }
     trackingError = nil
     do {
-      let r = try await mcp.call("whosaid_worklist", ["owner": .string("me"), "limit": .number(500), "workspace": .string(ws)], timeout: 90)
+      let r = try await mcp.call("whosaid_worklist", ["owner": .string("me"), "limit": .number(500), "workspace": .string(ws), "full": .bool(true)], timeout: 90)
       if r["ok"]?.bool == false { trackingError = r["error"]?.string ?? "worklist failed" }
       worklist = (r["items"]?.array ?? []).compactMap(TrackedItem.init)
       let s = try await mcp.call("whosaid_tracking_suggestions", ["owner": .string("me"), "workspace": .string(ws)], timeout: 90)

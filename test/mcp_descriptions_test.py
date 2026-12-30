@@ -273,13 +273,13 @@ def main() -> None:
           "worklist desc must explain completed history, tiers and the cached file")
     wprops = dumps["whosaid_worklist"]["inputSchema"]["properties"]
     check(set(wprops) == {"owner", "workspace", "tier", "limit", "offset", "compact", "use_cache",
-                          "kind", "status", "accepted_only", "as_of"},
+                          "kind", "status", "accepted_only", "as_of", "since", "old", "max_tokens", "full"},
           f"worklist params: {sorted(wprops)}")
     check(wprops["use_cache"].get("default") is False, f"use_cache defaults off (#113): {wprops['use_cache']}")
     check(all(t in d_worklist for t in ("use_cache", "missing_corpora", "timeout", "stale", "_WORKLIST-<Owner>.json")),
           "worklist desc must document use_cache, the error categories and the cache file (#113)")
     check(wprops["owner"].get("default") == "me", f"worklist owner default must be me: {wprops['owner']}")
-    check(wprops["offset"].get("default") == 0 and wprops["compact"].get("default") is False,
+    check(wprops["offset"].get("default") == 0 and wprops["compact"].get("default", 0) is None,  # nothing given = short
           f"worklist paging defaults: offset={wprops.get('offset')} compact={wprops.get('compact')}")
     check(all(p in d_worklist.lower() for p in ("tier", "limit", "offset", "compact")),
           "worklist desc must document the tier/limit/offset/compact params")

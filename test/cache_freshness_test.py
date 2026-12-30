@@ -54,7 +54,7 @@ class CacheFreshnessTests(unittest.TestCase):
         return workspace.write_worklist_cache(self.cache, payload or self.payload, workspace.corpora_digests(self.ws))
 
     def read_cache(self):
-        result = mcp_server.whosaid_worklist(workspace=str(self.ws), owner="Alpha_Example", use_cache=True)
+        result = mcp_server.whosaid_worklist(workspace=str(self.ws), owner="Alpha_Example", use_cache=True, full=True)
         self.assertTrue(result["ok"], result)
         self.assertEqual("cache", result["source"])
         return result

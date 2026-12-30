@@ -1373,8 +1373,13 @@ def _meta(data: dict) -> dict:
 def messages(chat: str | None = None, since_ms: int | None = None, limit: int | None = 50,
              ws: Path | None = None, exact: bool = False, path=None, channels: bool = False,
              images: bool = False, fetch_images: bool = False, port: int | None = None,
-             fetcher: TeamsFetcher | None = None) -> dict:
+             fetcher: TeamsFetcher | None = None, *, text: str | None = None, person: str | None = None,
+             offset: int = 0) -> dict:
     """Newest messages, oldest first, optionally of chats whose name matches `chat`.
+
+    text keeps messages that hold all of its words, person those by an author whose name contains it ("me" and
+    "you" are the account's own); both look at every message in the window, before limit cuts to the newest.
+    offset skips that many of the newest, to read on where a cut answer stopped.
 
     A message with inline images carries attachments: [{kind, path, mime, size, source_id,
     url, alt}], one per image in order, then one {kind: 'file', name, type, preview} per attached file
@@ -1387,6 +1392,8 @@ def messages(chat: str | None = None, since_ms: int | None = None, limit: int | 
     cname = name_chats(data, ws)
     want = (chat or "").strip().lower()
     rows = []
+    words = (text or "").lower().split()
+    who = " ".join((person or "").replace("_", " ").lower().split())
     if fetch_images and fetcher is None:
         import teams_live_transcript as tlt
         fetcher = TeamsFetcher(port if port is not None else tlt.resolve_port(None))
@@ -1401,9 +1408,16 @@ def messages(chat: str | None = None, since_ms: int | None = None, limit: int | 
         n = cname.get(m["chat_id"], m["chat_id"])
         if want and not ((n.lower() == want) if exact else (want in n.lower() or want == m["chat_id"].lower())):
             continue
+        if words and not all(w in m["text"].lower() for w in words):
+            continue
+        if who and not (m["self"] if who in ("me", "you") else
+                        who in " ".join((m["author"] or "").replace("_", " ").lower().split())):
+            continue
         rows.append({**m, "chat": n, "at": _iso(m["epoch_ms"]),
                      **({"account": data["account"]} if data.get("account") else {})})
     total = len(rows)
+    if offset:
+        rows = rows[:-int(offset)]
     if limit:
         rows = rows[-int(limit):]
     try:
@@ -1548,10 +1562,25 @@ def read_members_file(path: str) -> list[str]:
 
 # ---- CLI -------------------------------------------------------------------------------
 
-def _print_messages(res: dict) -> None:
+def cut_off(total: int, count: int, offset: int = 0, how: str = "") -> str | None:
+    """The line that says messages are missing from an answer, None when it holds all of them."""
+    if total - offset - count <= 0 and not offset:
+        return None
+    older = max(0, total - offset - count)
+    say = f"SHOWN {count} of {total} messages"
+    if offset:
+        say += f"; {min(offset, total)} newer skipped"
+    if older:
+        say += f"; {older} OLDER LEFT OUT{how}"
+    return say
+
+
+def _print_messages(res: dict, cut: str | None = None) -> None:
     age = "cached" if res.get("cached") else f"read in {res.get('read_seconds')}s"
     print(f"# Teams cache: newest message {res.get('newest_message_at')}, {age}; "
           f"{res['count']} of {res['total']} message(s)")
+    if cut:
+        print(f"# {cut}")
     by_chat = len(res["chats"]) > 1
     for m in res["messages"]:
         local = datetime.fromtimestamp(m["epoch_ms"] / 1000).strftime("%m-%d %H:%M")
@@ -1562,6 +1591,8 @@ def _print_messages(res: dict) -> None:
         if files and not m.get("file_only"):
             text += " " + file_label(files)
         print(f"{head}: {text}")
+    if cut:
+        print(f"# {cut}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1570,7 +1601,10 @@ def main(argv: list[str] | None = None) -> int:
     pl = sub.add_parser("live", help="newest messages from the local Teams cache")
     pl.add_argument("--chat", help="chat name (case-insensitive substring) or chat id")
     pl.add_argument("--since", default=None, help="90m, 2h, 3d, 1w or ISO (default 2h; 14d with --chat)")
-    pl.add_argument("--limit", type=int, default=50)
+    pl.add_argument("--limit", type=int, default=50, help="how many of the newest to show (default 50, 0 = all)")
+    pl.add_argument("--text", default=None, help="only messages that hold all of these words")
+    pl.add_argument("--from", dest="person", default=None, metavar="NAME",
+                    help="only messages by this person (part of the name; me = you)")
     pl.add_argument("--fetch-images", action="store_true",
                     help="fetch inline images the app's cache lacks through the running Teams app's "
                          "DevTools port (read-only GET; start it with `whosaid teams launch`)")
@@ -1639,19 +1673,25 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"whosaid teams live: {e}", file=sys.stderr)
                     return 2
             res = messages(a.chat, since, a.limit, ws, path=a.cache, channels=a.channels, images=True,
-                           fetch_images=a.fetch_images, port=port)
+                           fetch_images=a.fetch_images, port=port, text=a.text, person=a.person)
+            cut = cut_off(res["total"], res["count"], how=": --limit 0 shows all; --text, --from or --chat narrow it")
             fx = res.get("images_fetch")
             if fx and not a.json and (fx["error"] or fx["failed"]):
                 print(f"whosaid teams live: --fetch-images: {fx['error'] or str(len(fx['failed'])) + ' image(s) not fetched'}",
                       file=sys.stderr)
             if a.json:
                 print(json.dumps(res, indent=2, ensure_ascii=False))
-            elif a.chat and not res["messages"]:
-                print(f"no messages in a chat matching {a.chat!r} since {_iso(since)} "
+                if cut:
+                    print(f"whosaid teams live: {cut}", file=sys.stderr)
+            elif (a.chat or a.text or a.person) and not res["messages"]:
+                asked = [f"in a chat matching {a.chat!r}"] if a.chat else []
+                asked += [f"from {a.person!r}"] if a.person else []
+                asked += [f"with {a.text!r}"] if a.text else []
+                print(f"no messages {' '.join(asked)} since {_iso(since)} "
                       "(see `whosaid teams chats`)", file=sys.stderr)
                 return 1
             else:
-                _print_messages(res)
+                _print_messages(res, cut)
             return 0
         if a.cmd == "chats":
             res = chats(parse_since(a.since, "7d"), ws, path=a.cache, channels=a.channels)
