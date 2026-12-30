@@ -1,0 +1,25 @@
+{
+  "about": "Seven made-up searches over the made-up workspace short_answers_set.py builds. A right line counts as found when a hit comes from the same meeting and its text (joined or cut) holds these words, compared in lower case without punctuation.",
+  "searches": [
+    {"id": "short-speaker", "args": {"query": "rollback checklist", "speaker": "Dana Example"},
+     "right": [["2026-05-19-1000", "I will own the rollback checklist and walk everyone through it"],
+               ["2026-06-09-1400", "The rollback checklist now covers the database step too"]]},
+    {"id": "long-export", "args": {"query": "what did the team decide about moving the nightly export to the new storage bucket"},
+     "right": [["2026-05-26-1000", "We decided the nightly export moves to the new storage bucket after the audit"],
+               ["2026-06-16-1000", "The export is writing to the new bucket every night since Monday"]]},
+    {"id": "long-certificate", "args": {"query": "who is going to renew the signing certificate before the holiday freeze starts"},
+     "right": [["2026-06-02-1000", "Farah will renew the signing certificate a week before the freeze"]]},
+    {"id": "quoted-phrase", "args": {"query": "\"feature freeze\"", "mode": "exact"},
+     "right": [["2026-06-02-1000", "The feature freeze starts on the twenty second"],
+               ["2026-06-10-0912", "is the feature freeze also for the docs site"]]},
+    {"id": "either-word", "args": {"query": "canary OR bluegreen"},
+     "right": [["2026-04-21-1000", "I would start with a canary at five percent"],
+               ["2026-05-12-1000", "Bluegreen costs us a second cluster"]]},
+    {"id": "long-latency", "args": {"query": "what matters most right now for making the search page latency better"},
+     "right": [["2026-06-23-1000", "For search latency the thing that matters now is the cold cache"],
+               ["2026-06-24-0905", "search page latency is back under half a second with the warm cache"]]},
+    {"id": "chat-twice", "args": {"query": "invoice rounding"},
+     "right": [["2026-06-17-0931", "the invoice rounding fix is in review"],
+               ["2026-06-23-1000", "Invoice rounding is wrong for refunds only"]]}
+  ]
+}

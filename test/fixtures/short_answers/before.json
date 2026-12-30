@@ -1,0 +1,83 @@
+{
+  "searches": {
+    "short-speaker": {
+      "tokens": 1543,
+      "hits": 10,
+      "places": [
+        2,
+        1
+      ],
+      "seconds": 0.13
+    },
+    "long-export": {
+      "tokens": 1782,
+      "hits": 10,
+      "places": [
+        1,
+        null
+      ],
+      "seconds": 0.14
+    },
+    "long-certificate": {
+      "tokens": 2065,
+      "hits": 10,
+      "places": [
+        1
+      ],
+      "seconds": 0.14
+    },
+    "quoted-phrase": {
+      "tokens": 377,
+      "hits": 2,
+      "places": [
+        2,
+        1
+      ],
+      "seconds": 0.08
+    },
+    "either-word": {
+      "tokens": 1370,
+      "hits": 10,
+      "places": [
+        3,
+        1
+      ],
+      "seconds": 0.13
+    },
+    "long-latency": {
+      "tokens": 1499,
+      "hits": 10,
+      "places": [
+        null,
+        null
+      ],
+      "seconds": 0.14
+    },
+    "chat-twice": {
+      "tokens": 1630,
+      "hits": 10,
+      "places": [
+        9,
+        1
+      ],
+      "seconds": 0.13
+    }
+  },
+  "tools": {
+    "all": 80614,
+    "gateway": 7564,
+    "instructions": 2039,
+    "whosaid_search": 1376,
+    "whosaid_worklist": 2202,
+    "whosaid_teams_live": 2587
+  },
+  "worklist": {
+    "tokens": 15362,
+    "items": 50,
+    "total": 240,
+    "real_work_in_first_10": 1
+  },
+  "search_tokens": 10266,
+  "right_lines": 13,
+  "right_found": 10
+}
