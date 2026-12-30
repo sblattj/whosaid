@@ -20,7 +20,6 @@ sends transcript text to Anthropic when ingest drafts action items.)
 from __future__ import annotations
 
 import hashlib
-import itertools
 import json
 import os
 import re
@@ -31,6 +30,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated, Literal, Optional, Union
@@ -4147,11 +4147,17 @@ _MESSAGE_CHARS = 1000    # a longer chat message is cut in a short answer
 def _message_part(text: str, words: list) -> str:
     """At most _MESSAGE_CHARS of a long message: its start, or the part that holds the most words of the filter."""
     low, start = text.lower(), 0
-    found = [(m.start(), n) for n, w in enumerate(words) for m in itertools.islice(w.finditer(low), 200)]
+    found = sorted((m.start(), n) for n, w in enumerate(words) for m in w.finditer(low))
     if len({n for at, n in found if at < _MESSAGE_CHARS - 40}) < len(words):
-        room = _MESSAGE_CHARS - 100
-        start = max(0, max((at for at, _n in sorted(found)), default=0,
-                           key=lambda at: len({n for a, n in found if at <= a < at + room})) - 60)
+        inside, best, left = Counter(), 0, 0    # one window moved over every match
+        for at, n in found:
+            inside[n] += 1
+            while at - found[left][0] >= _MESSAGE_CHARS - 100:
+                inside[found[left][1]] -= 1
+                inside += Counter()    # drops the words that are out
+                left += 1
+            if len(inside) > best:
+                best, start = len(inside), max(0, found[left][0] - 60)
         start = min(start, len(text) - _MESSAGE_CHARS)
     return (f"{'… ' if start else ''}{text[start:start + _MESSAGE_CHARS]} … "
             f"[{len(text) - _MESSAGE_CHARS} more characters, full=true]")

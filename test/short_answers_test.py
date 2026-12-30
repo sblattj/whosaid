@@ -778,6 +778,10 @@ class TeamsLive(unittest.TestCase):
         got = self.live(text="crane order")["messages"][-1]["text"]
         self.assertIn("the crane order is late", got, "the part that matched is shown")
         self.assertIn(f"[{len(self.messages[80]['text']) - 1000} more characters", got)
+        self.messages[80]["text"] = "an apple a day " * 1500 + "the crane is here" + " and all is well" * 200
+        t0 = time.perf_counter()
+        self.assertIn("the crane is here", self.live(text="a crane")["messages"][-1]["text"], "a common word hides no rare one")
+        self.assertLess(time.perf_counter() - t0, 1)
 
     def test_chats_are_sized_and_filtered_too(self):
         rows = [{"chat": f"Dock {n}", "chat_id": f"19:{n}", "kind": "chat", "messages": 1, "members": [], "last_at": "x",
