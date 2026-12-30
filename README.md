@@ -2172,10 +2172,12 @@ Search, the worklist and the chat reader answer short, so an agent spends few to
 - **Nothing is dropped in silence.** `left_out` (`cut_off` for chats) counts what is missing and names the `offset` or
   the switch that shows it.
 - **Narrow a search** with `speaker`, `meeting`, `since` / `until` (`YYYY-MM-DD`), `kind` (`chat` or `call`).
-  `newest=true` favors recent meetings. `context=N` adds N turns around each hit. `query` also takes a list of up to 10
-  searches, answered together with no line twice (`q` says which search found a hit).
+  Mail is neither, and `left_out.other_folders` counts what `kind` could not place. `newest=true` favors recent meetings. `context=N` adds N turns around each hit. `also` takes up to 9
+  more searches, answered together with no line twice (`q` says which search found a hit).
 - When no line has all the words of an `exact` search, the lines with the most of them come back and `note` says so.
   Quotes, `OR`, `NOT`, `prefix*` and column filters are never loosened.
+- A copy of the same chat message in another folder is shown once, with the other folder in `also_in`. The same words
+  said twice in calls stay two hits.
 - Lines the meeting software posts in a chat by itself ("Recording has started") are counted, and shown with `posts=true`.
 
 `whosaid search` in the terminal, and its `--json`, are unchanged.

@@ -637,18 +637,20 @@ NOISE_UNDER = 0.3           # below this a hit is left for the next page when a 
 TINY_WORDS = 4              # a turn this short says little alone: it is shown with a turn beside it
 CLIP_CHARS = 360            # a longer turn is cut to the part that matches (full shows it whole)
 CLIP_CONTEXT = 240
+JOIN_GAP_S = 120            # turns further apart than this are not one remark
+MAIL_KIND = "outlook-mail"
 NEWEST_HALF_LIFE_DAYS = 30
 MAX_CONTEXT = 10
 CHAT_KINDS = ("teams-chat",)
-NOT_CALLS = ("teams-chat", "outlook-mail")
 FOLDER_DATE = re.compile(r"\d{4}-\d{2}-\d{2}(?!\d)")
 # Lines the meeting software posts into a chat by itself. Whole line only, chats only.
 _DONE = r"(?:has |have |was |is |are )?(?:now )?(?:started|ended|stopped|ready|available|saved)"
 _SUBJECT = r"(?:the )?(?:meeting|call|recording|transcription|transcript|(?:meeting )?recap)"
+_NAME = r"(?!(?:i|we|you|they|he|she|it|sorry|who|everyone|everybody|someone|just|already|then|so|and)\b)\w[\w'.-]*"
 AUTO_POST = re.compile(
-    rf"(?:{_SUBJECT}(?: (?:for|of) .{{1,200}}?)? {_DONE}(?:[ :,]*(?:\d+ ?(?:h|m|s|hours?|minutes?|mins?|seconds?|secs?)\b[ ,]*)+)?"
-    r"|\w[\w'.-]*(?: \w[\w'.-]*){0,4} (?:joined|left) the (?:meeting|call)"
-    r"|\w[\w'.-]*(?: \w[\w'.-]*){0,4} (?:scheduled|cancell?ed) (?:a|the) meeting(?:: .{1,200})?)[.!]?", re.I)
+    rf"(?!the \w+ (?:is|was|has|have|are)\b)(?:{_SUBJECT}(?: (?:for|of) .{{1,200}}?)? {_DONE}(?:[ :,]*(?:\d+ ?(?:h|m|s|hours?|minutes?|mins?|seconds?|secs?)\b[ ,]*)+)?"
+    rf"|{_NAME}(?: {_NAME}){{0,4}} (?:joined|left) the (?:meeting|call)"
+    rf"|{_NAME}(?: {_NAME}){{0,4}} (?:scheduled|cancell?ed) (?:a|the) meeting(?:: .{{1,200}})?)[.!]?", re.I)
 
 
 @dataclass
@@ -672,11 +674,19 @@ def parse_day(value: str | None, name: str) -> str | None:
         raise SearchError(f"{name} must be a date like 2026-05-31, got {value!r}") from None
 
 
+def _real_day(value: str) -> bool:
+    try:
+        date.fromisoformat(value)
+        return True
+    except ValueError:
+        return False
+
+
 def folder_facts(ws: Path, conn: sqlite3.Connection) -> dict[str, tuple[str | None, str | None]]:
     """folder -> (day or None, source kind or None). The day is the folder name's own date, else the
     recording's; the kind comes from the graph's meeting table, else from the folder's sidecar."""
     known = {}
-    if has_table(conn, "meeting"):
+    if has_table(conn, "meeting") and {"created", "kind"} <= {c[1] for c in conn.execute("PRAGMA table_info(meeting)")}:
         known = {f: (c, k) for f, c, k in conn.execute("SELECT folder, created, kind FROM meeting")}
     out = {}
     for folder in known_meetings(conn):
@@ -691,8 +701,8 @@ def folder_facts(ws: Path, conn: sqlite3.Connection) -> dict[str, tuple[str | No
                     break
                 except (OSError, ValueError, AttributeError):
                     continue
-        m = FOLDER_DATE.match(folder) or FOLDER_DATE.match(str(created or ""))
-        out[folder] = (m.group(0) if m else None, kind if isinstance(kind, str) else None)
+        days = [m.group(0) for m in (FOLDER_DATE.match(folder), FOLDER_DATE.match(str(created or ""))) if m]
+        out[folder] = (next((d for d in days if _real_day(d)), None), kind if isinstance(kind, str) else None)
     return out
 
 
@@ -739,6 +749,9 @@ def _clip(text: str, words: list[str], limit: int) -> str:
     stems = {w[:max(4, len(w) - 3)] for w in words}
     marks = [(m.start(), next((s for s in stems if m.group(0).lower().startswith(s)), None)) for m in WORD.finditer(text)]
     marks = [(at, s) for at, s in marks if s]
+    if not marks:    # a script without spaces: the word sits inside a longer run
+        low = text.lower()
+        marks = sorted((low.find(s), s) for s in stems if s in low)
     start, best = 0, 0
     for at, _s in marks:
         n = len({s for a, s in marks if at <= a < at + limit - 80})
@@ -746,10 +759,11 @@ def _clip(text: str, words: list[str], limit: int) -> str:
             start, best = at, n
     start = min(max(0, start - 60), len(text) - limit)
     if start:
-        start = text.find(" ", start) + 1 or start
+        start = text.find(" ", start, start + 40) + 1 or start    # at a word, unless none is near
     end = start + limit
     if end < len(text):
-        end = max(text.rfind(" ", start, end), start + 1)
+        space = text.rfind(" ", end - 40, end)
+        end = space if space > start else end
     cut = len(text) - (end - start)
     return f"{'… ' if start else ''}{text[start:end]}{' …' if end < len(text) else ''} [{cut} more characters]"
 
@@ -761,10 +775,12 @@ class _Found:
     bm: float
     exact: bool
     meaning: bool
+    close: float = 0.0      # how near its meaning is, 0 to 1
 
 
-def _score_one(conn, q: str, mode: str, sims, segs, middle: float, allowed, where: str, params: list) -> tuple[dict, str | None]:
-    """rowid -> _Found for one query, and a note when the words had to be loosened."""
+def _score_one(conn, q: str, mode: str, sims, segs, middle: float, allowed, where: str, params: list) -> tuple[dict, str | None, bool]:
+    """rowid -> _Found for one query, a note when the words had to be loosened, and whether more lines
+    were close in meaning than are ranked."""
     note, word_share, hits = None, {}, {}
     words = content_words(q)
     if mode != "meaning":
@@ -788,29 +804,33 @@ def _score_one(conn, q: str, mode: str, sims, segs, middle: float, allowed, wher
                 whole += weight
                 for i in ids:
                     share[i] = share.get(i, 0.0) + weight
-            full_match = any(share.get(i, 0.0) > whole - 1e-6 for i in loose)
-            if loose and not hits and not full_match and sims is None:
+            if loose and not hits and sims is None:
                 note = "no line has all the words; showing lines with some of them, most words first"
             for i, v in loose.items():
                 if i not in hits:
                     hits[i] = v
                     word_share[i] = min(1.0, share.get(i, 0.0) / whole)
     found = {i: _Found(r, word_share[i], bm, True, False) for i, (r, bm) in hits.items()}
+    capped = False
     if sims is not None:
         near = 0
         order = _top_indices(sims, len(segs))
         for i in order:
-            if near >= CANDIDATES or sims[i] <= 0:
+            if sims[i] <= 0:
                 break
             row = _row(segs[i])
             if not allowed(row, True):
                 continue
+            if near >= CANDIDATES:
+                capped = True
+                break
             near += 1
             hit = found.setdefault(row.rowid, _Found(row, 0.0, 0.0, False, False))
             hit.meaning = True
             close = max(0.0, (float(sims[i]) - middle) / (1 - middle)) if middle < 1 else 0.0
-            hit.score = 1 - (1 - hit.score) * (1 - min(1.0, close))
-    return found, note
+            hit.close = min(1.0, close)
+            hit.score = 1 - (1 - hit.score) * (1 - hit.close)
+    return found, note, capped
 
 
 def find(ws: Path, queries: list[str], mode: str = "hybrid", speaker: str | None = None, meeting: str | None = None,
@@ -820,7 +840,8 @@ def find(ws: Path, queries: list[str], mode: str = "hybrid", speaker: str | None
     """One answer for one or several queries: {"engine", "hits", "left_out"?, "note"?}.
 
     left_out always says what is not shown: "hits" (and how many of them are weak) with "next", "posts"
-    (automatic meeting posts) and "undated_meetings" (skipped because since/until cannot place them)."""
+    (automatic meeting posts), "undated_meetings" (skipped because since/until cannot place them) and
+    "other_folders" (skipped because kind cannot place them: mail, or a chat file without its sidecar)."""
     if mode not in MODES:
         raise SearchError(f"unknown mode {mode!r}; use one of {', '.join(MODES)}")
     queries = list(dict.fromkeys(q.strip() for q in queries if q.strip()))
@@ -842,18 +863,21 @@ def _find(ws, conn, cfg, queries, mode, speaker, meeting, k, offset, since, unti
           max_chars) -> dict:
     facts = folder_facts(ws, conn)
     notes: list[str] = []
-    undated = set()
-    folders = set()
+    undated, unplaced, folders = set(), set(), set()
     for folder, (day, src_kind) in facts.items():
         if meeting and meeting.lower() not in folder.lower():
-            continue
-        if kind == "chat" and src_kind not in CHAT_KINDS or kind == "call" and src_kind in NOT_CALLS:
             continue
         if since or until:
             if day is None:
                 undated.add(folder)
                 continue
             if since and day < since or until and day > until:
+                continue
+        if kind:
+            if src_kind == MAIL_KIND or src_kind is None and (ws / folder / "teams.speakers.txt").is_file():
+                unplaced.add(folder)
+                continue
+            if (kind == "chat") != (src_kind in CHAT_KINDS):
                 continue
         folders.add(folder)
     want_speaker = speaker_key(speaker)
@@ -891,15 +915,18 @@ def _find(ws, conn, cfg, queries, mode, speaker, meeting, k, offset, since, unti
         return f.score * (0.5 + (0.5 * 0.5 ** (age / NEWEST_HALF_LIFE_DAYS) if age is not None else 0))
 
     # one ranked list per query, each line once
-    lists, by_id, asked = [], {}, {}
+    lists, by_id, asked, capped = [], {}, {}, False
     for n, q in enumerate(queries):
         # when the vectors are missing, both other modes search by words, any of them
         how = mode if sims_all[n] is not None or mode == "exact" else "hybrid"
-        found, note = _score_one(conn, q, how, sims_all[n], segs, middles[n], allowed, where, params)
+        found, note, more = _score_one(conn, q, how, sims_all[n], segs, middles[n], allowed, where, params)
         if note:
             notes.append(note if len(queries) == 1 else f"query {n + 1}: {note}")
+        capped = capped or more
+        top = max((f.bm for f in found.values()), default=0) or 1.0
+        # among equal scores: the better word match and the closer meaning, each for half
         ranked = sorted(found.values(), key=lambda f: (-round(rank_of(f), 4), len(f.row.text.split()) <= TINY_WORDS,
-                                                       -f.bm, -f.score, f.row.rowid))
+                                                       -(f.bm / top + f.close), f.row.rowid))
         lists.append([f.row.rowid for f in ranked])
         for f in ranked:
             asked.setdefault(f.row.rowid, []).append(n + 1)
@@ -908,17 +935,20 @@ def _find(ws, conn, cfg, queries, mode, speaker, meeting, k, offset, since, unti
                 by_id[f.row.rowid] = f
     order = list(dict.fromkeys(i for tier in itertools.zip_longest(*lists) for i in tier if i is not None))
 
-    # the same message in two folders, or under one id, is one hit
+    # One message is one hit. The same id is the same message. Without ids, a copied chat has the same
+    # person, words, day and clock time in another chat folder; the short answer joins those and names
+    # the other folder (also_in). Turns of a call are never joined this way: the same words said twice
+    # are two statements.
     first_of: dict = {}
     same: dict[int, int] = {}
+    also_in: dict[int, list[str]] = {}
     kept = []
     for i in order:
         row = by_id[i].row
-        said = " ".join(WORD.findall(row.text.lower()))
-        keys = [("said", speaker_key(row.speaker), said, facts[row.meeting][0],
-                 row.t_sec if len(row.text.split()) <= TINY_WORDS else None)]
-        if message_ids.get(i):
-            keys.append(("id", message_ids[i]))
+        day, src_kind = facts[row.meeting]
+        keys = [("id", message_ids[i])] if message_ids.get(i) else []
+        if not full and day and src_kind in CHAT_KINDS:
+            keys.append(("said", row.speaker, " ".join(row.text.split()), day, row.t_sec))
         twin = next((first_of[key] for key in keys if key in first_of
                      and (key[0] == "id" or by_id[first_of[key]].row.meeting != row.meeting)), None)
         for key in keys:
@@ -928,6 +958,8 @@ def _find(ws, conn, cfg, queries, mode, speaker, meeting, k, offset, since, unti
         else:
             same[i] = twin
             asked[twin] = sorted({*asked[twin], *asked[i]})
+            if row.meeting != by_id[twin].row.meeting:
+                also_in.setdefault(twin, []).append(row.meeting)
 
     # a tiny turn goes with the same person's turn right beside it
     boss = {i: i for i in kept}
@@ -947,7 +979,7 @@ def _find(ws, conn, cfg, queries, mode, speaker, meeting, k, offset, since, unti
             for j in (i - 1, i + 1):
                 other = beside.get(j)
                 if other and (other.meeting, other.source, other.speaker) == (row.meeting, row.source, row.speaker) \
-                        and j not in same and (posts or not is_post(other)):
+                        and abs(other.t_sec - row.t_sec) <= JOIN_GAP_S and j not in same and (posts or not is_post(other)):
                     boss.setdefault(j, j)
                     boss[root(i)] = root(j)
                     break
@@ -961,7 +993,7 @@ def _find(ws, conn, cfg, queries, mode, speaker, meeting, k, offset, since, unti
         return max(by_id[i].score for i in group if i in by_id)
 
     page = merged[offset:offset + k]
-    if page and offset == 0 and any(best_score(g) >= WEAK_UNDER for g in page):
+    if page and not full and offset == 0 and any(best_score(g) >= WEAK_UNDER for g in page):
         while best_score(page[-1]) < NOISE_UNDER:
             page.pop()
     near_ids = {j for g in page for j in range(g[0] - max(around, 1), g[-1] + max(around, 1) + 1)}
@@ -986,8 +1018,11 @@ def _find(ws, conn, cfg, queries, mode, speaker, meeting, k, offset, since, unti
         if full:
             out = note_hit.as_json()
         else:
-            out = {"meeting": first.meeting, "t_str": first.t_str, "speaker": first.speaker,
+            out = {"meeting": first.meeting, "t_str": best.row.t_str, "speaker": first.speaker,
                    "text": _clip(" ".join(rows[i].text for i in group), words, CLIP_CHARS), "score": score}
+            others = sorted({m for i in group for m in also_in.get(i, [])})
+            if others:
+                out["also_in"] = others
             for flag in ("quoted", "attribution_uncertain"):
                 if getattr(note_hit, flag):
                     out[flag] = True
@@ -1030,9 +1065,13 @@ def _find(ws, conn, cfg, queries, mode, speaker, meeting, k, offset, since, unti
             left["posts"] = len(post_ids)
         if undated:
             left["undated_meetings"] = len(undated)
+        if unplaced:
+            left["other_folders"] = len(unplaced)
         if left:
             out["left_out"] = left
         say = [*notes, *([extra] if extra else [])]
+        if capped and not rest:
+            say.append(f"by meaning only the {CANDIDATES} closest lines are ranked: narrow the search to reach others")
         if offset and offset >= len(merged):
             say.append(f"offset is past the last of {len(merged)} hits")
         if say:

@@ -331,12 +331,16 @@ USAGE
                                         from the meeting start, plus a sidecar
                                         tagged source.kind = "teams-transcript".
                                         Idempotent on the transcript id.
-  whosaid teams live [--chat NAME] [--since 2h|3d|ISO] [--limit N] [--ws DIR] [--fetch-images [--port P]] [--json]
+  whosaid teams live [--chat NAME] [--text WORDS] [--from NAME] [--since 2h|3d|ISO] [--limit N] [--ws DIR]
+                     [--fetch-images [--port P]] [--json]
                                         Newest chat messages read from the Teams
                                         desktop app's own local cache (no network,
                                         no Graph, nothing to rate-limit; only what
                                         the app has synced). --chat matches a name
-                                        substring or chat id. WHOSAID_TEAMS_CACHE
+                                        substring or chat id; --text keeps
+                                        messages with all its words, --from those
+                                        by one person (me = you). --limit 0 = all.
+                                        WHOSAID_TEAMS_CACHE
                                         or --cache takes another IndexedDB dir, or
                                         one .indexeddb.leveldb store in it, and a
                                         named store is the one read. A dir may

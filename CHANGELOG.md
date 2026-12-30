@@ -7,14 +7,14 @@ All notable changes to whosaid are documented here. This project adheres to
 ## [Unreleased]
 
 ### Added
-- `whosaid_search` can be narrowed and sized by the caller: `since` / `until`, `kind` (`chat` or `call`), `newest`, `context=N` turns around each hit, `offset`, `max_tokens` for the whole answer, and a list of up to 10 searches in one call with no line twice.
+- `whosaid_search` can be narrowed and sized by the caller: `since` / `until`, `kind` (`chat` or `call`), `newest`, `context=N` turns around each hit, `offset`, `max_tokens` for the whole answer, and `also` for up to 9 more searches in one call with no line twice.
 - `whosaid_worklist` takes `since` (last seen from that day on), `old`, `max_tokens` and `full`.
 - `whosaid teams live` takes `--text` and `--from`, and `whosaid_teams_live` takes `text`, `person`, `offset`, `max_tokens` and `full`. The filters look at every message in the time window, not only the newest 50. `--limit 0` shows all.
 
 ### Changed
 - `whosaid_search`, `whosaid_worklist` and `whosaid_teams_live` answer short by default: only the fields an agent needs, no empty ones, within about 2000 tokens. What is missing is counted, with how to get it. `full=true` gives every field as before, and `compact=true` or `compact=false` on the worklist answers as before. On a made-up workspace, seven searches cost 72% less.
 - Search scores run from 0 to 1, and a hit under 0.5 is marked `weak`. The hybrid mode weighs words and meaning together, also for a long question. An `exact` search that no line matches in full shows the lines with the most of its words, and says so.
-- Search shows a very short turn together with the turn beside it, shows a message saved in two folders once, and leaves out lines the meeting software posts by itself (`posts=true` shows them).
+- Search shows a very short turn together with the turn beside it, shows a chat message saved in two folders once (`also_in` names the other folder), and leaves out lines the meeting software posts by itself (`posts=true` shows them).
 - The short worklist shows 10 rows, puts real work before small promises such as "I'll let you know", and leaves out open items not mentioned for `[tracking] stale_after_days`, with their number. No saved item changes.
 - `whosaid teams live` says above and below the messages when older ones were left out, for example `SHOWN 50 of 81 messages; 31 OLDER LEFT OUT`.
 

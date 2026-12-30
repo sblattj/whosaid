@@ -26,6 +26,7 @@ from unittest.mock import patch
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "lib"))
 import mcp_server as server  # noqa: E402
+import search  # noqa: E402
 import short_answers_eval as numbers  # noqa: E402
 import short_answers_set as made_up  # noqa: E402
 import teams_cache  # noqa: E402
@@ -120,14 +121,18 @@ class Search(unittest.TestCase):
         return out
 
     def test_short_hit_has_words_who_when_where_score_and_nothing_empty(self):
-        for h in self.find("parser budget", mode="exact")["hits"]:
+        got = self.find("parser budget", mode="exact")["hits"]
+        self.assertEqual(len(got), 4)
+        for h in got:
             self.assertLessEqual({"meeting", "t_str", "speaker", "text", "score"}, set(h))
-            self.assertLessEqual(set(h), {"meeting", "t_str", "speaker", "text", "score", "weak", "before", "date"})
+            self.assertLessEqual(set(h), {"meeting", "t_str", "speaker", "text", "score", "weak", "before", "date", "also_in"})
             self.assertTrue(all(v not in (None, "", [], {}) for v in h.values()), h)
 
     def test_full_hit_has_every_field_of_before(self):
         for mode in ("exact", "meaning", "hybrid"):
-            for h in self.find("parser budget", mode=mode, full=True)["hits"]:
+            got = self.find("parser budget", mode=mode, full=True)["hits"]
+            self.assertTrue(got, mode)
+            for h in got:
                 self.assertLessEqual(OLD_HIT, set(h), mode)
         h = self.find("zeppelin", full=True, mode="exact")["hits"][0]
         self.assertGreater(len(h["text"]), 2000)
@@ -183,9 +188,8 @@ class Search(unittest.TestCase):
         self.assertTrue(loose and all(h["weak"] and h["score"] < 0.5 for h in loose))
 
     def test_no_message_twice(self):
-        for full in (False, True):
-            got = lines(self.find("parser budget numbers sheet", mode="exact", full=full, posts=True))
-            self.assertEqual(got.count("parser budget numbers are in the sheet now"), 1)
+        got = self.find("parser budget numbers sheet", mode="exact")["hits"]
+        self.assertEqual([h.get("also_in") for h in got if "numbers" in h["text"]], [["2026-05-10-0900-copy"]])
 
     def test_tiny_turns_are_shown_with_the_turn_beside_them(self):
         got = self.find("turbine", mode="exact")["hits"]
@@ -206,7 +210,7 @@ class Search(unittest.TestCase):
         self.assertTrue(any("Fine by me." in t for t in said))
 
     def test_several_searches_share_one_answer(self):
-        got = self.find(["parser budget", "zeppelin", "budget parser"], mode="exact")
+        got = self.find("parser budget", also=["zeppelin", "budget parser"], mode="exact")
         self.assertEqual(len(lines(got)), len(set(lines(got))))
         self.assertEqual({n for h in got["hits"] for n in h["q"]}, {1, 2, 3})
         self.assertEqual(got["hits"][1]["q"], [2], "each search gets its best line early")
@@ -238,6 +242,58 @@ class Search(unittest.TestCase):
         self.assertRegex(text, r"\[\d+ more characters\]$")
         self.assertLess(len(text), 420)
 
+    def test_hits_that_fit_nothing_wait_for_page_two(self):
+        self.assertEqual((search.NOISE_UNDER, search.WEAK_UNDER), (0.3, 0.5))
+        rows = [("bearing one two three four", 1.0), ("half of it is here now", 0.4), ("far away from all of it", 0.2)]
+        found = {n: search._Found(search.Row(n, "2026-01-10-0900", "", "A", n * 500, "x", n, t), v, 0, True, False)
+                 for n, (t, v) in enumerate(rows, 1)}
+        real = search._rows_by_id
+        with patch.object(search, "_score_one", lambda *a: (found, None, False)), \
+                patch.object(search, "_rows_by_id", lambda c, ids: {**real(c, ids), **{n: f.row for n, f in found.items()}}):
+            short = search.find(self.ws, ["x"], mode="exact")
+            full = search.find(self.ws, ["x"], mode="exact", full=True)
+        self.assertEqual([h["score"] for h in short["hits"]], [1.0, 0.4])
+        self.assertEqual(short["left_out"], {"hits": 1, "weak": 1, "next": "offset=2"})
+        self.assertEqual(len(full["hits"]), 3, "full, which the app asks for, holds nothing back")
+
+    def test_context_stays_in_its_meeting_and_a_missing_one_is_named(self):
+        got = self.find("bearing", mode="exact", context=10)["hits"][0]
+        around = " ".join(got.get("before", []) + got.get("after", []))
+        self.assertIn("Fine by me.", around)
+        self.assertNotIn("we spent it in one week", around)
+        self.assertNotIn("gone", around)
+        def chars(out):
+            return len(json.dumps(out, ensure_ascii=False, separators=(",", ":")))
+        ask = {"mode": "exact", "full": True}
+        alone = chars(search.find(self.ws, ["bearing"], **ask))
+        whole = chars(search.find(self.ws, ["bearing"], context=10, **ask))
+        self.assertGreater(whole - alone, 200)
+        got = search.find(self.ws, ["bearing"], context=10, max_chars=whole - 20, **ask)
+        self.assertEqual(len(got["hits"]), 1)
+        self.assertNotIn("before", got["hits"][0])
+        self.assertIn("ask for less context", got["note"])
+        self.assertLessEqual(chars(got), whole - 20)
+        got = search.find(self.ws, ["bearing"], max_chars=alone - 20, **ask)
+        self.assertEqual(got["hits"], [])
+        self.assertIn("raise max_tokens", got["note"])
+        self.assertEqual(got["left_out"]["hits"], 1)
+
+    def test_offset_past_the_end_says_so(self):
+        got = self.find("bearing", mode="exact", offset=9)
+        self.assertEqual((got["hits"], got["note"]), ([], "offset is past the last of 1 hits"))
+
+    def test_common_words_left_out_of_an_exact_search_are_named(self):
+        self.assertIn("no line has all the words", self.find("what about the bearing", mode="exact")["note"])
+
+    def test_a_word_that_reads_as_json_is_still_a_search(self):
+        import asyncio
+        if not hasattr(server.mcp, "call_tool") or not hasattr(server.mcp, "_lowlevel_server"):
+            self.skipTest("needs the real SDK")
+        for word in ("null", "2026", '["a"]'):
+            res = asyncio.run(server.mcp.call_tool("whosaid_search", {"query": word, "workspace": str(self.ws), "mode": "exact"}))
+            self.assertIn('"ok"', str(res.content[0].text), word)
+            self.assertNotIn("validation", str(res).lower())
+
     def test_without_the_model_it_searches_by_words_and_says_so(self):
         toml = self.ws / "whosaid.toml"
         saved = toml.read_text()
@@ -258,6 +314,105 @@ class Search(unittest.TestCase):
         cli = subprocess.run([sys.executable, str(REPO / "lib/search.py"), "query", str(self.ws), "parser budget", "--json"],
                              capture_output=True, text=True, check=True)
         self.assertEqual({frozenset(h) for h in json.loads(cli.stdout)}, {frozenset(OLD_HIT)})
+
+
+class Statements(unittest.TestCase):
+    """What must not be joined, hidden or misplaced."""
+
+    def build(self, *folders, graph=True) -> Path:
+        tmp = tempfile.TemporaryDirectory(prefix="whosaid-short-")
+        self.addCleanup(tmp.cleanup)
+        ws = Path(tmp.name)
+        (ws / "whosaid.toml").write_text('[workspace]\nowner = "Alice_Example"\ntz = "UTC"\n[search]\nembed = false\n')
+        for folder, turns, *more in folders:
+            call(ws, folder, turns, *more)
+        self.index(ws, graph)
+        return ws
+
+    def index(self, ws: Path, graph=True) -> None:
+        for script in ("search.py", "graph.py")[:1 + graph]:
+            subprocess.run([sys.executable, str(REPO / "lib" / script), "build", str(ws)], check=True, capture_output=True)
+
+    def find(self, ws, query, **kw) -> dict:
+        out = server.whosaid_search(query, workspace=str(ws), **{"mode": "exact", **kw})
+        self.assertTrue(out.get("ok"), out)
+        return out
+
+    def test_the_same_words_said_twice_are_two_statements(self):
+        said = "I have to drop off for another meeting now."
+        cancel = "We should cancel the contract with the vendor."
+        ws = self.build(("2026-01-05-0900", [(5, "Speaker_1", said)]),
+                        ("2026-01-05-1400", [(5, "Speaker_1", said), (900, "Speaker_1", said)]),
+                        ("alpha-notes", [(5, "Speaker_1", cancel)]), ("beta-notes", [(5, "Speaker_1", cancel)]),
+                        ("2026-02-01-0900", [(5, "Bob", cancel)], "teams-chat", "teams"),
+                        ("2026-02-02-0900", [(5, "Bob", cancel)], "teams-chat", "teams"),
+                        ("2026-02-02-1000", [(5, "Ann", cancel), (60, "Bob", cancel)], "teams-chat", "teams"))
+        self.assertEqual(len(self.find(ws, "another meeting")["hits"]), 3)
+        self.assertEqual(len(self.find(ws, "cancel vendor")["hits"]), 6)
+
+    def test_kind_counts_what_it_cannot_place(self):
+        turns = [(5, "Ann", "the harbour crane is stuck again today")]
+        for graph in (True, False):
+            ws = self.build(("2026-01-01-call", turns), ("2026-01-02-chat", turns, "teams-chat", "teams"),
+                            ("2026-01-03-chat", turns, "teams-chat", "teams"), ("2026-01-04-mail", turns, "outlook-mail"),
+                            graph=False)
+            (ws / "2026-01-03-chat/teams.diarization.json").unlink()
+            self.index(ws, graph)
+            for kind, folder in (("chat", "2026-01-02-chat"), ("call", "2026-01-01-call")):
+                got = self.find(ws, "harbour crane", kind=kind)
+                self.assertEqual([h["meeting"] for h in got["hits"]], [folder])
+                self.assertEqual(got["left_out"], {"other_folders": 2})
+
+    def test_a_short_reply_hours_later_keeps_its_own_time(self):
+        ws = self.build(("2026-01-05-0900", [(0, "Ann", "Can someone look at the crane order today please"),
+                                             (25200, "Ann", "crane approved"), (25210, "Ann", "it ships on monday then with the rest")],
+                         "teams-chat", "teams"))
+        got = self.find(ws, "approved")["hits"][0]
+        self.assertEqual(got["t_str"], "07:00:00")
+        self.assertTrue(got["text"].startswith("crane approved it ships"), got)
+
+    def test_people_are_not_automatic_posts(self):
+        ws = self.build(("2026-01-05-0900", [(0, "Ann", "Sorry I left the meeting"), (300, "Bob", "the recording is ready"),
+                                             (600, "Cat", "Recording has started"), (900, "Cat", "Bob Example joined the meeting")],
+                         "teams-chat", "teams"))
+        self.assertEqual(len(self.find(ws, "meeting")["hits"]), 1)
+        self.assertEqual(self.find(ws, "recording ready")["hits"][0]["speaker"], "Bob")
+        got = self.find(ws, "started")
+        self.assertEqual(got["left_out"], {"posts": 1})
+        self.assertIn("posts=true", got["next_step"])
+
+    def test_odd_dates_and_an_old_index(self):
+        turns = [(5, "Ann", "the harbour crane is stuck again today")]
+        ws = self.build(("2026-13-45-0900", turns), ("2026-01-02-0900", turns))
+        self.assertEqual(len(self.find(ws, "crane", newest=True)["hits"]), 2)
+        import sqlite3
+        db = sqlite3.connect(search.search_db(ws))
+        db.executescript("CREATE TABLE m2 AS SELECT folder, created FROM meeting; DROP TABLE meeting; ALTER TABLE m2 RENAME TO meeting;")
+        db.close()
+        self.assertEqual(len(self.find(ws, "crane", kind="call")["hits"]), 2)
+
+    def test_meaning_keeps_to_the_speaker_and_names_its_limit(self):
+        srv, url = made_up.stub_ollama()
+        self.addCleanup(srv.shutdown)
+        ws = self.build(("2026-01-05-0900", [(n * 200, "Ann" if n % 2 else "Bob", f"the harbour crane number {n} is stuck")
+                                             for n in range(240)]))
+        (ws / "whosaid.toml").write_text(f'[workspace]\nowner = "A"\ntz = "UTC"\n[search]\nollama = "{url}"\nembed_model = "stub-embed"\n')
+        self.index(ws)
+        got = self.find(ws, "harbour crane", mode="meaning", speaker="ann", k=100)
+        self.assertEqual({h["speaker"] for h in got["hits"]}, {"Ann"})
+        last = self.find(ws, "harbour crane", mode="meaning", offset=95)
+        self.assertNotIn("left_out", last)
+        self.assertIn("only the 100 closest", last["note"])
+
+    def test_clip(self):
+        for text, word in (("設計" * 275 + "橋梁" + "設計" * 50, "橋梁"),
+                           ("Please read the turbine https://example.test/" + "a1/" * 150 + "gondola/" + "b2/" * 60 + " tail", "gondola")):
+            cut = search._clip(text, [word], 360)
+            self.assertIn(word, cut)
+            left = int(re.search(r"\[(\d+) more characters\]$", cut).group(1))
+            shown = re.sub(r"^… | …? ?\[\d+ more characters\]$", "", cut)
+            self.assertEqual(left + len(shown), len(text))
+            self.assertGreater(len(shown), 300)
 
 
 class Worklist(unittest.TestCase):
@@ -315,6 +470,27 @@ class Worklist(unittest.TestCase):
         self.assertEqual(self.todo(since="2026-01-01")["total"], 16)
         self.assertEqual(self.todo(since="2026-06-22", full=True)["total"], 12)
         self.assertFalse(server.whosaid_worklist(workspace=str(self.ws), since="May")["ok"])
+
+    def test_since_names_undated_items(self):
+        corpus = json.loads(self.corpus.read_text())
+        for item in corpus["items"][:3]:
+            item["last_seen"] = item["first_seen"] = ""
+        self.corpus.write_text(json.dumps(corpus))
+        for kw in ({}, {"full": True}, {"compact": True}):
+            self.assertEqual(self.todo(since="2026-06-22", **kw)["left_out"]["undated"], 3, kw)
+
+    def test_a_page_cut_by_size_has_a_token_and_a_too_big_item_a_note(self):
+        got = self.todo(limit=15, max_tokens=400)
+        self.assertLess(got["count"], 15)
+        self.assertIn("snapshot_token", got)
+        corpus = json.loads(self.corpus.read_text())
+        for item in corpus["items"]:
+            item["text"] = "rewrite the importer " * 200
+        self.corpus.write_text(json.dumps(corpus))
+        got = self.todo(max_tokens=400)
+        self.assertEqual(got["items"], [])
+        self.assertIn("raise it", got["note"])
+        self.assertGreater(got["left_out"]["items"], 0)
 
     def test_paging_shows_every_item_once(self):
         ids, offset = [], 0
@@ -388,6 +564,27 @@ class TeamsLive(unittest.TestCase):
         self.assertLessEqual(numbers.tokens(small), 400)
         self.assertEqual(small["messages"][-1]["text"], "note 80", "the newest stay")
         self.assertIn(f"SHOWN {small['count']} of 81", small["cut_off"])
+
+    def test_a_long_message_says_how_much_is_cut(self):
+        self.messages[80]["text"] = "x" * 1500
+        self.assertTrue(self.live()["messages"][-1]["text"].endswith("[500 more characters, full=true]"))
+        self.assertEqual(len(self.live(full=True)["messages"][-1]["text"]), 1500)
+
+    def test_chats_are_sized_and_filtered_too(self):
+        rows = [{"chat": f"Dock {n}", "chat_id": f"19:{n}", "kind": "chat", "messages": 1, "members": [], "last_at": "x",
+                 "last_from": "Bob", "last_text": "y" * 120} for n in range(200)]
+        with patch.object(teams_cache, "chats", lambda *a: {"ok": True, "self": "Ann", "count": 200, "chats": rows}):
+            seen, offset = [], 0
+            while offset < 200:
+                got = self.live(action="chats", offset=offset)
+                self.assertLessEqual(numbers.tokens(got), 2000)
+                self.assertIn(f"SHOWN {got['count']} of 200 chats", got["cut_off"])
+                seen += [c["chat_id"] for c in got["chats"]]
+                offset += got["count"]
+            self.assertEqual(seen, [c["chat_id"] for c in rows])
+            self.assertEqual(self.live(action="chats", full=True)["chats"], rows)
+            self.assertEqual(self.live(action="chats", chat="dock 77")["total"], 1)
+            self.assertFalse(server.whosaid_teams_live(action="chats", text="zebra")["ok"])
 
     def cli(self, *args) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
