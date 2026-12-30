@@ -467,6 +467,23 @@ class Statements(unittest.TestCase):
         self.assertEqual({h["text"] for h in got["hits"]}, set(said))
         self.assertEqual(got["left_out"], {"posts": 1})
 
+    def test_real_names_in_automatic_posts(self):
+        for name in ("Maria dos Santos", "Karl zu Example", "Peter ten Hag", "Omar ibn Said", "Vincent d'Angelo", "An Nguyen",
+                     "A. Example", "Eli_Example", "王小明"):
+            self.assertTrue(search.AUTO_POST.fullmatch(f"{name} left the call"), name)
+
+    def test_a_short_hit_counts_the_post_before_it(self):
+        ws = self.build(("2026-01-05-0900", [(0, "Cat", "Recording has started"), (10, "Ann", "crane approved")], "teams-chat", "teams"))
+        got = self.find(ws, "approved")
+        self.assertNotIn("before", got["hits"][0])
+        self.assertEqual(got["left_out"], {"posts": 1})
+
+    def test_the_full_answer_keeps_to_its_limit(self):
+        ws = self.build(("2026-01-05-0900", [(300 * n, "Ann", "the crane is stuck " + "x" * n) for n in range(60)]))
+        for tokens in range(400, 900, 7):
+            got = self.find(ws, "crane", full=True, k=10, max_tokens=tokens)
+            self.assertLessEqual(server._answer_chars(got), tokens * 4)
+
     def test_turns_around_a_hit_hide_automatic_posts_too(self):
         ws = self.build(("2026-01-05-0900", [(0, "Ann", "the first crane is here today"), (300, "Cat", "Recording has started"),
                                              (600, "Bob", "the harbour gate is stuck again")], "teams-chat", "teams"))
@@ -662,6 +679,12 @@ class TeamsLive(unittest.TestCase):
         self.assertEqual([m["text"] for m in self.live(text="crane order")["messages"]],
                          ["two crane orders", "see (order) for crane #42"])
         self.assertEqual(self.live(text="#42")["total"], 1)
+        said = "调用API接口 在Teams里 my_order_id PR42 20MB"
+        self.messages[7]["text"] = said
+        for word in ("api", "teams", "order_id", "42", "mb", "pr42 order"):
+            self.assertIn(said, [m["text"] for m in self.live(text=word)["messages"]], word)
+        for word in ("rder", "0mb"):
+            self.assertNotIn(said, [m["text"] for m in self.live(text=word)["messages"]], word)
         self.assertEqual(self.live(text="订单")["total"], 1)
 
     def test_the_size_limit_covers_chat_names_and_the_image_report(self):

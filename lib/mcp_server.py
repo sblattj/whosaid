@@ -1661,6 +1661,8 @@ def whosaid_search(
             out[key] = payload[key]
     if hits and full:
         out["next_step"] = "call whosaid_context(meeting, t_str) on a hit for the verbatim turns around it"
+        if limit and _answer_chars(out) > limit:
+            del out["next_step"]    # a hint, not worth going over the caller's limit
     elif not hits and not offset and set(out.get("left_out") or {}) == {"posts"}:
         out["next_step"] = "only automatic meeting posts matched: posts=true shows them"
     elif not hits and not (out.get("left_out") or {}).get("hits"):

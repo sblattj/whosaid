@@ -649,8 +649,9 @@ _DONE = r"(?:has |have |was |is |are )?(?:now )?(?:started|ended|stopped|ready|a
 _SUBJECT = r"(?:the )?(?:meeting|call|recording|transcription|transcript|(?:meeting )?recap)"
 # A name: no pronoun or "my ...", and no small first letter ("my manager left the call" is a person writing).
 _NAME = (r"(?!(?:i|we|you|they|he|she|it|sorry|who|everyone|everybody|someone|just|already|then|so|and"
-         r"|my|our|your|his|her|their|its|the|this|that|a|an|no|nobody|another)\b)"
-         r"(?:(?:van|von|de|del|der|den|di|da|la|el|al|bin)\b|(?-i:(?![a-z]))\w[\w'.-]*)")
+         r"|my|our|your|his|her|their|its|the|this|that|no|nobody|another)\b)"
+         r"(?:(?:van|von|de|del|der|den|di|da|do|dos|das|du|la|le|el|al|bin|ibn|zu|zur|ten|ter|af|av)\b"
+         r"|(?:[dl]')?(?-i:(?![a-z]))\w[\w'.-]*)")
 AUTO_POST = re.compile(
     rf"(?!the \w+ (?:is|was|has|have|are)\b)(?:{_SUBJECT}(?: (?:for|of) .{{1,200}}?)? {_DONE}(?:[ :,]*(?:\d+ ?(?:h|m|s|hours?|minutes?|mins?|seconds?|secs?)\b[ ,]*)+)?"
     rf"|{_NAME}(?: {_NAME}){{0,4}} (?:joined|left) the (?:meeting|call)"
@@ -1066,7 +1067,10 @@ def _find(ws, conn, cfg, queries, mode, speaker, meeting, k, offset, since, unti
                     out[name] = [line(r) for r in turns]
                     shown.update(r.rowid for r in turns)
         elif not around and not full and sum(len(rows[i].text.split()) for i in group) <= TINY_WORDS:
-            turns = [r for r in beside_rows([group[0] - 1]) if posts or not is_post(r)]
+            turns = beside_rows([group[0] - 1])
+            if turns and not posts and is_post(turns[0]):
+                hidden.add(turns[0].rowid)
+                turns = []
             if turns:
                 out["before"] = [line(turns[0])]
                 shown.add(turns[0].rowid)
