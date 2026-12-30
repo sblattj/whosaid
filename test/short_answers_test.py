@@ -217,6 +217,8 @@ class Search(unittest.TestCase):
         got = self.find("parser budget", also=["zeppelin", "budget parser"], mode="exact")
         self.assertEqual(len(lines(got)), len(set(lines(got))))
         self.assertEqual({n for h in got["hits"] for n in h["q"]}, {1, 2, 3})
+        again = self.find("parser budget", also=["parser budget", "", "zeppelin"], mode="exact")["hits"]
+        self.assertEqual({tuple(h["q"]) for h in again}, {(1, 2), (4,)}, "numbered as the caller wrote them")
         self.assertEqual(got["hits"][1]["q"], [2], "each search gets its best line early")
 
     def test_size_limit_cuts_at_a_whole_hit_and_says_how_to_go_on(self):
@@ -404,7 +406,7 @@ class Statements(unittest.TestCase):
         said = [(5, "Bob", "please move the harbour crane before noon")]
         folders = ("2026-02-01-0900", "2026-02-01-1000", "2026-02-01-1100")
         ws = self.build(*[(f, said, "teams-chat", "teams") for f in folders])
-        for ids in (("1", "2", "2"), ("1", "2", "1"), ("1", "1", "2")):
+        for ids in (("1", "2", "2"), ("1", "2", "1"), ("1", "1", "2"), (None, "1", "2"), ("1", None, "2")):
             for folder, own in zip(folders, ids):
                 (ws / folder / "teams.diarization.json").write_text(json.dumps({
                     "source": {"kind": "teams-chat", "chat_name": folder, "creation_time": "2026-02-01T09:00:00Z"},
@@ -651,8 +653,23 @@ class Worklist(unittest.TestCase):
             ids += [i["id"] for i in got["items"]]
             if "next" not in got.get("left_out", {}):
                 break
-            offset = int(got["left_out"]["next"].split("=")[1])
+            self.assertGreater(got["count"], 0, "a page that does not move on")
+            self.assertEqual(got["left_out"]["next"], f"offset={offset + got['count']}")
+            offset += got["count"]
         self.assertEqual((len(ids), len(set(ids))), (15, 15))
+
+    def test_the_cached_list_in_a_timeout_keeps_to_the_limit(self):
+        data = json.loads(subprocess.run([sys.executable, str(REPO / "lib/workspace.py"), "worklist", str(self.ws), "--owner",
+                                          "me", "--json"], capture_output=True, text=True, check=True).stdout)
+        meta = {"generated_at": "2026-06-24T10:00:00Z", "stale": False}
+        for tokens in range(500, 1500, 50):
+            for kw in ({}, {"full": True}):
+                late = {"ok": False, "category": "timeout", "error": "timed out", "phase": "rank", "hint": ""}
+                with patch.object(server, "_run_ws", lambda *a, **k: (None, late)), \
+                        patch.object(server, "_worklist_cache", lambda *a: ((data, meta), None)):
+                    got = server.whosaid_worklist(workspace=str(self.ws), max_tokens=tokens, **kw)
+                self.assertIn("items", got["cached"])
+                self.assertLessEqual(server._answer_chars(got), tokens * 4, kw)
 
     def test_full_and_compact_answer_as_before(self):
         raw = json.loads(subprocess.run([sys.executable, str(REPO / "lib/workspace.py"), "worklist", str(self.ws), "--owner",
@@ -710,6 +727,9 @@ class TeamsLive(unittest.TestCase):
         self.messages[8]["text"] = "le coéquipier et l'équipe"
         self.messages[9]["text"] = "le coéquipier"
         self.assertEqual([m["text"] for m in self.live(text="équip")["messages"]], ["le coéquipier et l'équipe"])
+        self.messages[10]["text"] = "předškolní złorder"
+        self.assertEqual(self.live(text="škol")["total"], 0)
+        self.assertEqual(self.live(text="złor")["total"], 1)
         for word in ("rder", "0mb"):
             self.assertNotIn(said, [m["text"] for m in self.live(text=word)["messages"]], word)
         self.assertEqual(self.live(text="订单")["total"], 1)
@@ -754,6 +774,10 @@ class TeamsLive(unittest.TestCase):
         self.messages[80]["text"] = "x" * 1500
         self.assertTrue(self.live()["messages"][-1]["text"].endswith("[500 more characters, full=true]"))
         self.assertEqual(len(self.live(full=True)["messages"][-1]["text"]), 1500)
+        self.messages[80]["text"] = "crane " + "x " * 1500 + "the crane order is late" + " y" * 800
+        got = self.live(text="crane order")["messages"][-1]["text"]
+        self.assertIn("the crane order is late", got, "the part that matched is shown")
+        self.assertIn(f"[{len(self.messages[80]['text']) - 1000} more characters", got)
 
     def test_chats_are_sized_and_filtered_too(self):
         rows = [{"chat": f"Dock {n}", "chat_id": f"19:{n}", "kind": "chat", "messages": 1, "members": [], "last_at": "x",

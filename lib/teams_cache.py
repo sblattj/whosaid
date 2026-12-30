@@ -1370,6 +1370,15 @@ def _meta(data: dict) -> dict:
     return {k: data.get(k) for k in ("cache", "read_at", "read_seconds", "cached")}
 
 
+def text_words(text: str | None) -> list[re.Pattern]:
+    """The words of a text filter, each matching from the start of a word in lower-case text.
+
+    "order" finds "orders" and "my_order", not "border"; "42" finds "PR42", not "142". Only a Latin letter
+    before a letter, or a digit before a digit, means the word began earlier."""
+    return [re.compile((r"(?<![a-zà-öø-ɏ])" if re.match("[a-zà-öø-ɏ]", w) else "(?<![0-9])" if "0" <= w[0] <= "9" else "")
+                       + re.escape(w)) for w in (text or "").lower().split()]
+
+
 def messages(chat: str | None = None, since_ms: int | None = None, limit: int | None = 50,
              ws: Path | None = None, exact: bool = False, path=None, channels: bool = False,
              images: bool = False, fetch_images: bool = False, port: int | None = None,
@@ -1392,10 +1401,7 @@ def messages(chat: str | None = None, since_ms: int | None = None, limit: int | 
     cname = name_chats(data, ws)
     want = (chat or "").strip().lower()
     rows = []
-    # From the start of a word: "order" finds "orders" and "my_order", not "border"; "42" finds "PR42", not "142".
-    # Only a Latin letter before a letter, or a digit before a digit, means the word began earlier.
-    words = [re.compile((r"(?<![a-zà-öø-ÿ])" if re.match("[a-zà-öø-ÿ]", w) else "(?<![0-9])" if "0" <= w[0] <= "9" else "")
-                        + re.escape(w)) for w in (text or "").lower().split()]
+    words = text_words(text)
     who = " ".join((person or "").replace("_", " ").lower().split())
     if fetch_images and fetcher is None:
         import teams_live_transcript as tlt

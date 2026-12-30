@@ -20,6 +20,7 @@ sends transcript text to Anthropic when ingest drafts action items.)
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -1603,8 +1604,9 @@ def whosaid_search(
     ws, err = _resolve_ws(workspace)
     if err:
         return err
-    queries = [str(q).strip() for q in [query, *([also] if isinstance(also, str) else also or [])] if str(q or "").strip()]
-    if not queries:
+    # an empty one stays in its place: the q of a hit counts the searches as the caller wrote them
+    queries = [str(q or "").strip() for q in [query, *([also] if isinstance(also, str) else also or [])]]
+    if not any(queries):
         return _ws_error("query is empty", "pass a word, phrase, or question to search for")
     if len(queries) > _MAX_QUERIES:
         return _ws_error(f"too many searches: {len(queries)}", f"pass at most {_MAX_QUERIES} in one call")
@@ -2820,11 +2822,13 @@ def whosaid_worklist(
     if since and not _is_day(since):
         return _ws_error(f"invalid since '{since}'", "pass a day as YYYY-MM-DD")
     short = compact is None and not full
-    room, err = _token_limit(max_tokens, not short)
+    limit_chars, err = _token_limit(max_tokens, not short)
     if err:
         return err
 
-    def view_of(data: dict, extra: dict) -> dict:
+    def view_of(data: dict, extra: dict, taken: int = 0) -> dict:
+        """The page; taken is what an answer around it already uses of the size limit."""
+        room = max(1, limit_chars - taken) if limit_chars else None
         if short:
             return _worklist_short(ws, who, data, tier, limit, offset, kind, status, accepted_only, as_of,
                                    since, old, room, extra)
@@ -2879,13 +2883,13 @@ def whosaid_worklist(
                 cached = None
             if cached:
                 data, meta = cached
-                view = view_of(data, meta)
-                view.pop("ok", None)
-                view.pop("workspace", None)
-                err["cached"] = view
                 hint += (f". A cached worklist generated {meta['generated_at']} is attached as "
                          f"'cached' (stale={str(meta['stale']).lower()}); use_cache=true returns it "
                          "without re-running this query")
+                view = view_of(data, meta, _answer_chars({**err, "hint": hint, "cached": {}}))
+                view.pop("ok", None)
+                view.pop("workspace", None)
+                err["cached"] = view
             elif as_of or cache_error:
                 hint = (f"timed out during {err.get('phase') or 'worklist reconciliation'}; "
                         "cached results cannot answer the requested historical or acceptance filters. "
@@ -4140,10 +4144,23 @@ _DESC_TEAMS_LIVE = (
 _MESSAGE_CHARS = 1000    # a longer chat message is cut in a short answer
 
 
-def _short_message(m: dict, several: bool) -> dict:
+def _message_part(text: str, words: list) -> str:
+    """At most _MESSAGE_CHARS of a long message: its start, or the part that holds the most words of the filter."""
+    low, start = text.lower(), 0
+    found = [(m.start(), n) for n, w in enumerate(words) for m in itertools.islice(w.finditer(low), 200)]
+    if len({n for at, n in found if at < _MESSAGE_CHARS - 40}) < len(words):
+        room = _MESSAGE_CHARS - 100
+        start = max(0, max((at for at, _n in sorted(found)), default=0,
+                           key=lambda at: len({n for a, n in found if at <= a < at + room})) - 60)
+        start = min(start, len(text) - _MESSAGE_CHARS)
+    return (f"{'… ' if start else ''}{text[start:start + _MESSAGE_CHARS]} … "
+            f"[{len(text) - _MESSAGE_CHARS} more characters, full=true]")
+
+
+def _short_message(m: dict, several: bool, words: list = ()) -> dict:
     text = m.get("text") or ""
     if len(text) > _MESSAGE_CHARS:
-        text = f"{text[:_MESSAGE_CHARS]} … [{len(text) - _MESSAGE_CHARS} more characters, full=true]"
+        text = _message_part(text, words)
     out = {"at": m.get("at"), "author": m.get("author"), "text": text}
     if m.get("self"):
         out["self"] = True
@@ -4229,7 +4246,8 @@ def whosaid_teams_live(action: Literal["messages", "chats"] = "messages", chat: 
     if room and res.get("images_fetch"):
         res["images_fetch"] = _short_fetch(res["images_fetch"])
     if not full:
-        rows = [_short_message(m, len(res["chats"]) > 1) for m in rows]
+        words = teams_cache.text_words(text)
+        rows = [_short_message(m, len(res["chats"]) > 1, words) for m in rows]
         res = {k: res[k] for k in ("ok", "newest_message_at", "chats", "total", "count", "images_fetch") if k in res}
 
     def answer(n: int) -> dict:

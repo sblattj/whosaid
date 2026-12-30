@@ -849,7 +849,11 @@ def find(ws: Path, queries: list[str], mode: str = "hybrid", speaker: str | None
     "other_folders" (skipped because kind cannot place them: mail, or a chat file without its sidecar)."""
     if mode not in MODES:
         raise SearchError(f"unknown mode {mode!r}; use one of {', '.join(MODES)}")
-    queries = list(dict.fromkeys(q.strip() for q in queries if q.strip()))
+    places: dict[str, list[int]] = {}    # each search once, with every place the caller wrote it (1 = first)
+    for n, q in enumerate(queries, 1):
+        if q.strip():
+            places.setdefault(q.strip(), []).append(n)
+    queries = list(places)
     if not queries:
         raise SearchError("the query is empty")
     since, until = parse_day(since, "since"), parse_day(until, "until")
@@ -858,13 +862,13 @@ def find(ws: Path, queries: list[str], mode: str = "hybrid", speaker: str | None
     cfg = cfg or load_config(ws)
     conn = open_index(ws)
     try:
-        return _find(ws, conn, cfg, queries, mode, speaker, meeting, k, offset, since, until, kind, newest,
+        return _find(ws, conn, cfg, queries, list(places.values()), mode, speaker, meeting, k, offset, since, until, kind, newest,
                      min(max(0, context), MAX_CONTEXT), posts, full, max_chars)
     finally:
         conn.close()
 
 
-def _find(ws, conn, cfg, queries, mode, speaker, meeting, k, offset, since, until, kind, newest, around, posts, full,
+def _find(ws, conn, cfg, queries, places, mode, speaker, meeting, k, offset, since, until, kind, newest, around, posts, full,
           max_chars) -> dict:
     facts = folder_facts(ws, conn)
     notes: list[str] = []
@@ -925,7 +929,7 @@ def _find(ws, conn, cfg, queries, mode, speaker, meeting, k, offset, since, unti
         how = mode if sims_all[n] is not None or mode == "exact" else "hybrid"
         found, note, more = _score_one(conn, q, how, sims_all[n], segs, middles[n], allowed, where, params)
         if note:
-            notes.append(note if len(queries) == 1 else f"query {n + 1}: {note}")
+            notes.append(note if len(queries) == 1 else f"query {places[n][0]}: {note}")
         capped = capped or more
         top = max((f.bm for f in found.values()), default=0) or 1.0
         # among equal scores: the better word match and the closer meaning, each for half
@@ -933,7 +937,7 @@ def _find(ws, conn, cfg, queries, mode, speaker, meeting, k, offset, since, unti
                                                        -(f.bm / top + f.close), f.row.rowid))
         lists.append([f.row.rowid for f in ranked])
         for f in ranked:
-            asked.setdefault(f.row.rowid, []).append(n + 1)
+            asked.setdefault(f.row.rowid, []).extend(places[n])
             old = by_id.get(f.row.rowid)
             if old is None or f.score > old.score:
                 by_id[f.row.rowid] = f
@@ -954,8 +958,16 @@ def _find(ws, conn, cfg, queries, mode, speaker, meeting, k, offset, since, unti
             app_ids[at] = _app_ids(ws / row.meeting / row.source.replace(".speakers.txt", ".diarization.json"))
         return app_ids[at].get((row.t_sec, " ".join(row.text.split())), set())
 
-    def two_messages(a: Row, b: Row) -> bool:
-        ours, theirs = ids_of(a), ids_of(b)
+    group_ids: dict[int, set[str]] = {}    # line kept -> the app ids of it and of every copy joined to it
+
+    def ids_with(i: int) -> set[str]:
+        if i not in group_ids:
+            group_ids[i] = set(ids_of(by_id[i].row))
+        return group_ids[i]
+
+    def two_messages(i: int, kept_one: int) -> bool:
+        """A copy without an id joins, but must not become a bridge between two ids."""
+        ours, theirs = ids_with(i), ids_with(kept_one)
         return bool(ours and theirs and not ours & theirs)
 
     first_of: dict[tuple, list[int]] = {}    # every message kept under an id, or under the same words and second
@@ -969,7 +981,7 @@ def _find(ws, conn, cfg, queries, mode, speaker, meeting, k, offset, since, unti
         if not full and day and src_kind in CHAT_KINDS:
             keys.append(("said", row.speaker, " ".join(row.text.split()), day, row.t_sec))
         twin = next((t for key in keys for t in first_of.get(key, ())
-                     if key[0] == "id" or by_id[t].row.meeting != row.meeting and not two_messages(row, by_id[t].row)), None)
+                     if key[0] == "id" or by_id[t].row.meeting != row.meeting and not two_messages(i, t)), None)
         for key in keys:
             seen = first_of.setdefault(key, [])
             if (i if twin is None else twin) not in seen:
@@ -978,6 +990,8 @@ def _find(ws, conn, cfg, queries, mode, speaker, meeting, k, offset, since, unti
             kept.append(i)
         else:
             same[i] = twin
+            if i in group_ids:
+                ids_with(twin).update(group_ids[i])
             asked[twin] = sorted({*asked[twin], *asked[i]})
             if row.meeting != by_id[twin].row.meeting:
                 also_in.setdefault(twin, []).append(row.meeting)
