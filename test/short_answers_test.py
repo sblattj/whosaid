@@ -143,6 +143,7 @@ class Search(unittest.TestCase):
         self.assertEqual([h["meeting"] for h in got["hits"]], ["2026-03-10-0900"])
         self.assertEqual(got["left_out"], {"undated_meetings": 1})
         self.assertFalse(server.whosaid_search("x", workspace=str(self.ws), since="last week")["ok"])
+        self.assertIn("invalid since", server.whosaid_search("x", workspace=str(self.ws), since="2026-13-01")["error"])
 
     def test_kind(self):
         chat = self.find("parser budget", mode="exact", kind="chat")
@@ -172,7 +173,9 @@ class Search(unittest.TestCase):
     def test_operators_work_as_before(self):
         self.assertEqual(self.find('"budget parser"', mode="exact")["hits"], [])
         self.assertEqual(len(self.find("bearing OR zeppelin", mode="exact")["hits"]), 2)
-        self.assertTrue(all("gone" not in t for t in lines(self.find("parser NOT gone", mode="exact"))))
+        kept = lines(self.find("parser NOT gone", mode="exact"))
+        self.assertTrue(kept)
+        self.assertTrue(all("gone" not in t for t in kept))
         self.assertEqual(self.find("speaker : eli", mode="exact")["hits"][0]["speaker"], "Eli_Example")
         self.assertEqual(len(self.find("zepp*", mode="exact")["hits"]), 1)
         self.assertTrue(self.find("what's PR-42 (draft", mode="exact")["ok"])
@@ -338,7 +341,10 @@ class Search(unittest.TestCase):
         """The app reads these from the exact call it makes; `whosaid search --json` is unchanged."""
         swift = (REPO / "app/Sources/WhosaidApp/Model.swift").read_text()
         for tool in ("whosaid_search", "whosaid_worklist"):
-            for made in re.findall(rf'mcp\.call\("{tool}", \[(.*?)\], timeout', swift):
+            calls = re.findall(rf'mcp\.call\("{tool}", \[(.*?)\], timeout', swift)
+            self.assertTrue(calls, tool)
+            self.assertEqual(len(calls), swift.count(f'"{tool}"'), "a call this check does not see")
+            for made in calls:
                 self.assertIn('"full": .bool(true)', made)
         got = self.find("parser budget", k=25, full=True, posts=True)
         self.assertTrue(all({"meeting", "t_str", "t_sec", "speaker", "text"} <= set(h) for h in got["hits"]))
@@ -453,6 +459,34 @@ class Statements(unittest.TestCase):
         self.assertEqual(got["left_out"], {"posts": 1})
         self.assertIn("posts=true", got["next_step"])
 
+    def test_a_message_that_only_looks_like_a_post_stays(self):
+        said = ["My manager left the call.", "our client joined the meeting", "The Vendor left the call", "sales guy left the call"]
+        ws = self.build(("2026-01-05-0900", [(300 * n, "Ann", t) for n, t in enumerate(said)]
+                         + [(3000, "Cat", "Ludwig van Example left the call")], "teams-chat", "teams"))
+        got = self.find(ws, "left OR joined")
+        self.assertEqual({h["text"] for h in got["hits"]}, set(said))
+        self.assertEqual(got["left_out"], {"posts": 1})
+
+    def test_turns_around_a_hit_hide_automatic_posts_too(self):
+        ws = self.build(("2026-01-05-0900", [(0, "Ann", "the first crane is here today"), (300, "Cat", "Recording has started"),
+                                             (600, "Bob", "the harbour gate is stuck again")], "teams-chat", "teams"))
+        got = self.find(ws, "harbour", context=2)
+        self.assertEqual(len(got["hits"][0]["before"]), 1)
+        self.assertIn("the first crane is here today", got["hits"][0]["before"][0])
+        self.assertEqual(got["left_out"], {"posts": 1})
+        got = self.find(ws, "harbour", context=2, posts=True)
+        self.assertEqual(len(got["hits"][0]["before"]), 2)
+
+    def test_the_command_refuses_a_limit_nothing_fits_in(self):
+        ws = self.build(("2026-01-05-0900", [(0, "Ann", "the crane " + "is stuck " * 300)]))
+        def run(limit):
+            return subprocess.run([sys.executable, str(REPO / "lib/search.py"), "find", str(ws), "--q=crane", "--mode=exact",
+                                   "--full", f"--max-chars={limit}"], capture_output=True, text=True)
+        self.assertEqual(run(100).returncode, 2)
+        got = run(search.MIN_CHARS)
+        self.assertEqual(json.loads(got.stdout)["hits"], [])
+        self.assertLessEqual(len(got.stdout.strip()), search.MIN_CHARS)
+
     def test_odd_dates_and_an_old_index(self):
         turns = [(5, "Ann", "the harbour crane is stuck again today")]
         ws = self.build(("2026-13-45-0900", turns), ("2026-01-02-0900", turns))
@@ -542,7 +576,8 @@ class Worklist(unittest.TestCase):
         self.assertEqual(self.todo(since="2026-06-22")["total"], 12)
         self.assertEqual(self.todo(since="2026-01-01")["total"], 16)
         self.assertEqual(self.todo(since="2026-06-22", full=True)["total"], 12)
-        self.assertFalse(server.whosaid_worklist(workspace=str(self.ws), since="May")["ok"])
+        for bad in ("May", "2026-13-01", "2026-02-30"):
+            self.assertFalse(server.whosaid_worklist(workspace=str(self.ws), since=bad)["ok"], bad)
 
     def test_since_names_undated_items(self):
         corpus = json.loads(self.corpus.read_text())
@@ -621,6 +656,31 @@ class TeamsLive(unittest.TestCase):
         self.assertEqual(self.live(person="cat coder", limit=5)["total"], 27)
         self.assertEqual({m["author"] for m in self.live(person="me")["messages"]}, {"Ann Example"})
 
+    def test_text_matches_from_the_start_of_a_word(self):
+        for n, said in ((3, "crane border"), (4, "two crane orders"), (5, "see (order) for crane #42"), (6, "起重机订单")):
+            self.messages[n]["text"] = said
+        self.assertEqual([m["text"] for m in self.live(text="crane order")["messages"]],
+                         ["two crane orders", "see (order) for crane #42"])
+        self.assertEqual(self.live(text="#42")["total"], 1)
+        self.assertEqual(self.live(text="订单")["total"], 1)
+
+    def test_the_size_limit_covers_chat_names_and_the_image_report(self):
+        for n, m in enumerate(self.messages):
+            m["chat_id"] = f"19:{n}"
+        names = {f"19:{n}": f"Chat about dock number {n}" for n in range(81)}
+        report = {"port": 9333, "attempted": 40, "fetched": 0, "error": "e" * 900,
+                  "failed": [{"url": "https://example.com/" + "u" * 300, "error": "no"}] * 40}
+        real = teams_cache.messages
+        with patch.object(teams_cache, "name_chats", lambda *a: names), \
+                patch.object(teams_cache, "messages", lambda *a, **k: {**real(*a, **k), "images_fetch": report}):
+            for kw in ({}, {"full": True}):
+                got = self.live(max_tokens=400, **kw)
+                self.assertLessEqual(numbers.tokens(got), 400, kw)
+                self.assertEqual(got["images_fetch"]["failed_left_out"], 38)
+                self.assertEqual(got["chats"], sorted({m["chat"] for m in got["messages"]}))
+            self.assertGreater(self.live(max_tokens=400)["count"], 0)
+            self.assertEqual(self.live(full=True)["images_fetch"], report)
+
     def test_a_cut_answer_says_so_first(self):
         got = self.live()
         self.assertEqual(list(got)[:2], ["ok", "cut_off"])
@@ -652,6 +712,7 @@ class TeamsLive(unittest.TestCase):
             seen, offset = [], 0
             while offset < 200:
                 got = self.live(action="chats", offset=offset)
+                self.assertGreater(got["count"], 0)
                 self.assertLessEqual(numbers.tokens(got), 2000)
                 self.assertIn(f"SHOWN {got['count']} of 200 chats", got["cut_off"])
                 seen += [c["chat_id"] for c in got["chats"]]

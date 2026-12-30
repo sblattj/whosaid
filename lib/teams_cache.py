@@ -1377,7 +1377,7 @@ def messages(chat: str | None = None, since_ms: int | None = None, limit: int | 
              offset: int = 0) -> dict:
     """Newest messages, oldest first, optionally of chats whose name matches `chat`.
 
-    text keeps messages that hold all of its words, person those by an author whose name contains it ("me" and
+    text keeps messages that hold all of its words (or longer words that start with them), person those by an author whose name contains it ("me" and
     "you" are the account's own); both look at every message in the window, before limit cuts to the newest.
     offset skips that many of the newest, to read on where a cut answer stopped.
 
@@ -1392,7 +1392,8 @@ def messages(chat: str | None = None, since_ms: int | None = None, limit: int | 
     cname = name_chats(data, ws)
     want = (chat or "").strip().lower()
     rows = []
-    words = (text or "").lower().split()
+    # From the start of a word: "order" finds "orders", not "border". Scripts without spaces match anywhere.
+    words = [re.compile((r"(?<!\w)" if re.match(r"[a-z0-9_]", w) else "") + re.escape(w)) for w in (text or "").lower().split()]
     who = " ".join((person or "").replace("_", " ").lower().split())
     if fetch_images and fetcher is None:
         import teams_live_transcript as tlt
@@ -1408,7 +1409,7 @@ def messages(chat: str | None = None, since_ms: int | None = None, limit: int | 
         n = cname.get(m["chat_id"], m["chat_id"])
         if want and not ((n.lower() == want) if exact else (want in n.lower() or want == m["chat_id"].lower())):
             continue
-        if words and not all(w in m["text"].lower() for w in words):
+        if words and not all(w.search(m["text"].lower()) for w in words):
             continue
         if who and not (m["self"] if who in ("me", "you") else
                         who in " ".join((m["author"] or "").replace("_", " ").lower().split())):
@@ -1602,7 +1603,7 @@ def main(argv: list[str] | None = None) -> int:
     pl.add_argument("--chat", help="chat name (case-insensitive substring) or chat id")
     pl.add_argument("--since", default=None, help="90m, 2h, 3d, 1w or ISO (default 2h; 14d with --chat)")
     pl.add_argument("--limit", type=int, default=50, help="how many of the newest to show (default 50, 0 = all)")
-    pl.add_argument("--text", default=None, help="only messages that hold all of these words")
+    pl.add_argument("--text", default=None, help="only messages that hold all of these words, or words that start with them")
     pl.add_argument("--from", dest="person", default=None, metavar="NAME",
                     help="only messages by this person (part of the name; me = you)")
     pl.add_argument("--fetch-images", action="store_true",

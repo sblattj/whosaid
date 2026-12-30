@@ -1536,6 +1536,14 @@ _MIN_TOKENS = 400        # one hit with its frame always fits in this
 _DAY_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
+def _is_day(value: str) -> bool:
+    """A day that exists, as YYYY-MM-DD."""
+    try:
+        return bool(_DAY_RE.fullmatch(value) and datetime.strptime(value, "%Y-%m-%d"))
+    except ValueError:
+        return False
+
+
 def _answer_chars(out: dict) -> int:
     """Characters an answer takes on the wire (one JSON text), workspace_source included."""
     return len(json.dumps({"workspace_source": _WS_SOURCE, **out}, ensure_ascii=False, separators=(",", ":")))
@@ -1629,7 +1637,7 @@ def whosaid_search(
         args.append(f"--meeting={meeting.strip()}")
     for name, value in (("since", since), ("until", until)):
         if value:
-            if not _DAY_RE.fullmatch(str(value).strip()):
+            if not _is_day(str(value).strip()):
                 return _ws_error(f"invalid {name} '{value}'", "pass a day as YYYY-MM-DD")
             args.append(f"--{name}={str(value).strip()}")
     if kind:
@@ -2807,7 +2815,7 @@ def whosaid_worklist(
         return err
     status = (str(status).strip() or None) if status is not None else None
     since = str(since or "").strip()
-    if since and not _DAY_RE.fullmatch(since):
+    if since and not _is_day(since):
         return _ws_error(f"invalid since '{since}'", "pass a day as YYYY-MM-DD")
     short = compact is None and not full
     room, err = _token_limit(max_tokens, not short)
@@ -4109,7 +4117,7 @@ _DESC_TEAMS_LIVE = (
     "It holds only what the app has synced: recent chats and the "
     "ones opened lately, not full history; search older chats with whosaid_search. "
     "action='messages' (default): the newest messages, oldest first. Narrow with chat (part of the chat "
-    "name, or a chat id), text (all its words), person (part of the author's name; me = you) and "
+    "name, or a chat id), text (all its words, or words starting with them), person (part of the author's name; me = you) and "
     "since_minutes (default 240; 20160 = 14 days): all look at every message in the window, then limit "
     "(default 50, max 500) and max_tokens (0 = 2000 when short) keep the newest. A cut_off line says how many "
     "are missing; offset skips that many of the newest to read on. Short by default: at, author, text, chat "
@@ -4172,6 +4180,17 @@ def _short_chats(res: dict, chat: Optional[str], limit: int, offset: int, room: 
     return out
 
 
+def _short_fetch(report: dict) -> dict:
+    """The image fetch report within a size limit: two failures as examples, the rest counted."""
+    def clip(value):
+        return value[:120] + "..." if isinstance(value, str) and len(value) > 120 else value
+    failed = report.get("failed") or []
+    out = {**report, "error": clip(report.get("error")), "failed": [{k: clip(v) for k, v in f.items()} for f in failed[:2]]}
+    if len(failed) > 2:
+        out["failed_left_out"] = len(failed) - 2
+    return out
+
+
 @mcp.tool(name="whosaid_teams_live", description=_DESC_TEAMS_LIVE,
           annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
 def whosaid_teams_live(action: Literal["messages", "chats"] = "messages", chat: Optional[str] = None,
@@ -4204,13 +4223,17 @@ def whosaid_teams_live(action: Literal["messages", "chats"] = "messages", chat: 
                          "WHOSAID_TEAMS_CACHE to its IndexedDB directory; `whosaid teams cache-status` checks",
                          category="teams_cache")
     rows = res["messages"]
+    names = [m["chat"] for m in rows]
+    if room and res.get("images_fetch"):
+        res["images_fetch"] = _short_fetch(res["images_fetch"])
     if not full:
         rows = [_short_message(m, len(res["chats"]) > 1) for m in rows]
         res = {k: res[k] for k in ("ok", "newest_message_at", "chats", "total", "count", "images_fetch") if k in res}
 
     def answer(n: int) -> dict:
         cut = teams_cache.cut_off(res["total"], n, offset, f": pass offset={offset + n} for them, or narrow the search")
-        return {"ok": True, **({"cut_off": cut} if cut else {}), **res, "count": n, "messages": rows[len(rows) - n:]}
+        return {"ok": True, **({"cut_off": cut} if cut else {}), **res, "count": n,
+                "chats": sorted(set(names[len(names) - n:])), "messages": rows[len(rows) - n:]}
 
     n = len(rows)
     out = answer(n)

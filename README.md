@@ -1171,7 +1171,7 @@ whosaid teams sync ~/meetings              # write cache messages the workspace 
 whosaid teams cache-status                 # where the cache is, when Teams last wrote it, whether it holds chats
 ```
 
-`--text` keeps messages that hold all of its words and `--from` those by one person (`me` is you). Both look at every
+`--text` keeps messages that hold all of its words (`order` also finds `orders`, not `border`) and `--from` those by one person (`me` is you). Both look at every
 message in the time window before `--limit` (default 50, `0` for all) picks the newest. When messages are left out, a
 line such as `SHOWN 50 of 81 messages; 31 OLDER LEFT OUT` stands above and below them (with `--json` it goes to stderr,
 and `total` beside `count` says the same).

@@ -641,12 +641,16 @@ JOIN_GAP_S = 120            # turns further apart than this are not one remark
 MAIL_KIND = "outlook-mail"
 NEWEST_HALF_LIFE_DAYS = 30
 MAX_CONTEXT = 10
+MIN_CHARS = 600             # an answer with no hits and all its notes fits in this
 CHAT_KINDS = ("teams-chat",)
 FOLDER_DATE = re.compile(r"\d{4}-\d{2}-\d{2}(?!\d)")
 # Lines the meeting software posts into a chat by itself. Whole line only, chats only.
 _DONE = r"(?:has |have |was |is |are )?(?:now )?(?:started|ended|stopped|ready|available|saved)"
 _SUBJECT = r"(?:the )?(?:meeting|call|recording|transcription|transcript|(?:meeting )?recap)"
-_NAME = r"(?!(?:i|we|you|they|he|she|it|sorry|who|everyone|everybody|someone|just|already|then|so|and)\b)\w[\w'.-]*"
+# A name: no pronoun or "my ...", and no small first letter ("my manager left the call" is a person writing).
+_NAME = (r"(?!(?:i|we|you|they|he|she|it|sorry|who|everyone|everybody|someone|just|already|then|so|and"
+         r"|my|our|your|his|her|their|its|the|this|that|a|an|no|nobody|another)\b)"
+         r"(?:(?:van|von|de|del|der|den|di|da|la|el|al|bin)\b|(?-i:(?![a-z]))\w[\w'.-]*)")
 AUTO_POST = re.compile(
     rf"(?!the \w+ (?:is|was|has|have|are)\b)(?:{_SUBJECT}(?: (?:for|of) .{{1,200}}?)? {_DONE}(?:[ :,]*(?:\d+ ?(?:h|m|s|hours?|minutes?|mins?|seconds?|secs?)\b[ ,]*)+)?"
     rf"|{_NAME}(?: {_NAME}){{0,4}} (?:joined|left) the (?:meeting|call)"
@@ -1022,7 +1026,7 @@ def _find(ws, conn, cfg, queries, mode, speaker, meeting, k, offset, since, unti
     def line(row: Row) -> str:
         return f"[{row.t_str}] {row.speaker}: {row.text if full else _clip(row.text, words, CLIP_CONTEXT)}"
 
-    def show(group: list[int], shown: set[int], with_context: bool) -> dict:
+    def show(group: list[int], shown: set[int], hidden: set[int], with_context: bool) -> dict:
         best = max((by_id[i] for i in group if i in by_id), key=lambda f: f.score)
         first = rows[group[0]]
         score = round(best.score, 2)
@@ -1055,6 +1059,9 @@ def _find(ws, conn, cfg, queries, mode, speaker, meeting, k, offset, since, unti
         if around and with_context:
             for name, ids in (("before", range(group[0] - around, group[0])), ("after", range(group[-1] + 1, group[-1] + around + 1))):
                 turns = beside_rows(ids)
+                if not posts:
+                    hidden.update(r.rowid for r in turns if is_post(r))
+                    turns = [r for r in turns if not is_post(r)]
                 if turns:
                     out[name] = [line(r) for r in turns]
                     shown.update(r.rowid for r in turns)
@@ -1066,8 +1073,8 @@ def _find(ws, conn, cfg, queries, mode, speaker, meeting, k, offset, since, unti
         return out
 
     def answer(count: int, with_context: bool = True, extra: str | None = None) -> dict:
-        shown = {i for g in page[:count] for i in g}
-        out: dict = {"engine": engine, "hits": [show(g, shown, with_context) for g in page[:count]]}
+        shown, hidden = {i for g in page[:count] for i in g}, set(post_ids)
+        out: dict = {"engine": engine, "hits": [show(g, shown, hidden, with_context) for g in page[:count]]}
         left: dict = {}
         rest = merged[offset + count:]
         if rest:
@@ -1076,8 +1083,8 @@ def _find(ws, conn, cfg, queries, mode, speaker, meeting, k, offset, since, unti
             if weak:
                 left["weak"] = weak
             left["next"] = f"offset={offset + count}"
-        if post_ids:
-            left["posts"] = len(post_ids)
+        if hidden:
+            left["posts"] = len(hidden)
         if undated:
             left["undated_meetings"] = len(undated)
         if unplaced:
@@ -1286,6 +1293,9 @@ def cmd_find(args: argparse.Namespace) -> int:
     if args.k < 1 or args.offset < 0 or args.context < 0:
         log("find: -k must be at least 1; --offset and --context at least 0")
         return 2
+    if args.max_chars is not None and args.max_chars < MIN_CHARS:
+        log(f"find: --max-chars must be at least {MIN_CHARS}")
+        return 2
     _dump(find(_ws(args), args.q, mode=args.mode, speaker=args.speaker, meeting=args.meeting, k=args.k,
                offset=args.offset, since=args.since, until=args.until, kind=args.kind, newest=args.newest,
                context=args.context, posts=args.posts, full=args.full, max_chars=args.max_chars))
@@ -1387,7 +1397,7 @@ def build_parser() -> argparse.ArgumentParser:
     pf.add_argument("--context", type=int, default=0, metavar="N", help=f"N turns around each hit (max {MAX_CONTEXT})")
     pf.add_argument("--posts", action="store_true", help="keep automatic meeting posts")
     pf.add_argument("--full", action="store_true", help="every field, whole turns")
-    pf.add_argument("--max-chars", type=int, default=None, help="size limit of the whole answer")
+    pf.add_argument("--max-chars", type=int, default=None, help=f"size limit of the whole answer (at least {MIN_CHARS})")
     pf.add_argument("--json", action="store_true", help="accepted; the answer is always JSON")
     pf.set_defaults(func=cmd_find)
 
