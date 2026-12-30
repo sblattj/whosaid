@@ -82,7 +82,7 @@ from wsconfig import (  # noqa: E402
     iter_meetings, load_config, log, ollama_up, ollama_url, parse_turns,
     resolve_workspace, search_db, tsec,
 )
-from message_identity import MessageIndex  # noqa: E402
+from message_identity import MessageIndex, app_message_id  # noqa: E402
 
 try:
     import numpy as np  # optional: vectorized cosine over the embedding matrix
@@ -867,18 +867,17 @@ def _find(ws, conn, cfg, queries, mode, speaker, meeting, k, offset, since, unti
     for folder, (day, src_kind) in facts.items():
         if meeting and meeting.lower() not in folder.lower():
             continue
-        if since or until:
-            if day is None:
-                undated.add(folder)
-                continue
-            if since and day < since or until and day > until:
-                continue
+        if day and (since and day < since or until and day > until):
+            continue
         if kind:
             if src_kind == MAIL_KIND or src_kind is None and (ws / folder / "teams.speakers.txt").is_file():
                 unplaced.add(folder)
                 continue
             if (kind == "chat") != (src_kind in CHAT_KINDS):
                 continue
+        if day is None and (since or until):
+            undated.add(folder)
+            continue
         folders.add(folder)
     want_speaker = speaker_key(speaker)
     post_ids: set[int] = set()
@@ -935,10 +934,25 @@ def _find(ws, conn, cfg, queries, mode, speaker, meeting, k, offset, since, unti
                 by_id[f.row.rowid] = f
     order = list(dict.fromkeys(i for tier in itertools.zip_longest(*lists) for i in tier if i is not None))
 
-    # One message is one hit. The same id is the same message. Without ids, a copied chat has the same
+    # One message is one hit. The same id is the same message, and two ids are two messages. Without
+    # an id on one side, a copied chat has the same
     # person, words, day and clock time in another chat folder; the short answer joins those and names
     # the other folder (also_in). Turns of a call are never joined this way: the same words said twice
     # are two statements.
+    app_ids: dict[tuple, dict] = {}
+
+    def ids_of(row: Row) -> set[str]:
+        """The app's own ids for this line. The index's id will not do: without one it is made from the
+        chat's name, which a copy may have changed."""
+        at = (row.meeting, row.source)
+        if at not in app_ids:
+            app_ids[at] = _app_ids(ws / row.meeting / row.source.replace(".speakers.txt", ".diarization.json"))
+        return app_ids[at].get((row.t_sec, " ".join(row.text.split())), set())
+
+    def two_messages(a: Row, b: Row) -> bool:
+        ours, theirs = ids_of(a), ids_of(b)
+        return bool(ours and theirs and not ours & theirs)
+
     first_of: dict = {}
     same: dict[int, int] = {}
     also_in: dict[int, list[str]] = {}
@@ -950,7 +964,8 @@ def _find(ws, conn, cfg, queries, mode, speaker, meeting, k, offset, since, unti
         if not full and day and src_kind in CHAT_KINDS:
             keys.append(("said", row.speaker, " ".join(row.text.split()), day, row.t_sec))
         twin = next((first_of[key] for key in keys if key in first_of
-                     and (key[0] == "id" or by_id[first_of[key]].row.meeting != row.meeting)), None)
+                     and (key[0] == "id" or by_id[first_of[key]].row.meeting != row.meeting
+                          and not two_messages(row, by_id[first_of[key]].row))), None)
         for key in keys:
             first_of.setdefault(key, i if twin is None else twin)
         if twin is None:
@@ -1070,7 +1085,7 @@ def _find(ws, conn, cfg, queries, mode, speaker, meeting, k, offset, since, unti
         if left:
             out["left_out"] = left
         say = [*notes, *([extra] if extra else [])]
-        if capped and not rest:
+        if capped:
             say.append(f"by meaning only the {CANDIDATES} closest lines are ranked: narrow the search to reach others")
         if offset and offset >= len(merged):
             say.append(f"offset is past the last of {len(merged)} hits")
@@ -1094,6 +1109,20 @@ def _find(ws, conn, cfg, queries, mode, speaker, meeting, k, offset, since, unti
         need = size(out) // 4 + 1
         out = answer(0, extra=f"the next hit alone needs about {need} more tokens than none: raise max_tokens"
                      + (" or drop full" if full else ""))
+    return out
+
+
+def _app_ids(sidecar: Path) -> dict[tuple, set[str]]:
+    """(second, text) -> the ids the chat app gave the messages there, from a chat's saved segments."""
+    out: dict[tuple, set[str]] = {}
+    try:
+        segments = json.loads(sidecar.read_text()).get("segments") or []
+    except (OSError, ValueError, AttributeError):
+        return out
+    for seg in segments:
+        own = app_message_id(seg) if isinstance(seg, dict) else None
+        if own and isinstance(seg.get("start"), (int, float)):
+            out.setdefault((int(seg["start"]), " ".join(str(seg.get("text", "")).split())), set()).add(own)
     return out
 
 

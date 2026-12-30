@@ -32,6 +32,15 @@ def _context(source: dict) -> list[str]:
     return ["id", str(context)] if context else ["name", normalized(source.get("chat_name", ""))]
 
 
+def app_message_id(segment: dict) -> str | None:
+    """The id the chat or mail app gave the message; None when the import had none."""
+    explicit = segment.get("message_id") or segment.get("source_message_id")
+    mid = segment.get("mid")
+    if not explicit and mid is not None and str(mid) != str(segment.get("epoch_ms")):
+        explicit = mid
+    return str(explicit) if explicit else None
+
+
 def source_message_id(source: dict, segment: dict) -> str | None:
     """Prefer a real source ID, else exact context + clock + speaker + text.
 
@@ -46,12 +55,9 @@ def source_message_id(source: dict, segment: dict) -> str | None:
     if not context[1]:
         return None
     epoch = segment.get("epoch_ms")
-    explicit = segment.get("message_id") or segment.get("source_message_id")
-    mid = segment.get("mid")
-    if not explicit and mid is not None and str(mid) != str(epoch):
-        explicit = mid
+    explicit = app_message_id(segment)
     if explicit:
-        return "msg:" + _digest([kind, context, str(explicit)])
+        return "msg:" + _digest([kind, context, explicit])
     clock = epoch if isinstance(epoch, int) and not isinstance(epoch, bool) else None
     if clock is None and source.get("day") and segment.get("start") is not None:
         clock = [source["day"], segment["start"]]

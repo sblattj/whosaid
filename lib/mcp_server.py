@@ -32,7 +32,7 @@ import tempfile
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Annotated, Literal, Optional
+from typing import Annotated, Literal, Optional, Union
 
 from pydantic import Field
 
@@ -1584,7 +1584,7 @@ def whosaid_search(
     offset: int = 0,
     posts: bool = False,
     full: bool = False,
-    also: Optional[list[str]] = None,
+    also: Union[str, list[str], None] = None,
 ) -> dict:
     """Shell `search.py find <ws> --q=QUERY [--q=...] --mode M -k N [filters] --json`.
 
@@ -1595,7 +1595,7 @@ def whosaid_search(
     ws, err = _resolve_ws(workspace)
     if err:
         return err
-    queries = [str(q).strip() for q in [query, *(also or [])] if str(q or "").strip()]
+    queries = [str(q).strip() for q in [query, *([also] if isinstance(also, str) else also or [])] if str(q or "").strip()]
     if not queries:
         return _ws_error("query is empty", "pass a word, phrase, or question to search for")
     if len(queries) > _MAX_QUERIES:
@@ -1653,7 +1653,7 @@ def whosaid_search(
             out[key] = payload[key]
     if hits and full:
         out["next_step"] = "call whosaid_context(meeting, t_str) on a hit for the verbatim turns around it"
-    elif not hits and (out.get("left_out") or {}).get("posts"):
+    elif not hits and not offset and set(out.get("left_out") or {}) == {"posts"}:
         out["next_step"] = "only automatic meeting posts matched: posts=true shows them"
     elif not hits and not (out.get("left_out") or {}).get("hits"):
         out["next_step"] = ("no hits: loosen the query or the filters, or run whosaid_workspace_status to confirm "
@@ -2820,8 +2820,10 @@ def whosaid_worklist(
                                    since, old, room, extra)
         undated = 0
         if since:
-            undated = sum(not _last_seen_day(i) for i in data.get("items") or [])
-            data = {**data, "items": [i for i in data.get("items") or [] if _last_seen_day(i) >= since]}
+            items = data.get("items") or []
+            undated = _worklist_view(ws, who, {**data, "items": [i for i in items if not _last_seen_day(i)]}, tier, 1, 0,
+                                     True, kind, status, accepted_only, as_of)["total"]
+            data = {**data, "items": [i for i in items if _last_seen_day(i) >= since]}
         out = _worklist_view(ws, who, data, tier, limit, offset, bool(compact) and not full, kind, status,
                              accepted_only, as_of)
         if since:

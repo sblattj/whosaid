@@ -256,6 +256,37 @@ class Search(unittest.TestCase):
         self.assertEqual(short["left_out"], {"hits": 1, "weak": 1, "next": "offset=2"})
         self.assertEqual(len(full["hits"]), 3, "full, which the app asks for, holds nothing back")
 
+    def test_newest_weighs_a_line_of_two_months_ago_well_under_a_new_one(self):
+        rows = [("2026-01-10-0900", 1.0), ("2026-05-10-0900", 0.75), ("2026-05-10-0900", 0.5)]
+        found = {n: search._Found(search.Row(n, m, "", "A", n * 500, "x", n, f"one two three four five {n}"), v, 0, True, False)
+                 for n, (m, v) in enumerate(rows, 1)}
+        real = search._rows_by_id
+        with patch.object(search, "_score_one", lambda *a: (found, None, False)), \
+                patch.object(search, "_rows_by_id", lambda c, ids: {**real(c, ids), **{n: f.row for n, f in found.items()}}):
+            for newest, want in ((False, [1.0, 0.75, 0.5]), (True, [0.75, 1.0, 0.5])):
+                got = search.find(self.ws, ["x"], mode="exact", newest=newest)
+                self.assertEqual([h["score"] for h in got["hits"]], want)
+
+    def test_also_takes_one_search_or_several(self):
+        want = self.find("bearing", also=["zeppelin"], mode="exact")["hits"]
+        self.assertEqual({n for h in want for n in h["q"]}, {1, 2})
+        self.assertEqual(self.find("bearing", also="zeppelin", mode="exact")["hits"], want)
+
+    def test_advice_never_denies_a_real_hit(self):
+        for kw in ({"offset": 9}, {"full": True, "max_tokens": 400}):
+            tmp = tempfile.TemporaryDirectory(prefix="whosaid-short-")
+            self.addCleanup(tmp.cleanup)
+            ws = Path(tmp.name)
+            (ws / "whosaid.toml").write_text('[workspace]\nowner = "A"\ntz = "UTC"\n[search]\nembed = false\n')
+            call(ws, "2026-01-05-0900", [(0, "Ann", "Recording has started"),
+                                         (600, "Bob", "the recording of the crane " + "swings over the dock " * 120)],
+                 "teams-chat", "teams")
+            subprocess.run([sys.executable, str(REPO / "lib/search.py"), "build", str(ws)], check=True, capture_output=True)
+            got = server.whosaid_search("recording", workspace=str(ws), mode="exact", **kw)
+            self.assertEqual((got["hits"], got["left_out"]["posts"]), ([], 1))
+            self.assertNotIn("only automatic", got.get("next_step", ""))
+            self.assertIn("max_tokens" if "full" in kw else "past the last of 1", got["note"])
+
     def test_context_stays_in_its_meeting_and_a_missing_one_is_named(self):
         got = self.find("bearing", mode="exact", context=10)["hits"][0]
         around = " ".join(got.get("before", []) + got.get("after", []))
@@ -350,6 +381,32 @@ class Statements(unittest.TestCase):
         self.assertEqual(len(self.find(ws, "another meeting")["hits"]), 3)
         self.assertEqual(len(self.find(ws, "cancel vendor")["hits"]), 6)
 
+    def test_two_ids_are_two_messages_and_undated_chats_stay_apart(self):
+        said = [(5, "Bob", "please move the harbour crane before noon")]
+        ws = self.build(*[(f, said, "teams-chat", "teams") for f in ("2026-02-01-0900", "2026-02-01-1000", "dock", "yard")])
+        self.assertEqual(sorted(len(h.get("also_in", [])) for h in self.find(ws, "harbour crane")["hits"]), [0, 0, 1])
+        for ids, hits in ((("1", None), 3), (("1", "2"), 4), (("1", "1"), 3)):    # the app's own ids decide
+            for folder, own in zip(("2026-02-01-0900", "2026-02-01-1000"), ids):
+                seg = {"start": 5, "end": 6, "speaker": "Bob", "text": said[0][2], "epoch_ms": 5, "mid": own}
+                (ws / folder / "teams.diarization.json").write_text(json.dumps(
+                    {"source": {"kind": "teams-chat", "chat_name": folder, "creation_time": "2026-02-01T09:00:00Z"}, "segments": [seg]}))
+            self.index(ws)
+            self.assertEqual(len(self.find(ws, "harbour crane")["hits"]), hits, ids)
+
+    def test_kind_comes_before_undated(self):
+        said = [(5, "Bob", "please move the harbour crane before noon")]
+        ws = self.build(("2026-02-01-0900", said, "teams-chat", "teams"), ("dock", said, "teams-chat", "teams"),
+                        ("hand-named", said), ("2026-01-01-mail", said, "outlook-mail"), ("2026-02-02-mail", said, "outlook-mail"))
+        got = self.find(ws, "harbour crane", kind="chat", since="2026-01-15")
+        self.assertEqual(len(got["hits"]), 1)
+        self.assertEqual(got["left_out"], {"undated_meetings": 1, "other_folders": 1})
+
+    def test_a_joined_turn_has_the_time_of_the_line_that_matched(self):
+        ws = self.build(("2026-01-05-0900", [(0, "Ann", "Can someone look at the order today please"), (10, "Ann", "crane approved")]))
+        got = self.find(ws, "approved")["hits"]
+        self.assertEqual([(h["t_str"], h["text"]) for h in got],
+                         [("00:00:10", "Can someone look at the order today please crane approved")])
+
     def test_kind_counts_what_it_cannot_place(self):
         turns = [(5, "Ann", "the harbour crane is stuck again today")]
         for graph in (True, False):
@@ -402,6 +459,7 @@ class Statements(unittest.TestCase):
         self.assertEqual({h["speaker"] for h in got["hits"]}, {"Ann"})
         last = self.find(ws, "harbour crane", mode="meaning", offset=95)
         self.assertNotIn("left_out", last)
+        self.assertIn("only the 100 closest", self.find(ws, "harbour crane", mode="meaning")["note"], "page one says it too")
         self.assertIn("only the 100 closest", last["note"])
 
     def test_clip(self):
@@ -478,6 +536,8 @@ class Worklist(unittest.TestCase):
         self.corpus.write_text(json.dumps(corpus))
         for kw in ({}, {"full": True}, {"compact": True}):
             self.assertEqual(self.todo(since="2026-06-22", **kw)["left_out"]["undated"], 3, kw)
+            counts = [self.todo(since="2026-06-22", tier=t, **kw).get("left_out", {}).get("undated", 0) for t in ("P1", "P2", "P3")]
+            self.assertEqual(sum(counts), 3, kw)
 
     def test_a_page_cut_by_size_has_a_token_and_a_too_big_item_a_note(self):
         got = self.todo(limit=15, max_tokens=400)
