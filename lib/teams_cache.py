@@ -1394,7 +1394,7 @@ def messages(chat: str | None = None, since_ms: int | None = None, limit: int | 
     rows = []
     # From the start of a word: "order" finds "orders" and "my_order", not "border"; "42" finds "PR42", not "142".
     # Only a Latin letter before a letter, or a digit before a digit, means the word began earlier.
-    words = [re.compile((r"(?<![a-zà-öø-ÿ])" if "a" <= w[0] <= "z" else "(?<![0-9])" if "0" <= w[0] <= "9" else "")
+    words = [re.compile((r"(?<![a-zà-öø-ÿ])" if re.match("[a-zà-öø-ÿ]", w) else "(?<![0-9])" if "0" <= w[0] <= "9" else "")
                         + re.escape(w)) for w in (text or "").lower().split()]
     who = " ".join((person or "").replace("_", " ").lower().split())
     if fetch_images and fetcher is None:

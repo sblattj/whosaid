@@ -958,7 +958,7 @@ def _find(ws, conn, cfg, queries, mode, speaker, meeting, k, offset, since, unti
         ours, theirs = ids_of(a), ids_of(b)
         return bool(ours and theirs and not ours & theirs)
 
-    first_of: dict = {}
+    first_of: dict[tuple, list[int]] = {}    # every message kept under an id, or under the same words and second
     same: dict[int, int] = {}
     also_in: dict[int, list[str]] = {}
     kept = []
@@ -968,11 +968,12 @@ def _find(ws, conn, cfg, queries, mode, speaker, meeting, k, offset, since, unti
         keys = [("id", message_ids[i])] if message_ids.get(i) else []
         if not full and day and src_kind in CHAT_KINDS:
             keys.append(("said", row.speaker, " ".join(row.text.split()), day, row.t_sec))
-        twin = next((first_of[key] for key in keys if key in first_of
-                     and (key[0] == "id" or by_id[first_of[key]].row.meeting != row.meeting
-                          and not two_messages(row, by_id[first_of[key]].row))), None)
+        twin = next((t for key in keys for t in first_of.get(key, ())
+                     if key[0] == "id" or by_id[t].row.meeting != row.meeting and not two_messages(row, by_id[t].row)), None)
         for key in keys:
-            first_of.setdefault(key, i if twin is None else twin)
+            seen = first_of.setdefault(key, [])
+            if (i if twin is None else twin) not in seen:
+                seen.append(i if twin is None else twin)
         if twin is None:
             kept.append(i)
         else:
@@ -1120,6 +1121,9 @@ def _find(ws, conn, cfg, queries, mode, speaker, meeting, k, offset, since, unti
         need = size(out) // 4 + 1
         out = answer(0, extra=f"the next hit alone needs about {need} more tokens than none: raise max_tokens"
                      + (" or drop full" if full else ""))
+    over = size(out) - max_chars
+    if over > 0 and not out["hits"] and out.get("note"):
+        out["note"] = "..." + out["note"][over + 3:]    # many queries, a note each: what to do next stands at the end
     return out
 
 

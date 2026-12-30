@@ -55,6 +55,7 @@ class Frozen(unittest.TestCase):
     def test_cost_and_right_lines(self):
         self.assertLessEqual(self.now["search_tokens"], 0.4 * self.before["search_tokens"])
         for name, old in self.before["searches"].items():
+            self.assertEqual(len(old["places"]), len(self.now["searches"][name]["places"]), name)
             for then, now in zip(old["places"], self.now["searches"][name]["places"]):
                 if then is not None:
                     self.assertIsNotNone(now, f"{name}: a line found before is gone")
@@ -399,6 +400,29 @@ class Statements(unittest.TestCase):
             self.index(ws)
             self.assertEqual(len(self.find(ws, "harbour crane")["hits"]), hits, ids)
 
+    def test_a_copy_is_compared_with_every_message_kept(self):
+        said = [(5, "Bob", "please move the harbour crane before noon")]
+        folders = ("2026-02-01-0900", "2026-02-01-1000", "2026-02-01-1100")
+        ws = self.build(*[(f, said, "teams-chat", "teams") for f in folders])
+        for ids in (("1", "2", "2"), ("1", "2", "1"), ("1", "1", "2")):
+            for folder, own in zip(folders, ids):
+                (ws / folder / "teams.diarization.json").write_text(json.dumps({
+                    "source": {"kind": "teams-chat", "chat_name": folder, "creation_time": "2026-02-01T09:00:00Z"},
+                    "segments": [{"start": 5, "end": 6, "speaker": "Bob", "text": said[0][2], "epoch_ms": 5, "mid": own}]}))
+            self.index(ws)
+            got = self.find(ws, "harbour crane")["hits"]
+            self.assertEqual(sorted(len(h.get("also_in", [])) for h in got), [0, 1], ids)
+
+    def test_many_notes_keep_to_the_limit_too(self):
+        ws = self.build(("2026-01-05-0900", [(300 * n, "Ann", f"the crane number{n} is stuck again") for n in range(10)]))
+        asks = [f"crane number{n} zeppelin{n}" for n in range(10)]
+        whole = search.find(ws, asks, mode="exact")
+        self.assertGreater(len(whole["note"]), search.MIN_CHARS)
+        got = search.find(ws, asks, mode="exact", max_chars=search.MIN_CHARS)
+        self.assertLessEqual(len(json.dumps(got, ensure_ascii=False, separators=(",", ":"))), search.MIN_CHARS)
+        self.assertTrue(got["note"].startswith("..."))
+        self.assertIn("raise max_tokens", got["note"])
+
     def test_a_damaged_chat_file_never_fails_a_search(self):
         said = [(5, "Bob", "please move the harbour crane before noon")]
         ws = self.build(*[(f, said, "teams-chat", "teams") for f in ("2026-02-01-0900", "2026-02-01-1000")])
@@ -683,6 +707,9 @@ class TeamsLive(unittest.TestCase):
         self.messages[7]["text"] = said
         for word in ("api", "teams", "order_id", "42", "mb", "pr42 order"):
             self.assertIn(said, [m["text"] for m in self.live(text=word)["messages"]], word)
+        self.messages[8]["text"] = "le coéquipier et l'équipe"
+        self.messages[9]["text"] = "le coéquipier"
+        self.assertEqual([m["text"] for m in self.live(text="équip")["messages"]], ["le coéquipier et l'équipe"])
         for word in ("rder", "0mb"):
             self.assertNotIn(said, [m["text"] for m in self.live(text=word)["messages"]], word)
         self.assertEqual(self.live(text="订单")["total"], 1)
